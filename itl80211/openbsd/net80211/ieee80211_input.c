@@ -3062,16 +3062,23 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
         return;
     }
     wh = mtod(m, struct ieee80211_frame *);
+    if (ic->ic_opmode == IEEE80211_M_STA) {
+        if (ic->ic_state < IEEE80211_S_AUTH || ic->ic_bss == NULL)
+            return;
+        if (!IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid) ||
+            !IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid)) {
+            ic->ic_stats.is_rx_wrongbss++;
+            return;
+        }
+        if (!IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr) &&
+            !IEEE80211_IS_MULTICAST(wh->i_addr1))
+            return;
+    }
     frm = (const u_int8_t *)&wh[1];
     
     reason = LE_READ_2(frm);
 
     XYLog("Deauth received, reason %d\n", reason);
-    ic->ic_deauth_reason = reason;
-    if (ic->ic_event_handler) {
-        (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_DEAUTH, NULL);
-    }
-    
     ic->ic_stats.is_rx_deauth++;
     switch (ic->ic_opmode) {
         case IEEE80211_M_STA: {
@@ -3081,9 +3088,17 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
                         (ic->ic_flags & IEEE80211_F_DISABLE_BG_AUTO_CONNECT) == 0;
             int stay_auth = ((ic->ic_userflags & IEEE80211_F_STAYAUTH) &&
                              ic->ic_state >= IEEE80211_S_AUTH);
-            if (!(roamscan || stay_auth))
+            if (!(roamscan || stay_auth)) {
+                ic->ic_deauth_reason = reason;
+                if (ic->ic_event_handler)
+                    (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_DEAUTH, NULL);
+#ifdef AIRPORT_WCL
+                ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+#else
                 ieee80211_new_state(ic, IEEE80211_S_AUTH,
                                     IEEE80211_FC0_SUBTYPE_DEAUTH);
+#endif
+            }
         }
             break;
 #ifndef IEEE80211_STA_ONLY
@@ -3128,6 +3143,24 @@ ieee80211_recv_disassoc(struct ieee80211com *ic, mbuf_t m,
         return;
     }
     wh = mtod(m, struct ieee80211_frame *);
+    if (ic->ic_opmode == IEEE80211_M_STA) {
+        /*
+         * A disassoc only ends an association we have. Before that it refers to a stale session: after
+         * sleep the AP may still hold one and drop it with a disassoc when the new AUTH arrives. Moving to
+         * ASSOC then sends an assoc request the AP ignores (not authenticated) and the join times out.
+         * mac80211 ignores it likewise. From deeveedee-git/itlwm 52eef47.
+         */
+        if (ic->ic_state < IEEE80211_S_ASSOC || ic->ic_bss == NULL)
+            return;
+        if (!IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid) ||
+            !IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid)) {
+            ic->ic_stats.is_rx_wrongbss++;
+            return;
+        }
+        if (!IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr) &&
+            !IEEE80211_IS_MULTICAST(wh->i_addr1))
+            return;
+    }
     frm = (const u_int8_t *)&wh[1];
     
     reason = LE_READ_2(frm);
@@ -3141,17 +3174,17 @@ ieee80211_recv_disassoc(struct ieee80211com *ic, mbuf_t m,
                           ic->ic_state == IEEE80211_S_RUN);
             int roamscan = bgscan &&
                         (ic->ic_flags & IEEE80211_F_DISABLE_BG_AUTO_CONNECT) == 0;
-            /*
-             * A disassoc only ends an association we have. Before that it refers to a stale session: after
-             * sleep the AP may still hold one and drop it with a disassoc when the new AUTH arrives. Moving to
-             * ASSOC then sends an assoc request the AP ignores (not authenticated) and the join times out.
-             * mac80211 ignores it likewise. From deeveedee-git/itlwm 52eef47.
-             */
-            if (ic->ic_state < IEEE80211_S_ASSOC)
-                break;
-            if (!roamscan) /* ignore disassoc during bgscan */
+            if (!roamscan) { /* ignore disassoc during bgscan */
+#ifdef AIRPORT_WCL
+                ic->ic_deauth_reason = reason;
+                if (ic->ic_event_handler)
+                    (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_DEAUTH, NULL);
+                ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+#else
                 ieee80211_new_state(ic, IEEE80211_S_ASSOC,
                                     IEEE80211_FC0_SUBTYPE_DISASSOC);
+#endif
+            }
         }
             break;
 #ifndef IEEE80211_STA_ONLY

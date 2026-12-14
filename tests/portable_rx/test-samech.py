@@ -129,6 +129,15 @@ import hashlib
 import re
 a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a)
 wcl_dispatch=re.sub(r'#ifndef AIRPORT_WCL\n.*?#endif\n','',s[a:b],flags=re.S)
+# Undo only the queue rejection routing covered by awdl_tvqm_teardown.py.
+route = '''        const bool scdRejected = qid == IWX_DQA_CMD_QUEUE && idx < sc->txq[qid].ring_count &&
+            iwxScdRejected(code, sc->txq[qid].data[idx].flags);
+        if (scdRejected)
+            code = IWX_SCD_QUEUE_CFG;
+'''
+guard = '((pkt->hdr.group_id & IWX_CMD_FAILED_MSK) && !scdRejected)'
+assert wcl_dispatch.count(route) == wcl_dispatch.count(guard) == 1
+wcl_dispatch = wcl_dispatch.replace(route, '').replace(guard, '(pkt->hdr.group_id & IWX_CMD_FAILED_MSK)')
 assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='6413a7f4d3d4d89b364bdbf0b3f51bcb429c399311c0b2ffa00078a18c977589'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).

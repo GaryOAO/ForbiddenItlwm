@@ -25,6 +25,7 @@ program = r"""
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -45,7 +46,9 @@ enum {
     IWX_TX_QUEUE_CFG_ENABLE_QUEUE = 1 << 0,
     IWX_SCD_QUEUE_CFG = 0x1d,
     IWX_CMD_WANT_RESP = 1 << 0,
-    IWX_CMD_FAILED_MSK = 1 << 7,
+    IWX_CMD_FAILED_MSK = 0x40,
+    IWX_TXDATA_FLAG_CMD_PENDING = 2,
+    IWX_TXDATA_FLAG_SCD_CFG = 8,
     IWX_INVALID_QUEUE = -1,
     IWX_DEVICE_FAMILY_AX210 = 3,
     IWX_FIRST_TB_SIZE_ALIGN = 64,
@@ -109,6 +112,7 @@ struct iwx_tx_queue_cfg_rsp {
 };
 struct iwx_cmd_header { uint8_t code, group_id, idx, qid; };
 struct iwx_rx_packet {
+    uint32_t len_n_flags;
     iwx_cmd_header hdr;
     uint8_t data[sizeof(iwx_tx_queue_cfg_rsp)];
 };
@@ -201,6 +205,35 @@ static uint32_t IWX_AGG_SSN_TO_TXQ_IDX(uint32_t w, int n) { return n ? w % uint3
 static std::vector<std::string> events;
 static int tvqmForceRet = 0;
 static bool useRealTvqm = true;
+#define IWX_WIDE_ID(group, opcode) (((group) << 8) | (opcode))
+// RX_HELPER
+// Execute the actual RX dispatch and response copy with a one-entry command ring.
+static bool receiveReject(int group, int flags, size_t length, iwx_rx_packet &out) {
+    struct State {
+        struct Ring { int ring_count; struct Slot { int flags; } data[1]; } txq[1];
+        void *sc_cmd_resp_pkt[1];
+        size_t sc_cmd_resp_len[1];
+    } state{}, *sc = &state;
+    const int qid = IWX_DQA_CMD_QUEUE, idx = 0;
+    sc->txq[0].ring_count = 1;
+    sc->txq[0].data[0].flags = flags;
+    sc->sc_cmd_resp_pkt[0] = calloc(1, sizeof(out));
+    sc->sc_cmd_resp_len[0] = sizeof(out);
+    iwx_rx_packet wire{}, *pkt = &wire;
+    wire.hdr.group_id = group;
+    int code = IWX_WIDE_ID(group, IWX_SCD_QUEUE_CFG);
+    auto iwx_rx_packet_len = [length](iwx_rx_packet *) { return length - sizeof(uint32_t); };
+    // RX_DISPATCH
+    switch (code) {
+        // RX_COPY
+        default: free(sc->sc_cmd_resp_pkt[0]); return false;
+    }
+    if (!sc->sc_cmd_resp_pkt[0]) return false;
+    memcpy(&out, sc->sc_cmd_resp_pkt[0], sizeof(out));
+    free(sc->sc_cmd_resp_pkt[0]);
+    return true;
+}
+static bool missingResponse = false;
 static bool cmdFailMask = false;
 static int cmdSendErr = 0;
 static uint16_t cmdAssignQid = 2;
@@ -242,7 +275,12 @@ public:
             events.push_back("scd-enable");
             if (cmdSendErr) return cmdSendErr;
             memset(&enableRespPkt, 0, sizeof(enableRespPkt));
-            if (cmdFailMask) enableRespPkt.hdr.group_id = IWX_CMD_FAILED_MSK;
+            if (missingResponse) return 0;
+            if (cmdFailMask) {
+                const int group = IWX_CMD_FAILED_MSK | IWX_LONG_GROUP;
+                const int flags = IWX_TXDATA_FLAG_CMD_PENDING | IWX_TXDATA_FLAG_SCD_CFG;
+                if (!receiveReject(group, flags, sizeof(enableRespPkt), enableRespPkt)) return ETIMEDOUT;
+            }
             auto *rsp = reinterpret_cast<iwx_tx_queue_cfg_rsp *>(enableRespPkt.data);
             rsp->queue_number = cmdAssignQid;
             rsp->write_pointer = 0;
@@ -308,7 +346,7 @@ static void resetEnv(iwx_softc &sc, DmaTag &dma) {
     awdlCoexQueue = -1; awdlCoexOrphanQueue = -1;
     awdlCoexGeneration = 1; awdlCoexOrphanGen = -1; awdlCoexBaGen = 1;
     awdlCoexSetupOk = true; awdlPeerCurrent = true;
-    cmdFailMask = false; cmdSendErr = 0; cmdAssignQid = 2;
+    missingResponse = cmdFailMask = false; cmdSendErr = 0; cmdAssignQid = 2;
     bumpGenInCmd = false; setHwErrInCmd = false; bumpGenInFlush = false;
 }
 
@@ -329,7 +367,8 @@ int main()
     before("scd-disable:15:15", "ring-free");
     assert(dma.deferCount == 1);
 
-    // 2. iwx_tvqm_enable_txq: if SCD_QUEUE_CFG(ENABLE) fails (IWX_CMD_FAILED_MSK), do NOT flush or disable.
+    // 2. iwx_tvqm_enable_txq: if SCD_QUEUE_CFG(ENABLE) fails synchronously (IWX_CMD_FAILED_MSK), do NOT flush,
+    //    disable, or permanently defer VT-d DMA recycling, whereas an in-flight send error still defers recycling.
     resetEnv(sc, dma);
     useRealTvqm = true;
     cmdFailMask = true;
@@ -337,6 +376,31 @@ int main()
     assert(ret == -EIO);
     assert(saw("scd-enable") && saw("ring-free"));
     assert(!saw("flush:15:0x8000") && !saw("scd-disable:15:15"));
+    assert(dma.deferCount == 0);
+
+    resetEnv(sc, dma);
+    useRealTvqm = true;
+    const int failure = IWX_WIDE_ID(IWX_CMD_FAILED_MSK, IWX_SCD_QUEUE_CFG);
+    assert(iwxScdRejected(failure, 10));
+    assert(!iwxScdRejected(failure, 2) && !iwxScdRejected(failure, 8));
+    assert(!iwxScdRejected(failure + 1, 10) && !iwxScdRejected(IWX_SCD_QUEUE_CFG, 10));
+    iwx_rx_packet rx{};
+    assert(receiveReject(IWX_CMD_FAILED_MSK, 10, sizeof(rx), rx));
+    assert(rx.hdr.group_id == IWX_CMD_FAILED_MSK);
+    assert(!receiveReject(IWX_CMD_FAILED_MSK, 10, sizeof(rx) + 1, rx));
+    assert(!receiveReject(IWX_CMD_FAILED_MSK, 10, sizeof(rx) - 1, rx));
+    assert(!receiveReject(IWX_CMD_FAILED_MSK, 2, sizeof(rx), rx));
+    missingResponse = true;
+    ret = driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId);
+    assert(ret == -EIO && dma.deferCount == 1);
+
+    resetEnv(sc, dma);
+    useRealTvqm = true;
+    cmdSendErr = ETIMEDOUT;
+    ret = driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId);
+    assert(ret == -ETIMEDOUT);
+    assert(saw("scd-enable") && saw("ring-free"));
+    assert(dma.deferCount == 1);
 
     // 3. iwx_tvqm_enable_txq: if generation changed or IWX_FLAG_HW_ERR set before fail:, skip flush/disable.
     for (int mode = 0; mode < 2; ++mode) {
@@ -374,6 +438,11 @@ int main()
 }
 """
 
+program = program.replace("// RX_HELPER", extract_fn("static bool iwxScdRejected("))
+start = source.index("const bool scdRejected =")
+program = program.replace("// RX_DISPATCH", source[start:source.index("switch (code)", start)])
+start = source.index("case IWX_SCD_QUEUE_CFG: {", start)
+program = program.replace("// RX_COPY", source[start:source.index("case IWX_WIDE_ID(", start)])
 tvqm_renamed = tvqm_fn.replace("int ItlIwx::\niwx_tvqm_enable_txq(", "int ItlIwx::\niwx_tvqm_enable_txq_real(", 1)
 program = program.replace("// TVQM_FN", tvqm_renamed).replace("// CH6_FN", ch6_fn)
 

@@ -39,11 +39,16 @@ int main() {
     cases += 9;
 
     // Channel overlap rules (#26, #113, PR #21): any 20/40/80 MHz station in the same 80 MHz block with another
-    // primary returns 1; a 160 MHz station covering the candidate's 160 MHz group returns 2; same primary at <= 80 MHz
-    // or another block returns 0.
+    // primary, or a sub-80 MHz (20/40 MHz) station on the candidate primary itself, returns 1; a 160 MHz station
+    // covering the candidate's 160 MHz group returns 2; same primary at 80 MHz or another block returns 0.
     assert(stationChannelOverlap(false, 157, false, 149) == 0);
-    assert(stationChannelOverlap(true, 149, false, 149) == 0);
-    assert(stationChannelOverlap(true, 44, false, 44) == 0);
+    assert(stationChannelOverlap(false, 149, false, 149, true) == 0);
+    assert(stationChannelOverlap(true, 149, false, 149, false) == 0);
+    assert(stationChannelOverlap(true, 44, false, 44, false) == 0);
+    assert(stationChannelOverlap(true, 149, false, 149, true) == 1);
+    assert(stationChannelOverlap(true, 44, false, 44, true) == 1);
+    assert(stationChannelOverlap(true, 36, false, 149, true) == 0);
+    assert(stationChannelOverlap(true, 6, false, 6, true) == 0);
     assert(stationChannelOverlap(true, 157, false, 149) == 1);
     assert(stationChannelOverlap(true, 153, false, 149) == 1);
     assert(stationChannelOverlap(true, 161, false, 149) == 1);
@@ -54,10 +59,10 @@ int main() {
     assert(stationChannelOverlap(true, 6, false, 149) == 0);
     assert(stationChannelOverlap(true, 36, true, 44) == 2);
     assert(stationChannelOverlap(true, 64, true, 44) == 2);
-    assert(stationChannelOverlap(true, 44, true, 44) == 2);
+    assert(stationChannelOverlap(true, 44, true, 44, true) == 2);
     assert(stationChannelOverlap(true, 36, true, 149) == 0);
     assert(stationChannelOverlap(true, 6, true, 6) == 0);
-    cases += 16;
+    cases += 21;
 
     printf("awdl_listener_width: %u cases passed\n", cases);
     return 0;

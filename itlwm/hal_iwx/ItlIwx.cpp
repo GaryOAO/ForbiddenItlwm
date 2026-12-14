@@ -4743,6 +4743,11 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     failureStage = "response-status";
     pkt = hcmd.resp_pkt;
     if (!pkt || (pkt->hdr.group_id & IWX_CMD_FAILED_MSK)) {
+#ifdef AIRPORT_VTD
+        if (pkt && (pkt->hdr.group_id & IWX_CMD_FAILED_MSK) && enableGen == sc->sc_generation &&
+            !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN)))
+            submitted = false;
+#endif
         XYLog("SCD_QUEUE_CFG command failed\n");
         err = -EIO;
         goto fail;
@@ -7553,11 +7558,16 @@ static uint8_t awdlRxMacMask;
 static bool awdlCoexListenerFrame(struct ieee80211com *ic, bool chanValid, unsigned chan, bool maskValid,
                                   uint8_t mask)
 {
-    if (!awdlCoexProbe || !(awdlCoexPromiscLive || awdlCoexPromiscUncertain))
-        return false;
     struct iwx_node *stationNode = (struct iwx_node *)ic->ic_bss;
     const unsigned stationChannel = stationNode && stationNode->in_phyctxt && stationNode->in_phyctxt->channel ?
         unsigned(ieee80211_chan2ieee(ic, stationNode->in_phyctxt->channel)) : 0;
+    if (awdlSchedCh6 && !awdlSchedCh6Off && awdlSchedCh6Added && awdlSchedCh6Gen >= 0 &&
+        awdlSchedCh6Gen == awdlCoexGeneration && chanValid && chan == kAwdlSchedCh6Channel &&
+        stationChannel && stationChannel != chan &&
+        (!maskValid || !mask || ((mask & (1U << kAwdlSchedCh6MacId)) && !(mask & 1U))))
+        return true;
+    if (!awdlCoexProbe || !(awdlCoexPromiscLive || awdlCoexPromiscUncertain))
+        return false;
     const bool maskListenerOnly = maskValid && (mask & (1U << kAwdlCoexMacId)) && !(mask & 1U);
     const bool channelListener = chanValid && stationChannel && chan == awdlCoexChannel &&
         stationChannel != awdlCoexChannel;
@@ -9209,7 +9219,7 @@ bool itlAWDLExecPlan(uint8_t *out)
         (awdlSchedHandle && !awdlSchedHandleOff && awdlSchedHandleAdded && awdlSchedHandleGen == awdlCoexGeneration &&
          awdlSchedSp && !awdlSchedSpOff);
     if (!out || !awdlSchedAdvertise || !scheduled || awdlSchedAwdlOff() || awdlSchedPaused ||
-        !awdlCoexMultiActive || !awdlSchedSpStation || awdlSchedSpStation == awdlCoexChannel ||
+        !awdlCoexMultiActive || !awdlSchedSpStation || awdlSchedSharedChannel ||
         awdlCoexChannel > 0xff || awdlSchedSpStation > 0xff) {
         ++awdlSchedAdvertiseRefused;
         return false;
@@ -9226,6 +9236,7 @@ bool itlAWDLExecPlan(uint8_t *out)
     // #122 (awdlSchedSub): the entries the follower runs on the listener's channel are advertised as it.
     if (!awdlSimMacChan)
         (void)ItlAWDL::substitutePlan(plan, awdlSchedSubst, awdlCoexChannel);
+    ItlAWDL::reserveStationSlots(plan, awdlCoexChannel, awdlSchedSpStation);
     const bool ch6 = ItlAWDL::ch6SessionAllowed(
         awdlSchedCh6 && !awdlSchedCh6Off && awdlSchedCh6Added && awdlSchedCh6Gen == awdlCoexGeneration,
         uint8_t(awdlSchedSpStation), kAwdlSchedCh6Channel);
@@ -9253,6 +9264,7 @@ bool itlAWDLExecPlan(uint8_t *out)
                 plan[i] = uint8_t(awdlCoexChannel);
         ++awdlSchedExtAdvertised;
     }
+    ItlAWDL::reserveStationSlots(plan, awdlCoexChannel, awdlSchedSpStation);
     for (unsigned i = 0; i < 16; ++i) {
         const bool advertise6 = ch6 && plan[i] == kAwdlSchedCh6Channel;
         if (advertise6 && awdlSchedCh6Quiet)
@@ -14991,6 +15003,9 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
     //        sizeof (*desc), BUS_DMASYNC_PREWRITE);
     /* Kick command ring. */
     DPRINTF(("%s: Sending command (%.2x.%.2x), %d bytes at [%d]:%d ver: %d\n", __func__, group_id, cmd->hdr.cmd, cmd->hdr_wide.length, cmd->hdr.idx, cmd->hdr.qid, cmd->hdr_wide.version));
+    txdata->flags &= ~IWX_TXDATA_FLAG_SCD_CFG;
+    if (hcmd->id == IWX_SCD_QUEUE_CFG)
+        txdata->flags |= IWX_TXDATA_FLAG_SCD_CFG;
     txdata->flags |= IWX_TXDATA_FLAG_CMD_PENDING;
     if (!async)
         txdata->flags |= IWX_TXDATA_FLAG_CMD_WAITING;
@@ -19714,8 +19729,9 @@ awdlCoexWidthFor(struct iwx_softc *sc, unsigned c, bool allow20, uint8_t *w, uin
         awdlSimSta160 && ic->ic_bss->ni_chw == IEEE80211_CHAN_WIDTH_80 && ItlAWDL::group160(stationPrimary) &&
         ItlAWDL::group160(stationPrimary) != 3 ? IEEE80211_CHAN_WIDTH_160 : ic->ic_bss->ni_chw;
     const bool stationIs160 = stationChw == IEEE80211_CHAN_WIDTH_160 || stationChw == IEEE80211_CHAN_WIDTH_80P80;
+    const bool stationSub80 = stationKnown && !stationIs160 && stationChw != IEEE80211_CHAN_WIDTH_80;
     auto overlapFor = [&](unsigned ch) -> uint8_t {
-        return ItlAWDL::stationChannelOverlap(stationKnown, stationPrimary, stationIs160, ch);
+        return ItlAWDL::stationChannelOverlap(stationKnown, stationPrimary, stationIs160, ch, stationSub80);
     };
     // A 5 GHz candidate: 80 MHz over its whole block when allowed; 20 MHz when the station's block overlaps,
     // or (allow20) when the phone is known to use this channel.
@@ -20647,7 +20663,12 @@ awdlSchedSpTick(struct iwx_softc *sc)
     }
     awdlSchedSpGen = gen;
     awdlSchedSpStation = stationChannel;
-    awdlSchedSharedChannel = stationChannel == awdlCoexChannel;
+    const bool stationSub80 = ic->ic_bss && awdlCoex80BlockFirst(stationChannel) &&
+        ic->ic_bss->ni_chw != IEEE80211_CHAN_WIDTH_80 &&
+        ic->ic_bss->ni_chw != IEEE80211_CHAN_WIDTH_160 &&
+        ic->ic_bss->ni_chw != IEEE80211_CHAN_WIDTH_80P80;
+    awdlSchedSharedChannel = ItlAWDL::sharedPrimary(stationChannel, awdlCoexChannel, stationSub80,
+                                                    awdlCoexOwnWidth);
     if (awdlSchedSharedChannel)
         ++awdlSchedSharedTicks;
     {
@@ -21413,8 +21434,11 @@ awdlSchedFollowPlan(struct iwx_softc *sc, uint64_t nowUS)
         if (!awdlSimMacChan && ItlAWDL::substitutePlan(listenerPlan, awdlSchedSubst, awdlCoexChannel))
             ++awdlSchedSubTicks;
         const bool shared = awdlSchedSharedChannel;
-        if (shared)
+        if (shared) {
             memset(listenerPlan, 0, sizeof(listenerPlan));   // the radio is on the listener's channel already
+        } else {
+            ItlAWDL::reserveStationSlots(listenerPlan, awdlCoexChannel, awdlSchedSpStation);
+        }
         // -itlschedsecond: the runs on macOS's second 5 GHz channel (or the simulated one), before the AW extension
         // so it never extends the home channel into them.
         uint8_t secondPlan[16] = {};
@@ -24723,6 +24747,16 @@ iwx_rx_buf_used(struct iwx_softc *sc, const uint8_t *buf)
     return MIN(offset, IWX_RBUF_SIZE);
 }
 
+// Only a matching, outstanding queue command can acknowledge a synchronous rejection.
+// Keep the failure bit in the copied header for the caller. Other commands retain their RX policy.
+static bool iwxScdRejected(int code, int flags)
+{
+    const int required = IWX_TXDATA_FLAG_CMD_PENDING | IWX_TXDATA_FLAG_SCD_CFG;
+    return (flags & required) == required &&
+        (code == IWX_WIDE_ID(IWX_CMD_FAILED_MSK, IWX_SCD_QUEUE_CFG) ||
+         code == IWX_WIDE_ID((IWX_LONG_GROUP | IWX_CMD_FAILED_MSK), IWX_SCD_QUEUE_CFG));
+}
+
 void ItlIwx::
 iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
 {
@@ -24816,6 +24850,10 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 }
             }
         }
+        const bool scdRejected = qid == IWX_DQA_CMD_QUEUE && idx < sc->txq[qid].ring_count &&
+            iwxScdRejected(code, sc->txq[qid].data[idx].flags);
+        if (scdRejected)
+            code = IWX_SCD_QUEUE_CFG;
         switch (code) {
             case IWX_REPLY_RX_PHY_CMD:
                 iwx_rx_rx_phy_cmd(sc, pkt, data);
@@ -24997,7 +25035,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 pkt_len = sizeof(pkt->len_n_flags) +
                 iwx_rx_packet_len(pkt);
                 
-                if ((pkt->hdr.group_id & IWX_CMD_FAILED_MSK) ||
+                if (((pkt->hdr.group_id & IWX_CMD_FAILED_MSK) && !scdRejected) ||
                     pkt_len < sizeof(*pkt) ||
                     pkt_len > sc->sc_cmd_resp_len[idx]) {
                     ::free(sc->sc_cmd_resp_pkt[idx]);

@@ -1,6 +1,7 @@
 // when the follower asks the firmware for listener airtime (include/AWDLSessionFollow.hpp).
 #include <AWDLSessionFollow.hpp>
 #include <assert.h>
+#include <initializer_list>
 #include <stdio.h>
 
 using namespace ItlAWDL;
@@ -21,6 +22,22 @@ static PeerSchedule anchored(uint64_t t0, const uint8_t (&seq)[16]) {
 }
 
 int main() {
+    assert(sharedPrimary(149, 149, true, 20));
+    assert(sharedPrimary(149, 149, false, 80));
+    assert(!sharedPrimary(149, 149, true, 80));
+    assert(!sharedPrimary(36, 149, true, 20));
+    for (uint8_t channel : {44, 149}) {
+        uint8_t plan[16];
+        memset(plan, channel, sizeof(plan));
+        reserveStationSlots(plan, channel, channel);
+        assert(!extendListenerPlan(plan, channel, channel, false));
+        for (unsigned i = 0; i < 16; ++i)
+            assert(plan[i] == ((i & 7) >= 6 ? 0 : channel));
+        plan[6] = 6;
+        plan[14] = channel;
+        reserveStationSlots(plan, channel, channel);
+        assert(plan[6] == 6 && !plan[14]);
+    }
     const uint64_t t0 = 10000000;
     // The iPhone's 149 entries: 0-2 and 9-10, others away.
     const uint8_t seq[16] = {149, 149, 149, 0, 0, 0, 0, 0, 6, 149, 149, 0, 0, 0, 0, 0};

@@ -471,6 +471,7 @@ public:
     void free() override;
     void stopWCL();
     void handleWCLEvent(int, void *);
+    void resetWCLAssociation();
     void handleWCLLink(bool);
     // Called from the controller's 1 s watchdog: posts the link's RSSI to WCL every few seconds.
     void wclPostLinkQuality();

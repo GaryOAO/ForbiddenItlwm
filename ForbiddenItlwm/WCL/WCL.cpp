@@ -1095,6 +1095,25 @@ void AirportItlwmSkywalkInterface::wclPostLinkQuality()
 #endif
 }
 
+void AirportItlwmSkywalkInterface::resetWCLAssociation()
+{
+    ieee80211com *ic = fHalService->get80211Controller();
+    portAuthorized = false;
+    wclBssValid = false;
+    wclAssociatedBeacons = 0;
+    assocNotified = firstBeaconNotified = wclFirstBeaconHeld = false;
+    earlyBssidPending = false;
+    ic->ic_wcl_join_requested = false;
+    ieee80211_disable_rsn(ic);
+    ieee80211_disable_wep(ic);
+    explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
+    clearWCLPMKSA();
+    ic->ic_wcl_enterprise = false;
+    ic->ic_flags &= ~(IEEE80211_F_PSK | IEEE80211_F_DESBSSID);
+    ic->ic_des_esslen = 0;
+    bzero(ic->ic_des_essid, sizeof(ic->ic_des_essid));
+}
+
 void AirportItlwmSkywalkInterface::handleWCLLink(bool up)
 {
     if (wclStopping)
@@ -1128,6 +1147,9 @@ void AirportItlwmSkywalkInterface::handleWCLLink(bool up)
         event.reason = 255;
         wclLinkIndicated = false;
         wclBssValid = false;
+        if (!joinPending && fHalService) {
+            resetWCLAssociation();
+        }
         wclPost(AirportWCL::LinkStatus, &event, sizeof(event), true);
     }
     if (up && joinPending && firstBeaconNotified)
@@ -1366,10 +1388,14 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
             updateWCLLinkQuality(true);
             AirportWCL::DeauthEvent event = {};
             event.reason = ic->ic_deauth_reason;
-            if (ic->ic_bss)
+            if (ic->ic_bss && !AirportWCL::zeroAddress(ic->ic_bss->ni_bssid))
                 memcpy(event.bssid, ic->ic_bss->ni_bssid, 6);
-            wclPost(AirportWCL::Deauth, &event, sizeof(event), true);
+            else
+                memcpy(event.bssid, joinBSSID, 6);
+            if (wclLinkIndicated || assocNotified)
+                wclPost(AirportWCL::Deauth, &event, sizeof(event), true);
             finishWCLJoin(1, event.reason, kIOReturnOffline);
+            resetWCLAssociation();
             break;
         }
         default: break;

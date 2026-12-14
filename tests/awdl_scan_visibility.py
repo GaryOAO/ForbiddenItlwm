@@ -59,6 +59,9 @@ static size_t mbuf_len(Packet *m) { return m->length; }
 static void mbuf_freem(Packet *m) { assert(!m->freed); m->freed = true; }
 static unsigned ieee80211_chan2ieee(ieee80211com *, ieee80211_channel *c) { return c->number; }
 
+static bool awdlSchedCh6Off;
+static int awdlSchedCh6Gen = 1, awdlCoexGeneration = 1;
+static constexpr unsigned kAwdlSchedCh6MacId = 3;
 static bool awdlSchedCh6, awdlSchedCh6Added, awdlCoexProbe;
 static bool awdlCoexPromiscLive, awdlCoexPromiscUncertain, awdlRxMacMaskValid;
 static unsigned awdlRxMacMask, awdlCoexChannel;
@@ -179,6 +182,26 @@ int main() {
     awdlSchedCh6 = awdlCoexProbe = false;
     assert(receive(24, 0x08, 149));
     assert(!awdlScanFramesPassed);
+    // Early iwx_rx_mpdu_mq filter: channel 6's promiscuous P2P handle isolates off-BSS encrypted/short frames
+    // even while the 5 GHz listener's promiscuous filter is off, unless the Wi-Fi station itself is on channel 6.
+    reset();
+    awdlCoexPromiscLive = false;
+    assert(awdlCoexListenerFrame(&ic, true, 6, true, 1U << 3));
+    assert(awdlCoexListenerFrame(&ic, true, 6, true, 0));      // AX210 reports mac_context == 0 (iface132)
+    assert(awdlCoexListenerFrame(&ic, true, 6, false, 0));     // pre-AX descriptor without mac_context
+    assert(!awdlCoexListenerFrame(&ic, true, 6, true, 1));
+    assert(!awdlCoexListenerFrame(&ic, true, 6, true, 9));
+    assert(!awdlCoexListenerFrame(&ic, true, 6, true, 2));
+    awdlSchedCh6Off = true;
+    assert(!awdlCoexListenerFrame(&ic, true, 6, true, 8));
+    awdlSchedCh6Off = false;
+    awdlSchedCh6Gen = 0;
+    assert(!awdlCoexListenerFrame(&ic, true, 6, true, 8));
+    awdlSchedCh6Gen = 1;
+    stationChannel.number = 0;
+    assert(!awdlCoexListenerFrame(&ic, true, 6, true, 8));
+    stationChannel.number = 6;
+    assert(!awdlCoexListenerFrame(&ic, true, 6, true, 1U << 3));
 #ifdef AIRPORT_WCL
     // With the diagnostic off, nothing is counted and the scan exception is unchanged.
     reset();

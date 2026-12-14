@@ -70,10 +70,12 @@ inline unsigned group160(unsigned ch)
 }
 
 // How the station's channel overlaps an 80 MHz 5 GHz listener candidate (149 or 44):
-// 0 = none (or same primary at 80 MHz or less, which shares the channel);
-// 1 = station is at 20, 40 or 80 MHz inside the candidate's 80 MHz block with another primary (#26, #113);
+// 0 = none (or same primary at 80 MHz, which shares the exact 80 MHz channel);
+// 1 = station is at 20, 40 or 80 MHz inside the candidate's 80 MHz block with another primary (#26, #113),
+//     or on the candidate primary itself at sub-80 MHz (20 or 40 MHz), whose center frequency differs from 80 MHz;
 // 2 = station is at 160 MHz (or 80+80) covering the candidate's 160 MHz group (PR #21).
-inline uint8_t stationChannelOverlap(bool stationKnown, unsigned stationPrimary, bool stationIs160, unsigned candidate)
+inline uint8_t stationChannelOverlap(bool stationKnown, unsigned stationPrimary, bool stationIs160, unsigned candidate,
+                                     bool stationSub80 = false)
 {
     if (!stationKnown)
         return 0;
@@ -81,7 +83,7 @@ inline uint8_t stationChannelOverlap(bool stationKnown, unsigned stationPrimary,
     if (stationIs160 && cand160 && group160(stationPrimary) == cand160)
         return 2;
     const unsigned cand80 = block80First(candidate);
-    if (cand80 && stationPrimary != candidate && block80First(stationPrimary) == cand80)
+    if (cand80 && block80First(stationPrimary) == cand80 && (stationPrimary != candidate || stationSub80))
         return 1;
     return 0;
 }

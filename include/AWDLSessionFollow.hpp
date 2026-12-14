@@ -20,6 +20,21 @@
 
 namespace ItlAWDL {
 
+inline bool sharedPrimary(unsigned station, unsigned listener, bool stationSub80, int listenerWidth) {
+    return station == listener && !(stationSub80 && listenerWidth == 80);
+}
+
+inline bool reservedStationSlot(unsigned i, unsigned listener, unsigned station) {
+    return listener && station == listener && (i & 7) >= 6;
+}
+
+// Leave two consecutive entries per half-sequence for the narrower infrastructure PHY.
+inline void reserveStationSlots(uint8_t (&plan)[16], unsigned listener, unsigned station) {
+    for (unsigned i = 0; i < 16; ++i)
+        if (plan[i] == listener && reservedStationSlot(i, listener, station))
+            plan[i] = 0;
+}
+
 constexpr uint64_t kFollowLeadUS = 7000;   // mean start delay 7 ms after the send
 constexpr uint64_t kFollowArmWindowUS = 250000;   // Arm a timer only for a run starting this soon
 constexpr uint64_t kFollowMinRunUS = 16 * 1024;   // Don't ask for less than one AW
@@ -207,7 +222,7 @@ inline unsigned extendListenerPlan(uint8_t (&listenerPlan)[16], uint8_t ours, ui
     unsigned extended = 0;
     for (unsigned pass = 0; pass < 2; ++pass) {
         for (unsigned i = 0; i < 16; ++i) {
-            if (!listenerPlan[i] && listenerPlan[(i + 15) % 16] == ours) {
+            if (!reservedStationSlot(i, ours, station) && !listenerPlan[i] && listenerPlan[(i + 15) % 16] == ours) {
                 if (keepTrailingZero && listenerPlan[(i + 1) % 16] != 0)
                     continue;
                 listenerPlan[i] = ours;
