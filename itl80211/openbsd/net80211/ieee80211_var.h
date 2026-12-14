@@ -461,6 +461,8 @@ struct ieee80211com {
     uint32_t ic_wcl_scan_away_time_ms;
     uint64_t ic_wcl_tx_packets[4];
     uint64_t ic_wcl_rx_packets[4];
+    u_int ic_wcl_scan_preempt;
+    u_int ic_wcl_join_channel;
 #endif
     void            (*ic_event_handler)(struct ieee80211com *, int, void *);
 	CTimeout*		ic_bgscan_timeout;
@@ -706,6 +708,7 @@ struct ieee80211_ess {
 #define IEEE80211_C_SUPPORTS_VHT_EXT_NSS_BW 0x00080000  /* CAPABILITY: for 160mhz */
 #define IEEE80211_C_TX_AMPDU_SETUP_IN_RS 0x00100000
 #define IEEE80211_C_HE 0x00200000 /* CAPABILITY: initialized HE support */
+#define IEEE80211_C_TX_M4_ACK_WAIT 0x00400000 /* CAPABILITY: wait for EAPOL M4 TX ACK */
 
 /* flags for ieee80211_fix_rate() */
 #define	IEEE80211_F_DOSORT	0x00000001	/* sort rate list */
@@ -718,6 +721,7 @@ struct ieee80211_ess {
 #define IEEE80211_EVT_COUNTRY_CODE_UPDATE       3
 #define IEEE80211_EVT_SCAN_DONE                 4
 #define IEEE80211_EVT_RFKILL_CHANGED 9
+#define IEEE80211_EVT_PORT_AUTHORIZED 10
 #ifdef AIRPORT_WCL
 #define IEEE80211_EVT_BEACON 5
 #define IEEE80211_EVT_DRIVER_READY 6

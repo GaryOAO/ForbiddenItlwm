@@ -214,6 +214,9 @@ public:
     uint32_t rxErrorsTick = 0;
     uint32_t rxErrorsLastSum = 0;
     bool rxErrorsPublished = false;
+    void publishStaTelemetry();
+    ItlIwx::StaDiagSnapshot staTelemetryLast = {};
+    bool staTelemetryPublished = false;
     void reportInfraTraffic();   // (-itlinfrastats), non-virtual
     void reportRoam();   // D5 event 80, non-virtual
     

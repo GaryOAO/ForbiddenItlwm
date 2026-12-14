@@ -1778,6 +1778,11 @@ ieee80211_node_cleanup(struct ieee80211com *ic, struct ieee80211_node *ni)
 #ifndef IEEE80211_STA_ONLY
     mq_purge(&ni->ni_savedq);
 #endif
+    ni->ni_assoc_gen = 0;
+    ni->ni_m4_gen = 0;
+    ni->ni_m4_acked = 0;
+    ni->ni_group_msg2_pending = 0;
+    ni->ni_tx_key_pending_mask = 0;
 }
 
 void
@@ -1869,6 +1874,11 @@ ieee80211_setup_node(struct ieee80211com *ic,
     ieee80211_node_newstate(ni, IEEE80211_STA_CACHE);
     
     ni->ni_ic = ic;	/* back-pointer */
+    ni->ni_assoc_gen = 0;
+    ni->ni_m4_gen = 0;
+    ni->ni_m4_acked = 0;
+    ni->ni_group_msg2_pending = 0;
+    ni->ni_tx_key_pending_mask = 0;
     /* Initialize cached last sequence numbers with invalid values. */
     ni->ni_rxseq = 0xffffU;
     for (i=0; i < IEEE80211_NUM_TID; ++i)

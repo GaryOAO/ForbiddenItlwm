@@ -343,6 +343,9 @@ struct iwx_tx_data {
 #define IWX_TXDATA_FLAG_CMD_WAITING    0x04
 #define IWX_TXDATA_FLAG_SCD_CFG        0x08
     uint8_t type;
+    uint8_t is_eapol_m4;
+    uint32_t m4_gen;
+    uint32_t assoc_gen;
 };
 
 struct iwx_tx_ring {
@@ -591,6 +594,27 @@ struct iwx_rxq_dup_data {
 struct iwx_ba_task_data {
     uint32_t        start_tidmask;
     uint32_t        stop_tidmask;
+    uint16_t        stop_qid[IWX_MAX_TID_COUNT];
+};
+
+struct iwx_setkey_item {
+    TAILQ_ENTRY(iwx_setkey_item) next;
+    struct ieee80211_node *ni;
+    struct ieee80211_key k;
+    int gen;
+    uint32_t assoc_gen;
+    uint8_t is_delete;
+};
+
+struct iwx_diag_stats {
+    uint64_t tx_completed_ok;
+    uint64_t tx_completed_fail;
+    uint64_t ba_notif_ok;
+    uint64_t ba_notif_fail;
+    uint32_t key_install_ok;
+    uint32_t key_install_fail;
+    uint32_t m4_acked_count;
+    uint32_t rekey_count;
 };
 
 struct iwx_softc {
@@ -617,6 +641,14 @@ struct iwx_softc {
     /* Task for ERP/HT prot/slot-time/EDCA updates. */
     struct task        mac_ctxt_task;
     struct task        chan_ctxt_task;
+    struct task        setkey_task;
+    TAILQ_HEAD(, iwx_setkey_item) sc_setkey_q;
+    uint16_t           sc_tid_disable_tx;
+    uint32_t           sc_assoc_gen;
+    uint32_t           sc_fw_key_table;
+    int8_t             sc_gtk_key_offsets[IEEE80211_WEP_NKID + 1];
+    int                sc_in_rx_intr;
+    struct iwx_diag_stats sc_diag;
 
 	bus_space_tag_t sc_st;
 	bus_space_handle_t sc_sh;

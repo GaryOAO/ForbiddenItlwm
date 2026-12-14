@@ -473,6 +473,7 @@ public:
     void handleWCLEvent(int, void *);
     void resetWCLAssociation();
     void handleWCLLink(bool);
+    void notifyWCLPortAuthorized(bool rekey);
     // Called from the controller's 1 s watchdog: posts the link's RSSI to WCL every few seconds.
     void wclPostLinkQuality();
     bool wclLqmPostAllowed(int32_t rssi);

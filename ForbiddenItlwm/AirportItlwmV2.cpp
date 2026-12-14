@@ -2702,6 +2702,46 @@ void AirportItlwm::publishRxErrors()
         setProperty("ITLRxErrDiag", diag);
 }
 
+void AirportItlwm::publishStaTelemetry()
+{
+    ItlIwx *iwx = OSDynamicCast(ItlIwx, fHalService);
+    if (!iwx)
+        return;
+    ItlIwx::StaDiagSnapshot snap = {};
+    iwx->getStaDiagSnapshot(snap);
+    if (staTelemetryPublished && memcmp(&snap, &staTelemetryLast, sizeof(snap)) == 0)
+        return;
+    staTelemetryPublished = true;
+    staTelemetryLast = snap;
+
+    char txText[192];
+    snprintf(txText, sizeof(txText),
+             "tx_ok=%llu tx_fail=%llu ba_ok=%llu ba_fail=%llu",
+             (unsigned long long)snap.tx_completed_ok,
+             (unsigned long long)snap.tx_completed_fail,
+             (unsigned long long)snap.ba_notif_ok,
+             (unsigned long long)snap.ba_notif_fail);
+    setProperty("ItlwmStaTxStats", txText);
+
+    char baText[256];
+    snprintf(baText, sizeof(baText),
+             "ba_mask=0x%02x tid_disable_tx=0x%04x qids=%u,%u,%u,%u,%u,%u,%u,%u,mgmt:%u",
+             snap.sta_tid_ba_mask, snap.sta_tid_disable_tx,
+             snap.sta_tid_qids[0], snap.sta_tid_qids[1],
+             snap.sta_tid_qids[2], snap.sta_tid_qids[3],
+             snap.sta_tid_qids[4], snap.sta_tid_qids[5],
+             snap.sta_tid_qids[6], snap.sta_tid_qids[7],
+             snap.sta_tid_qids[8]);
+    setProperty("ItlwmStaBaState", baText);
+
+    char keyText[192];
+    snprintf(keyText, sizeof(keyText),
+             "fw_key_table=0x%x key_ok=%u key_fail=%u m4_acked=%u rekey=%u",
+             snap.fw_key_table, snap.key_install_ok, snap.key_install_fail,
+             snap.m4_acked_count, snap.rekey_count);
+    setProperty("ItlwmStaKeys", keyText);
+}
+
 void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
 {
     if (!fHalService)
@@ -2747,6 +2787,7 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
         setProperty("ITLAWDLDataStats", st);
     }
     publishRxErrors();
+    publishStaTelemetry();
 #ifdef AIRPORT_WCL
     // ItlwmWCLTrace (WCL.cpp): once a second, only when something new was recorded.
     {

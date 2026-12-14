@@ -295,6 +295,22 @@ public:
     struct CoexBaQueueOwner { int generation; uint32_t listener, peer; uint8_t slot; };
     int     iwx_tvqm_enable_txq(struct iwx_softc *, int, int, uint32_t, int = IWX_STATION_ID,
                                const CoexBaQueueOwner * = nullptr);
+    void    iwx_tvqm_disable_txq(struct iwx_softc *, int, int, int);
+    struct StaDiagSnapshot {
+        uint64_t tx_completed_ok;
+        uint64_t tx_completed_fail;
+        uint64_t ba_notif_ok;
+        uint64_t ba_notif_fail;
+        uint16_t sta_tid_ba_mask;
+        uint16_t sta_tid_disable_tx;
+        uint16_t sta_tid_qids[16];
+        uint32_t fw_key_table;
+        uint32_t key_install_ok;
+        uint32_t key_install_fail;
+        uint32_t m4_acked_count;
+        uint32_t rekey_count;
+    };
+    void    getStaDiagSnapshot(StaDiagSnapshot &out) const;
     void    iwx_post_alive(struct iwx_softc *);
     int iwx_send_time_event_cmd(struct iwx_softc *sc,
                             const struct iwx_time_event_cmd *cmd);

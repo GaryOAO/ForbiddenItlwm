@@ -76,6 +76,7 @@ enum Message : uint32_t {
     JoinAbortComplete = 214,
     LinkStatus = 216,
     LqmUpdate = 39,
+    SupplicantEvent = 0x4c,
     ScanDone = 237
 };
 
