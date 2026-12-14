@@ -8312,17 +8312,22 @@ void itlAWDLTouchLlwTraffic()
 // status goes back to IO80211 as data-path event 0x45 (AirportItlwmV2.cpp, itlAWDLUmiTxResult): acked only when
 // the firmware reported this frame itself as sent; a timeout, flush, restart or failed submit reports not acked.
 #if defined(ITL_AWDL_NATIVE)
-extern void itlAWDLUmiTxResult(IOEthernetController *, const uint8_t *peer, bool acked);
+extern void itlAWDLUmiTxResult(IOEthernetController *owner, const uint8_t *peer, bool acked);
 #endif
 static bool awdlUmiInFlight;
 static uint8_t awdlUmiInFlightPeer[6];
+static IOEthernetController *awdlUmiInFlightController;
 static void awdlUmiInFlightDone(bool acked)
 {
     if (!awdlUmiInFlight)
         return;
     awdlUmiInFlight = false;
+    IOEthernetController *owner = awdlUmiInFlightController;
+    awdlUmiInFlightController = nullptr;
 #if defined(ITL_AWDL_NATIVE)
-    itlAWDLUmiTxResult(nullptr, awdlUmiInFlightPeer, acked);
+    itlAWDLUmiTxResult(owner, awdlUmiInFlightPeer, acked);
+#else
+    (void)owner;
 #endif
 }
 static uint8_t awdlCoexAddr[6];
@@ -25027,30 +25032,39 @@ awdlCoexRtgTransition(struct iwx_softc *sc, bool share, bool safety, int want, u
         ++awdlCoexRtgShares;
         awdlCoexRtgLast = "shared";
     } else {
-        auto rtgChanValid = [&](unsigned ch) -> bool {
-            return ch > 0 && ch < nitems(ic->ic_channels) &&
-                awdlCoexChannelUsable(ic, ch) && ItlAWDL::fixedScheduleChannel(uint8_t(ch));
+        auto rtgChanValid = [&](unsigned ch, uint8_t *outWidth) -> bool {
+            if (ch == 0 || ch >= nitems(ic->ic_channels) ||
+                !awdlCoexChannelUsable(ic, ch) || !ItlAWDL::fixedScheduleChannel(uint8_t(ch)))
+                return false;
+            if (ch <= 14) {
+                *outWidth = IWX_PHY_VHT_CHANNEL_MODE20;
+                return true;
+            }
+            uint8_t fw = IWX_PHY_VHT_CHANNEL_MODE20;
+            if (!awdlCoexWidthFor(sc, ch, true, &fw, nullptr))
+                return false;
+            if (fw == IWX_PHY_VHT_CHANNEL_MODE80) {
+                const unsigned f = awdlCoex80BlockFirst(ch);
+                if (!f || !(ic->ic_channels[ch].ic_flags & IEEE80211_CHAN_VHT80) ||
+                    !awdlCoex80BlockSendable(ic, ch, f))
+                    fw = IWX_PHY_VHT_CHANNEL_MODE20;
+            }
+            *outWidth = fw;
+            return true;
         };
-        if (!rtgChanValid(unsigned(want))) {
+        if (!rtgChanValid(unsigned(want), &width)) {
             want = 0;
             const unsigned fallbackChans[] = { 149, 44, kAwdlSchedCh6Channel };
             for (unsigned c : fallbackChans) {
-                if (!rtgChanValid(c))
-                    continue;
                 uint8_t fw = IWX_PHY_VHT_CHANNEL_MODE20;
-                if (c > 14)
-                    (void)awdlCoexWidthFor(sc, c, true, &fw, nullptr);
+                if (!rtgChanValid(c, &fw))
+                    continue;
                 want = int(c);
                 width = fw;
                 break;
             }
             if (!want)
                 return refused("rtg-unshare-chan-unusable");
-        } else if (width == IWX_PHY_VHT_CHANNEL_MODE80) {
-            const unsigned f = awdlCoex80BlockFirst(unsigned(want));
-            if (!f || !(ic->ic_channels[want].ic_flags & IEEE80211_CHAN_VHT80) ||
-                !awdlCoex80BlockSendable(ic, unsigned(want), f))
-                width = IWX_PHY_VHT_CHANNEL_MODE20;
         }
         // Out of the station's binding: the station alone again, as iwx_binding_cmd made it.
         awdlCoexStationBinding(sc, in, false, false, &bind);
@@ -25160,35 +25174,42 @@ awdlCoexRetarget(struct iwx_softc *sc)
         width = want && awdlCoexRtgWidth(ic, unsigned(want)) == 80 ?
             IWX_PHY_VHT_CHANNEL_MODE80 : IWX_PHY_VHT_CHANNEL_MODE20;
     } else if (rtgStep == RtgStep::Unshare && !want) {
-        auto rtgRetValid = [&](unsigned ch) -> bool {
-            return ch > 0 && ch < nitems(ic->ic_channels) &&
-                awdlCoexChannelUsable(ic, ch) && ItlAWDL::fixedScheduleChannel(uint8_t(ch));
+        auto rtgRetValid = [&](unsigned ch, uint8_t *outWidth) -> bool {
+            if (ch == 0 || ch >= nitems(ic->ic_channels) ||
+                !awdlCoexChannelUsable(ic, ch) || !ItlAWDL::fixedScheduleChannel(uint8_t(ch)))
+                return false;
+            if (ch <= 14) {
+                *outWidth = IWX_PHY_VHT_CHANNEL_MODE20;
+                return true;
+            }
+            uint8_t fw = IWX_PHY_VHT_CHANNEL_MODE20;
+            if (!awdlCoexWidthFor(sc, ch, true, &fw, nullptr))
+                return false;
+            if (fw == IWX_PHY_VHT_CHANNEL_MODE80) {
+                const unsigned f = awdlCoex80BlockFirst(ch);
+                bool blockUsable = f != 0 && (ic->ic_channels[ch].ic_flags & IEEE80211_CHAN_VHT80);
+                for (unsigned i = 0; blockUsable && i < 4; ++i)
+                    blockUsable = awdlCoexChannelUsable(ic, f + 4 * i);
+                if (!blockUsable)
+                    fw = IWX_PHY_VHT_CHANNEL_MODE20;
+            }
+            *outWidth = fw;
+            return true;
         };
         if (awdlCoexRtgReturnChan) {
             const unsigned retCh = unsigned(ieee80211_chan2ieee(ic, awdlCoexRtgReturnChan));
-            if (rtgRetValid(retCh)) {
+            uint8_t fw = IWX_PHY_VHT_CHANNEL_MODE20;
+            if (rtgRetValid(retCh, &fw)) {
                 want = int(retCh);
-                width = awdlCoexRtgReturnWidth;
-                if (width == IWX_PHY_VHT_CHANNEL_MODE80) {
-                    const unsigned f = awdlCoex80BlockFirst(retCh);
-                    bool blockUsable = f != 0 && (ic->ic_channels[retCh].ic_flags & IEEE80211_CHAN_VHT80);
-                    for (unsigned i = 0; blockUsable && i < 4; ++i)
-                        blockUsable = awdlCoexChannelUsable(ic, f + 4 * i);
-                    uint8_t fw = IWX_PHY_VHT_CHANNEL_MODE20;
-                    if (!blockUsable || !awdlCoexWidthFor(sc, retCh, true, &fw, nullptr) ||
-                        fw != IWX_PHY_VHT_CHANNEL_MODE80)
-                        width = IWX_PHY_VHT_CHANNEL_MODE20;
-                }
+                width = fw;
             }
         }
         if (!want) {
             const unsigned fallbackChans[] = { 149, 44, kAwdlSchedCh6Channel };
             for (unsigned c : fallbackChans) {
-                if (!rtgRetValid(c))
-                    continue;
                 uint8_t fw = IWX_PHY_VHT_CHANNEL_MODE20;
-                if (c > 14)
-                    (void)awdlCoexWidthFor(sc, c, true, &fw, nullptr);
+                if (!rtgRetValid(c, &fw))
+                    continue;
                 want = int(c);
                 width = fw;
                 break;
@@ -26493,16 +26514,21 @@ awdlCoexTxSend(struct iwx_softc *sc)
     awdlCoexLastBuildResult = kIOReturnSuccess;
     const uint8_t *frame = static_cast<const uint8_t *>(mbuf_data(packet));
     // A unicast MI that doesn't reach the firmware below still gets its status: not acked.
+    auto *owner = getController();
     struct UmiUnsent {
         bool armed = false;
+        decltype(owner) ownerPtr = nullptr;
         uint8_t peer[6] = {};
         ~UmiUnsent() {
 #if defined(ITL_AWDL_NATIVE)
             if (armed)
-                itlAWDLUmiTxResult(nullptr, peer, false);
+                itlAWDLUmiTxResult(ownerPtr, peer, false);
+#else
+            (void)ownerPtr;
 #endif
         }
     } umiUnsent;
+    umiUnsent.ownerPtr = owner;
     if (!(frame[4] & 1)) {
         umiUnsent.armed = true;
         memcpy(umiUnsent.peer, frame + 4, sizeof(umiUnsent.peer));
@@ -26572,6 +26598,9 @@ awdlCoexTxSend(struct iwx_softc *sc)
     awdlUmiInFlightDone(false);   // an older one still marked (shouldn't happen: one frame in flight at a time)
     if (umiUnsent.armed) {
         awdlUmiInFlight = true;
+#if defined(_ITLWMX_H)
+        awdlUmiInFlightController = owner;
+#endif
         memcpy(awdlUmiInFlightPeer, umiUnsent.peer, sizeof(awdlUmiInFlightPeer));
         umiUnsent.armed = false;
     }

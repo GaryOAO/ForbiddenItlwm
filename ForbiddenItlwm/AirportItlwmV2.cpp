@@ -2322,7 +2322,6 @@ void ItlLLWInterface::prepareForTeardown()
 {
     __atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
     dataTransmitEnabled = false;
-    nativeStarted = false;
     for (UInt32 i = addedQueues; i; --i) {
         if (packetQueues[i - 1])
             packetQueues[i - 1]->disable();
@@ -3188,15 +3187,10 @@ void AirportItlwm::kickAwdlPeerCache()
     kickAwdlTimer(&peerCacheTimer);
 }
 
-void itlAWDLUmiTxResult(IOEthernetController *owner, const uint8_t *peer, bool acked)
+static void routeAwdlUmiTxResult(void *targetController, const uint8_t *peer, bool acked)
 {
     if (!peer)
         return;
-    if (owner) {
-        if (auto *controller = OSDynamicCast(AirportItlwm, owner))
-            controller->enqueueAwdlUmiTxResult(peer, acked);
-        return;
-    }
     IOSimpleLock *lock = itlControllerRegistryLock;
     if (!lock)
         return;
@@ -3204,17 +3198,33 @@ void itlAWDLUmiTxResult(IOEthernetController *owner, const uint8_t *peer, bool a
     unsigned count = 0;
     IOSimpleLockLock(lock);
     for (AirportItlwm *candidate : itlActiveControllers) {
-        if (candidate && !__atomic_load_n(&candidate->adapterStopping, __ATOMIC_ACQUIRE) &&
+        if (!candidate)
+            continue;
+        if (targetController && candidate != static_cast<AirportItlwm *>(targetController))
+            continue;
+        if (!__atomic_load_n(&candidate->adapterStopping, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&candidate->awdlTimersStopping, __ATOMIC_ACQUIRE)) {
             candidate->retain();
             targets[count++] = candidate;
         }
+        if (targetController)
+            break;
     }
     IOSimpleLockUnlock(lock);
     for (unsigned i = 0; i < count; ++i) {
         targets[i]->enqueueAwdlUmiTxResult(peer, acked);
         targets[i]->release();
     }
+}
+
+void itlAWDLUmiTxResult(IOEthernetController *owner, const uint8_t *peer, bool acked)
+{
+    routeAwdlUmiTxResult(owner, peer, acked);
+}
+
+void itlAWDLUmiTxResult(const uint8_t *peerMac, bool acked, void *targetController = nullptr)
+{
+    routeAwdlUmiTxResult(targetController, peerMac, acked);
 }
 
 static void itlUmiStatusFire(OSObject *owner, IOTimerEventSource *)

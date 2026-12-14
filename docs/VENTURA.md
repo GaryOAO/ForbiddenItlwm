@@ -61,9 +61,12 @@ Before calling a change done, check:
 
 1. `python3 tools/build.py --target ventura` builds, and every symbol in `nm -u` of the kext is exported by
    22H730's kernel collection.
-2. The three subclasses (`AirportItlwm`, `AirportItlwmSkywalkInterface`, `ItlAWDLInterface`) still match
-   IO80211Controller (458 slots), IO80211InfraInterface (443) and IO80211VirtualInterface (640) slot for slot:
-   `python3 tools/abi/audit_ventura.py build-ventura/obj` reports 0 mismatched for each.
+2. All four subclasses (`AirportItlwm`, `AirportItlwmSkywalkInterface`, `ItlAWDLInterface`, `ItlLLWInterface`) still match
+   `IO80211Controller` (458 slots), `IO80211InfraInterface` (443), `IO80211VirtualInterface` (640), and
+   `IO80211InfraInterface` (443) slot for slot, and `audit_nonvirtual_imports()` verifies every imported
+   non-virtual `IO80211SkywalkInterface` / `IO80211VirtualInterface` / `IO80211InfraInterface` /
+   `IOSkywalkNetworkInterface` symbol against 22H730 headers and `tools/abi/extras-22H730.txt`:
+   `python3 tools/abi/audit_ventura.py build-ventura/obj` reports 0 mismatched for each check.
 3. A new bluetoothd site for BTLEAdvFixup gets its own 22H730 pattern in the `BTLEADV_VENTURA` sections, checked
    with `tests/btleadv_patterns.py --target ventura` against the 22H730 bluetoothd.
 4. The other targets still build byte-identical to the same tree without the change, if the change was meant
@@ -81,6 +84,13 @@ Before calling a change done, check:
   `gInternalGet/SetHandlerTable` route in this same order. The requests with no AWDL or controller handler
   (CHANNELS_INFO, COUNTRY_CHANNELS_INFO, FORCED_ROAM_CONFIG, ranging and a few more) only reach
   `IO80211InfraProtocol` on Sonoma, so they are unsupported for awdl0 there too.
+- Companion `llw0` ioctl routing (`COMPANION_SKYWALK_IF_CREATE` / `293`, `LLW_PARAMS` / `344`) is omitted in
+  `AirportVenturaIOCTL.cpp`: `tools/abi/ioctl-sizes-22H730.json` has `set` entry `293`
+  (`setCompanionSkywalkIfCreate`, 24 bytes) without a matching `tools/abi/ioctl-names-22H730.json` or
+  `include/Airport/apple80211_ioctl.h` entry, while `ioctl-names-22H730.json` maps `LLW_PARAMS` (`344`) without
+  a 22H730 handler-table size entry in `ioctl-sizes-22H730.json`. `tools/gen_ventura_ioctl.py` therefore preserves
+  the `06c9532` behavior by keeping 188 verified routes and leaving `llw0` inactive on Ventura unless ioctl `293`
+  is explicitly wired.
 
 These requests carry no length, and some callers leave the length field unset. Their buffers go to the handler as
 they are, as on Sonoma. Evidence: each of the 61 call sites in 22H730 was compared with the same function in Sonoma

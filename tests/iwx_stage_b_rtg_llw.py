@@ -2,10 +2,14 @@
 """Exercise Stage B Round 2 P2-9 regression checks under ASan/UBSan.
 
 Extracts real production functions from:
-- itlwm/hal_iwx/ItlIwx.cpp (awdlCoexRtgWidth/Decide/Transition/Retarget, awdlSchedFollowPlan,
-  iwx_mcc_request, iwx_stop, detach)
-- itl80211/ItlDma.cpp (ItlDmaArena::highWaterBytes/failureCount/snapshotStats/publishTelemetry/publishForOwner)
-- ForbiddenItlwm/AirportItlwmV2.cpp (ItlAWDLInterface::releaseNetworkResources/detachCompanionLocked/destroyCompanionLLW)
+- itlwm/hal_iwx/ItlIwx.cpp (awdlStopTimers, awdlCoexWidthFor, awdlCoexRtgWidth/Decide/Transition/Retarget,
+  awdlSchedFollowPlan, iwx_mcc_request, iwx_stop, detach)
+- itl80211/ItlDma.cpp (ensureDmaRegistryLock, ItlDmaArena::create/initialize/allocate/deallocate/destroy/
+  highWaterBytes/failureCount/snapshotStats/publishTelemetry/publishForOwner)
+- ForbiddenItlwm/AirportItlwmV2.cpp (ItlLLWInterface::prepareForTeardown/releaseNetworkResources/stop,
+  ItlAWDLInterface::releaseNetworkResources/detachCompanionLocked/destroyCompanionLLW,
+  ensureControllerRegistryLock/registerActiveController/unregisterActiveController/
+  AirportItlwm::enqueueAwdlUmiTxResult/kickAwdlUmiStatus/routeAwdlUmiTxResult/itlAWDLUmiTxResult)
 """
 from pathlib import Path
 import subprocess
@@ -28,6 +32,11 @@ def extract_fn(text: str, signature: str) -> str:
     return text[start:i]
 
 
+iwx_fns_pre = "\n\n".join([
+    extract_fn(iwx_src, "static void awdlStopTimers()\n{"),
+    extract_fn(iwx_src, "static bool\nawdlCoexWidthFor("),
+])
+
 iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "static bool awdlCoexPlanSnapshot("),
     extract_fn(iwx_src, "static int awdlCoexRtgWidth("),
@@ -40,18 +49,38 @@ iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "void ItlIwx::\ndetach("),
 ])
 
-v2_fns = "\n\n".join([
+v2_llw_fns = "\n\n".join([
+    extract_fn(v2_src, "void ItlLLWInterface::prepareForTeardown()"),
+    extract_fn(v2_src, "void ItlLLWInterface::releaseNetworkResources()"),
+    extract_fn(v2_src, "void ItlLLWInterface::stop(IOService *provider)"),
     extract_fn(v2_src, "void ItlAWDLInterface::releaseNetworkResources()"),
     extract_fn(v2_src, "ItlLLWInterface *ItlAWDLInterface::detachCompanionLocked()"),
     extract_fn(v2_src, "void ItlAWDLInterface::destroyCompanionLLW()"),
 ])
 
+v2_umi_fns = "\n\n".join([
+    extract_fn(v2_src, "static IOSimpleLock *ensureControllerRegistryLock()"),
+    extract_fn(v2_src, "static void registerActiveController("),
+    extract_fn(v2_src, "static void unregisterActiveController("),
+    extract_fn(v2_src, "void AirportItlwm::enqueueAwdlUmiTxResult("),
+    extract_fn(v2_src, "void AirportItlwm::kickAwdlUmiStatus()"),
+    extract_fn(v2_src, "static void routeAwdlUmiTxResult("),
+    extract_fn(v2_src, "void itlAWDLUmiTxResult(IOEthernetController *owner,"),
+    extract_fn(v2_src, "void itlAWDLUmiTxResult(const uint8_t *peerMac,"),
+])
+
 dma_fns = "\n\n".join([
+    extract_fn(dma_src, "IOSimpleLock *ensureDmaRegistryLock()"),
+    extract_fn(dma_src, "ItlDmaArena *ItlDmaArena::create("),
+    extract_fn(dma_src, "bool ItlDmaArena::initialize("),
     extract_fn(dma_src, "uint32_t ItlDmaArena::highWaterBytes() const"),
     extract_fn(dma_src, "uint32_t ItlDmaArena::failureCount() const"),
     extract_fn(dma_src, "void ItlDmaArena::snapshotStats("),
     extract_fn(dma_src, "void ItlDmaArena::publishTelemetry() const"),
     extract_fn(dma_src, "void ItlDmaArena::publishForOwner("),
+    extract_fn(dma_src, "bool ItlDmaArena::allocate("),
+    extract_fn(dma_src, "void ItlDmaArena::deallocate("),
+    extract_fn(dma_src, "void ItlDmaArena::destroy()"),
 ])
 
 program = r"""
@@ -118,11 +147,16 @@ enum ieee80211_state {
     IEEE80211_S_RUN = 4,
 };
 enum {
+    IEEE80211_CHAN_WIDTH_20_NOHT = 0,
+    IEEE80211_CHAN_WIDTH_20 = 1,
+    IEEE80211_CHAN_WIDTH_40 = 2,
+    IEEE80211_CHAN_WIDTH_80 = 3,
+    IEEE80211_CHAN_WIDTH_80P80 = 4,
+    IEEE80211_CHAN_WIDTH_160 = 5,
     IEEE80211_CHAN_MAX = 255,
     IEEE80211_CHAN_VHT80 = 0x10000,
     IEEE80211_CHAN_DFS = 0x080000,
     IEEE80211_CHAN_NOADHOC = 0x200000,
-    IEEE80211_CHAN_WIDTH_20_NOHT = 20,
     IEEE80211_F_BGSCAN = 1 << 0,
     IEEE80211_F_ASCAN = 1 << 1,
     IEEE80211_EVT_DRIVER_STOPPED = 11,
@@ -177,11 +211,14 @@ struct task { int id = 0; };
 struct taskq {};
 static taskq g_systq;
 static taskq *const systq = &g_systq;
-static void task_del(taskq *, task *) {}
+static int g_task_del_calls = 0;
+static void task_del(taskq *, task *) { ++g_task_del_calls; }
 
 struct CTimeout {};
+static int g_timeout_free_calls = 0;
 static void timeout_del(CTimeout *) {}
 static void timeout_free(CTimeout *) {}
+static void timeout_free(CTimeout **t) { ++g_timeout_free_calls; if (t) *t = nullptr; }
 static void taskq_destroy(taskq *) {}
 
 struct IOWorkLoop {
@@ -206,7 +243,7 @@ struct MockIh { MockIntr *intr = nullptr; };
 struct _ifnet { void *if_softc = nullptr; unsigned if_flags = IFF_UP | IFF_RUNNING; int if_snd = 0; int if_timer = 0; };
 struct arpcom { _ifnet ac_if; };
 struct ieee80211_channel { uint16_t ic_freq = 5745; uint32_t ic_flags = 0; };
-struct ieee80211_node { uint8_t ni_chw = 3; };
+struct ieee80211_node { uint8_t ni_chw = IEEE80211_CHAN_WIDTH_80; ieee80211_channel *ni_chan = nullptr; };
 struct iwx_phy_ctxt { uint16_t id = 0; ieee80211_channel *channel = nullptr; };
 struct iwx_node { ieee80211_node in_ni; iwx_phy_ctxt *in_phyctxt = nullptr; uint8_t in_macaddr[6] = {}; };
 struct ieee80211com {
@@ -362,7 +399,8 @@ static bool awdlSchedHandleAdded = false, awdlSchedCh6 = true, awdlSchedCh6Added
 static bool awdlSchedCh6Off = false, awdlSchedSecond = false, awdlSchedSecondSwitching = false;
 static bool awdlSchedSecondDraining = false;
 static ieee80211_channel *awdlSchedSecondTuned = nullptr;
-static bool awdlSched80 = false, awdlSchedSp = false, awdlSchedSpOff = false;
+static bool awdlSched80 = false, awdlSched160 = false, awdlSchedSp = false, awdlSchedSpOff = false;
+static bool awdlCoexOverlap80 = false, awdlSimSta160 = false;
 static bool awdlSchedOverlapReady(int) { return false; }
 static struct AwdlCoexWidthNote {
     uint8_t want = 0, wantWidth = 0, overlap = 0, blockUsable = 0;
@@ -409,8 +447,10 @@ static ItlAWDL::Clock awdlSchedPlanClockNow{}, awdlSchedFollowArmedClock{};
 static uint32_t awdlSchedSecondStale = 0, awdlSchedSecondRuns = 0, awdlSchedFollowAligned = 0, awdlSchedFollowEntries = 0;
 static uint32_t awdlSchedFollowArms = 0, awdlSchedFollowDuty = 0, awdlSchedFollowArmedPlan = 0;
 static int awdlSchedFollowArmedMac = 0, awdlSchedFollowArmedChannel = 0;
-static int awdlSchedFollowTimer = 0;
-static void timeout_add_usec(int *, int) {}
+static CTimeout *awdlSchedFollowTimer = nullptr, *awdlCoexTxTimer = nullptr, *awdlCoexTimer = nullptr;
+static CTimeout *awdlRxTimer = nullptr, *mccProbeTimer = nullptr, *rfkillPollTimer = nullptr;
+static task awdlSchedFollowTaskEntry, awdlCoexTxTaskEntry, awdlCoexTaskEntry, awdlRxTaskEntry;
+static void timeout_add_usec(CTimeout **, int) {}
 static uint32_t awdlSchedSubTicks = 0, awdlSchedSecondNow = 0, awdlSchedExtLastRx = 0, awdlSchedExtLastTx = 0;
 static uint32_t awdlSchedExtActiveTicks = 0, awdlSchedExtSlots = 0, awdlSchedExtIdleTicks = 0;
 static uint32_t awdlSchedCh6SuppressedRealtime = 0, awdlSchedCh6PeerDecisions = 0, awdlSchedCh6PeerSlotsAdded = 0, awdlSchedCh6PeerRuns = 0;
@@ -451,7 +491,6 @@ static void awdlPeerHoldFree(unsigned) {}
 static std::vector<bool> g_umi_done_calls;
 static void awdlUmiInFlightDone(bool acked) { g_umi_done_calls.push_back(acked); }
 static bool awdlCoexLlwTrafficActive(uint64_t) { return awdlCoexLlwActive; }
-static void awdlStopTimers() { awdlStopping = true; awdlUmiInFlightDone(false); }
 static void awdlCoexPublish() {}
 static void awdlSchedSpPublish() {}
 static void awdlCoexStationBinding(iwx_softc *, iwx_node *, bool, bool, iwx_binding_cmd *b) { memset(b, 0, sizeof(*b)); }
@@ -473,6 +512,7 @@ static bool awdlCoexPeerVisits(const uint8_t *, unsigned) { return false; }
 static bool awdlSchedSecondOwnsPhy() { return false; }
 static bool awdlSchedAwdlOff() { return false; }
 static bool g_ch6_session_started = false;
+""" + "\n" + iwx_fns_pre + r"""
 
 class ItlIwx {
 public:
@@ -523,7 +563,6 @@ public:
     void iwx_clear_sta_keys(iwx_softc *, iwx_node *) {}
     void iwx_clear_reorder_buffer(iwx_softc *, void *) {}
     int awdlCoexPickOwn(iwx_softc *, uint8_t *w) { if (w) *w = pick_own_width; return pick_own_ch; }
-    bool awdlCoexWidthFor(iwx_softc *, unsigned, bool, uint8_t *w, uint8_t *) { if (w) *w = IWX_PHY_VHT_CHANNEL_MODE80; return true; }
     int awdlSchedSpCancel(iwx_softc *) { return 0; }
     int awdlSchedSpSend(iwx_softc *, uint32_t) {
         if (awdlSchedSpTargetMac == kAwdlSchedCh6MacId) g_ch6_session_started = true;
@@ -600,6 +639,7 @@ static void resetGlobals() {
     awdlCoexMoveDrainTimeouts = 0;
     awdlCoexTxSetupTried = 0;
     awdlCoexChannel = 149;
+    awdlCoexQueue = 6;
     awdlCoexOwnWidth = 80;
     awdlCoexRtgLastUS = 0;
     awdlCoexLastMoveUS = 0;
@@ -608,8 +648,18 @@ static void resetGlobals() {
     awdlCoexToken = 1;
     awdlCoexOwnChan = nullptr;
     awdlCoexRtgReturnChan = nullptr;
+    awdlCoexOverlap80 = false;
+    awdlSimSta160 = false;
+    awdlSched160 = false;
+    awdlSched80 = false;
+    awdlSchedSp = false;
+    awdlSchedSpOff = false;
+    awdlCoexRtgLast = "none";
     awdlCoexMultiState = "off";
+    awdlCoexWidthNote = {};
     g_umi_done_calls.clear();
+    g_timeout_free_calls = 0;
+    g_task_del_calls = 0;
 }
 
 static void runIwxStageBTests() {
@@ -745,17 +795,34 @@ static void runIwxStageBTests() {
         assert(sc2->sc_sf_state == IWX_SF_FULL_ON);
     }
 
-    // 4. iwx_stop() and detach() quiesce lambda call awdlUmiInFlightDone(false)
+    // 4. Real awdlStopTimers(), iwx_stop(), and detach() quiesce lambda call awdlUmiInFlightDone(false)
     {
+        resetGlobals();
+        CTimeout t1{}, t2{}, t3{}, t4{}, t5{}, t6{};
+        awdlCoexTxTimer = &t1;
+        awdlCoexTimer = &t2;
+        awdlRxTimer = &t3;
+        awdlSchedFollowTimer = &t4;
+        mccProbeTimer = &t5;
+        rfkillPollTimer = &t6;
+        awdlStopTimers();
+        assert(awdlStopping);
+        assert(g_umi_done_calls.size() == 1 && g_umi_done_calls[0] == false);
+        assert(g_timeout_free_calls == 6 && g_task_del_calls == 4);
+        assert(!awdlCoexTxTimer && !awdlCoexTimer && !awdlRxTimer && !awdlSchedFollowTimer && !mccProbeTimer && !rfkillPollTimer);
+
         resetGlobals();
         ItlIwx drv;
         drv.iwx_stop(&drv.com.sc_ic.ic_ac.ac_if);
         assert(g_umi_done_calls.size() == 1 && g_umi_done_calls[0] == false);
 
         g_umi_done_calls.clear();
+        g_timeout_free_calls = 0;
+        g_task_del_calls = 0;
         drv.detach(nullptr);
         // awdlStopTimers() + quiesce lambda both invoke awdlUmiInFlightDone(false)
         assert(g_umi_done_calls.size() == 2 && !g_umi_done_calls[0] && !g_umi_done_calls[1]);
+        assert(g_timeout_free_calls == 6 && g_task_del_calls == 4);
     }
 
     // 5. -itlawdlrtnoch6 respects awdlSchedSpStation == kAwdlSchedCh6Channel
@@ -824,17 +891,112 @@ static void runIwxStageBTests() {
         assert(drv.iwx_mcc_request(sc, ('D' << 8) | 'E', 1, &sample, true) == 0);
         assert(sample.mcc == (('D' << 8) | 'E') && drv.init_chan_calls.size() == 2);
     }
+
+    // 7. Real awdlCoexWidthFor + awdlCoexRetarget + awdlCoexRtgTransition reject 160 MHz overlap (overlap == 2)
+    {
+        // 7a: Station at 36/160 covers group 1 (36..64). awdlCoexWidthFor rejects 44 (even 20 MHz),
+        // and awdlCoexRtgTransition unsharing from 36 skips return channel 44 to advance to 149 (or Ch 6 if 149 unusable).
+        resetGlobals();
+        ItlIwx drv;
+        iwx_softc *sc = &drv.com;
+        iwx_node bss{};
+        iwx_phy_ctxt staPhy{};
+        for (int ch : {6, 36, 40, 44, 48, 149, 153, 157, 161}) {
+            sc->sc_ic.ic_channels[ch].ic_freq = (ch <= 14 ? 2437 : 5000 + ch * 5);
+            if (ch > 14)
+                sc->sc_ic.ic_channels[ch].ic_flags = IEEE80211_CHAN_VHT80;
+            setbit(sc->sc_ic.ic_chan_active, ch);
+        }
+        staPhy.channel = &sc->sc_ic.ic_channels[36];
+        bss.in_phyctxt = &staPhy;
+        bss.in_ni.ni_chan = &sc->sc_ic.ic_channels[36];
+        bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_160;
+        sc->sc_ic.ic_bss = &bss.in_ni;
+        sc->sc_phyctxt[kAwdlCoexPhyId].channel = &sc->sc_ic.ic_channels[36];
+
+        uint8_t w = 0, overlap = 0;
+        assert(!awdlCoexWidthFor(sc, 44, true, &w, &overlap));
+        assert(overlap == 2);
+
+        awdlCoexSetShareMode(PhyShareMode::RtgShare);
+        assert(drv.awdlCoexRtgTransition(sc, false, false, 44, IWX_PHY_VHT_CHANNEL_MODE20, awdlCoexToken));
+        assert(awdlCoexChannel == 149);
+        assert(awdlCoexOwnChan == &sc->sc_ic.ic_channels[149]);
+
+        // If 149 is also unusable, 44 (overlap==2) still loses and fallback advances cleanly to Ch 6
+        clrbit(sc->sc_ic.ic_chan_active, 149);
+        awdlCoexSetShareMode(PhyShareMode::RtgShare);
+        sc->sc_phyctxt[kAwdlCoexPhyId].channel = &sc->sc_ic.ic_channels[36];
+        assert(drv.awdlCoexRtgTransition(sc, false, false, 44, IWX_PHY_VHT_CHANNEL_MODE20, awdlCoexToken));
+        assert(awdlCoexChannel == kAwdlSchedCh6Channel);
+
+        // 7b: awdlCoexRetarget unshare with awdlCoexRtgReturnChan=44 rejects 44 due to overlap==2 -> moves to 149
+        resetGlobals();
+        ItlIwx drv2;
+        iwx_softc *sc2 = &drv2.com;
+        iwx_node bss2{};
+        iwx_phy_ctxt staPhy2{};
+        for (int ch : {6, 36, 40, 44, 48, 149, 153, 157, 161}) {
+            sc2->sc_ic.ic_channels[ch].ic_freq = (ch <= 14 ? 2437 : 5000 + ch * 5);
+            if (ch > 14)
+                sc2->sc_ic.ic_channels[ch].ic_flags = IEEE80211_CHAN_VHT80;
+            setbit(sc2->sc_ic.ic_chan_active, ch);
+        }
+        staPhy2.channel = &sc2->sc_ic.ic_channels[36];
+        bss2.in_phyctxt = &staPhy2;
+        bss2.in_ni.ni_chan = &sc2->sc_ic.ic_channels[36];
+        bss2.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_160;
+        sc2->sc_ic.ic_bss = &bss2.in_ni;
+        sc2->sc_phyctxt[kAwdlCoexPhyId].channel = &sc2->sc_ic.ic_channels[36];
+        awdlCoexOwnChan = &sc2->sc_ic.ic_channels[36];
+        awdlCoexChannel = 36;
+        awdlCoexOwnWidth = 80;
+        awdlCoexRtgReturnChan = &sc2->sc_ic.ic_channels[44];
+        awdlCoexRtgReturnWidth = IWX_PHY_VHT_CHANNEL_MODE20;
+        awdlCoexSetShareMode(PhyShareMode::RtgShare);
+        for (int i = 0; i < 16; ++i) itlAWDLPlanChannels[i] = 149; // RtgDecide -> Unshare
+        awdlCoexRtgHold.want = false;
+        drv2.pick_own_ch = 0; // force Retarget's rtgRetValid(awdlCoexRtgReturnChan) + fallback path
+
+        drv2.awdlCoexRetarget(sc2);
+        assert(awdlCoexChannel == 149);
+        assert(awdlCoexOwnChan == &sc2->sc_ic.ic_channels[149]);
+        assert(!awdlCoexPhyShared);
+    }
 }
 
 } // namespace HalStageB
 
 // ================= 7a. ItlDmaArena =================
 namespace DmaStageB {
+#define __IO80211_TARGET 0
 using IOSimpleLock = int;
+using IOReturn = int;
+using task_t = void *;
+constexpr IOReturn kIOReturnSuccess = 0;
+constexpr bool kOSBooleanTrue = true;
+constexpr uint32_t kIODirectionInOut = 1;
+constexpr uint32_t kIOMemoryHostPhysicallyContiguous = 2;
+constexpr uint32_t kIOMemoryMapperNone = 4;
+constexpr uint32_t kIODMACommandOutputHost64 = 1;
+constexpr uint16_t kIOPCIConfigCommand = 4;
+constexpr uint16_t kIOPCICommandBusMaster = 4;
+static task_t kernel_task = nullptr;
+static IOSimpleLock *IOSimpleLockAlloc() { return new IOSimpleLock(1); }
+static void IOSimpleLockFree(IOSimpleLock *l) { delete l; }
 static void IOSimpleLockLock(IOSimpleLock *) {}
 static void IOSimpleLockUnlock(IOSimpleLock *) {}
+static bool OSCompareAndSwapPtr(void *oldVal, void *newVal, void * volatile *addr) {
+    if (*addr != oldVal) return false;
+    *addr = newVal;
+    return true;
+}
+#define IOLog(...) ((void)0)
+#define DMA_LOG(...) ((void)0)
+#define panic(...) assert(false)
+
 struct IOService {
-    uint32_t props[3] = {};
+    uint32_t props[4] = {};
     int set_calls = 0;
     void setProperty(const char *k, uint32_t v, int bits) {
         assert(bits == 32);
@@ -842,49 +1004,181 @@ struct IOService {
         if (strcmp(k, "ItlwmDMAPoolBytes") == 0) props[0] = v;
         else if (strcmp(k, "ItlwmDMAHighWaterBytes") == 0) props[1] = v;
         else if (strcmp(k, "ItlwmDMAFailures") == 0) props[2] = v;
+        else if (strcmp(k, "ItlwmDMAAddressBits") == 0) props[3] = v;
     }
+    void setProperty(const char *, bool) {}
+    void setProperty(const char *, const char *) {}
 };
+struct IOPCIDevice {
+    int opens = 0, refs = 1;
+    void retain() { ++refs; }
+    void release() { --refs; }
+    bool open(IOService *) { ++opens; return true; }
+    void close(IOService *) { --opens; }
+    void setBusMasterEnable(bool) {}
+    uint16_t configRead16(uint16_t) { return 0; }
+    bool getProperty(const char *) { return false; }
+};
+struct IOMapper {
+    static IOMapper *gSystem;
+    static IOMapper *copyMapperForDevice(IOPCIDevice *) { return nullptr; }
+    static void checkForSystemMapper() {}
+    void retain() {}
+    void release() {}
+};
+IOMapper *IOMapper::gSystem = nullptr;
+struct IOBufferMemoryDescriptor {
+    uint8_t *buf = nullptr;
+    size_t len = 0;
+    int refs = 1;
+    static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(task_t, uint32_t, size_t sz, uint64_t) {
+        auto *d = new IOBufferMemoryDescriptor();
+        d->buf = new uint8_t[sz]();
+        d->len = sz;
+        return d;
+    }
+    IOReturn prepare() { return kIOReturnSuccess; }
+    void complete() {}
+    void *getBytesNoCopy() { return buf; }
+    void retain() { ++refs; }
+    void release() { if (--refs == 0) { delete[] buf; delete this; } }
+};
+static uint64_t g_next_iovm = 0x10000000ULL;
+struct IODMACommand {
+    enum { kMapped = 0 };
+    struct Segment64 { uint64_t fIOVMAddr; uint64_t fLength; };
+    uint64_t base = 0;
+    uint64_t len = 0;
+    static IODMACommand *withSpecification(uint32_t, uint8_t, uint64_t maxSeg, int, uint64_t, uint64_t, IOMapper *) {
+        auto *c = new IODMACommand();
+        c->len = maxSeg;
+        c->base = g_next_iovm;
+        g_next_iovm += maxSeg;
+        return c;
+    }
+    IOReturn setMemoryDescriptor(IOBufferMemoryDescriptor *) { return kIOReturnSuccess; }
+    void clearMemoryDescriptor() {}
+    IOReturn gen64IOVMSegments(uint64_t *offset, Segment64 *seg, uint32_t *count) {
+        *offset = len;
+        seg->fIOVMAddr = base;
+        seg->fLength = len;
+        *count = 1;
+        return kIOReturnSuccess;
+    }
+    void release() { delete this; }
+};
+
+struct ItlDmaBuffer {
+    class ItlDmaArena *arena = nullptr;
+    void *vaddr = nullptr;
+    uint64_t address = 0;
+    uint32_t size = 0;
+    uint16_t block = 0;
+    uint16_t page = 0;
+    uint16_t pages = 0;
+};
+
 class ItlDmaArena {
 public:
-    static constexpr uint32_t PageSize = 4096, PagesPerBlock = 256, BlockSize = PageSize * PagesPerBlock, BlockCount = 32;
-    IOSimpleLock *lock = nullptr;
-    IOService *owner = nullptr;
-    uint32_t highWaterPages = 0;
-    uint32_t failures = 0;
+    enum : uint32_t {
+        PageSize = 4096,
+        PagesPerBlock = 256,
+        BlockSize = PageSize * PagesPerBlock,
+        BlockCount = 32,
+        Occupied = 0xffff,
+        Retired = 0x8000
+    };
+    struct Block {
+        IOBufferMemoryDescriptor *memory = nullptr;
+        IODMACommand *command = nullptr;
+        void *vaddr = nullptr;
+        uint64_t address = 0;
+        uint16_t runs[PagesPerBlock] = {};
+        bool prepared = false;
+    };
+    static ItlDmaArena *create(IOPCIDevice *device, IOService *owner, uint8_t bits);
+    bool initialize(IOPCIDevice *pci, IOService *controller, uint8_t bits);
+    bool allocate(uint32_t size, uint32_t alignment, ItlDmaBuffer &buffer);
+    void deallocate(ItlDmaBuffer &buffer);
+    void destroy();
     uint32_t poolTotalBytes() const { return BlockCount * BlockSize; }
     uint32_t highWaterBytes() const;
     uint32_t failureCount() const;
     void snapshotStats(uint32_t &outPoolBytes, uint32_t &outHighWaterBytes, uint32_t &outFailures) const;
     void publishTelemetry() const;
     static void publishForOwner(IOService *owner);
+
+    Block blocks[BlockCount] = {};
+    IOSimpleLock *lock = nullptr;
+    IOPCIDevice *device = nullptr;
+    IOService *owner = nullptr;
+    IOMapper *mapper = nullptr;
+    uint32_t usedPages = 0;
+    uint32_t highWaterPages = 0;
+    uint32_t failures = 0;
+    bool opened = false;
+    bool recyclingDeferred = false;
 };
 static constexpr uint32_t kMaxActiveDmaArenas = 8;
 static struct { IOService *owner; ItlDmaArena *arena; } activeDmaArenas[kMaxActiveDmaArenas] = {};
-static IOSimpleLock g_reg_lock = 1;
-static IOSimpleLock *activeDmaArenasLock = &g_reg_lock;
+static IOSimpleLock *activeDmaArenasLock = nullptr;
 """ + "\n" + dma_fns + r"""
 static void runDmaTests() {
+    g_next_iovm = 0x10000000ULL;
     IOService svc;
-    IOSimpleLock arenaLock = 1;
-    ItlDmaArena arena;
-    arena.lock = &arenaLock;
-    arena.owner = &svc;
-    activeDmaArenas[0] = {&svc, &arena};
+    IOPCIDevice pci;
+    ItlDmaArena *arena = ItlDmaArena::create(&pci, &svc, 36);
+    assert(arena != nullptr);
+    assert(pci.opens == 1 && pci.refs == 2);
+    assert(arena->failureCount() == 0);
+    assert(arena->highWaterBytes() == 0);
+    assert(svc.props[3] == 36);
 
-    assert(arena.failureCount() == 0);
-    assert(arena.highWaterBytes() == 0);
-    arena.highWaterPages = 7;
-    assert(arena.highWaterBytes() == 7U * 4096U);
+    // Nominal allocations & deallocations track peak highWaterBytes and zero failures
+    ItlDmaBuffer b1{}, b2{}, b3{};
+    assert(arena->allocate(3U * ItlDmaArena::PageSize, ItlDmaArena::PageSize, b1));
+    assert(arena->allocate(5U * ItlDmaArena::PageSize, ItlDmaArena::PageSize, b2));
+    assert(arena->highWaterBytes() == 8U * ItlDmaArena::PageSize);
+    assert(arena->failureCount() == 0);
+    arena->deallocate(b1);
+    assert(b1.arena == nullptr);
+    assert(arena->allocate(2U * ItlDmaArena::PageSize, ItlDmaArena::PageSize, b3));
+    assert(arena->highWaterBytes() == 8U * ItlDmaArena::PageSize);
+    arena->deallocate(b2);
+    arena->deallocate(b3);
+
     ItlDmaArena::publishForOwner(&svc);
-    assert(svc.set_calls == 3);
-    assert(svc.props[0] == arena.poolTotalBytes());
-    assert(svc.props[1] == 7U * 4096U);
+    assert(svc.props[0] == arena->poolTotalBytes());
+    assert(svc.props[1] == 8U * ItlDmaArena::PageSize);
     assert(svc.props[2] == 0);
 
-    arena.failures = 2;
-    assert(arena.failureCount() == 2);
-    arena.publishTelemetry();
-    assert(svc.props[2] == 2);
+    // Exhaust all 32 blocks (each 1 MiB) and verify failureCount() increments
+    std::vector<ItlDmaBuffer> full(ItlDmaArena::BlockCount);
+    for (uint32_t i = 0; i < ItlDmaArena::BlockCount; ++i)
+        assert(arena->allocate(ItlDmaArena::BlockSize, ItlDmaArena::PageSize, full[i]));
+    assert(arena->highWaterBytes() == arena->poolTotalBytes());
+    assert(arena->failureCount() == 0);
+
+    ItlDmaBuffer overflow{};
+    assert(!arena->allocate(ItlDmaArena::PageSize, ItlDmaArena::PageSize, overflow));
+    assert(arena->failureCount() == 1);
+    arena->publishTelemetry();
+    assert(svc.props[1] == arena->poolTotalBytes());
+    assert(svc.props[2] == 1);
+
+    // Freeing one block lets subsequent allocation succeed while retaining failureCount == 1
+    arena->deallocate(full.back());
+    full.pop_back();
+    assert(arena->allocate(ItlDmaArena::PageSize, ItlDmaArena::PageSize, overflow));
+    assert(arena->failureCount() == 1);
+    arena->deallocate(overflow);
+    for (auto &b : full)
+        arena->deallocate(b);
+
+    arena->destroy();
+    assert(pci.opens == 0 && pci.refs == 1);
+    IOSimpleLockFree(activeDmaArenasLock);
+    activeDmaArenasLock = nullptr;
 }
 } // namespace DmaStageB
 
@@ -897,7 +1191,7 @@ using UInt32 = uint32_t;
 constexpr IOReturn kIOReturnSuccess = 0;
 #define OSSafeReleaseNULL(p) do { (p) = nullptr; } while (0)
 static volatile uint32_t itlAWDLLlwActive = 1U;
-struct MockLoop {
+struct IOWorkLoop {
     bool in_gate = false;
     int removed_sources = 0;
     IOReturn runAction(IOReturn (*fn)(OSObject *, void *, void *, void *, void *),
@@ -910,32 +1204,50 @@ struct MockLoop {
     }
     void removeEventSource(void *) { ++removed_sources; }
 };
+using MockLoop = IOWorkLoop;
 struct MockQueue {
     MockLoop *loop = nullptr;
-    std::vector<bool> disable_in_gate;
+    std::vector<bool> disable_in_gate = {};
     void disable() {
         disable_in_gate.push_back(loop && loop->in_gate);
     }
 };
-struct ItlLLWInterface {
+struct IO80211InfraInterface {
     MockLoop *loop = nullptr;
     int refcount = 1;
-    int prepare_calls = 0, stop_calls = 0, detach_calls = 0;
+    int infra_stop_calls = 0, detach_calls = 0;
     void retain() { ++refcount; }
     void release() { --refcount; }
     IOService *getProvider() { return reinterpret_cast<IOService *>(0x1234); }
-    void prepareForTeardown() {
-        assert(loop && loop->in_gate);
-        ++prepare_calls;
-    }
-    void stop(IOService *) {
+    virtual void stop(IOService *) {
         assert(loop && !loop->in_gate);
-        ++stop_calls;
+        ++infra_stop_calls;
     }
     void detach(IOService *) {
         assert(loop && !loop->in_gate);
         ++detach_calls;
     }
+    virtual ~IO80211InfraInterface() = default;
+};
+struct ItlLLWInterface : public IO80211InfraInterface {
+    MockLoop *queueWorkLoop = nullptr;
+    void *parentAWDL = nullptr;
+    MockQueue *packetQueues[4] = {};
+    UInt32 addedQueues = 0;
+    bool nativeStarted = true;
+    bool registrationAttempted = false;
+    bool dataTransmitEnabled = true;
+    volatile bool stopping = false;
+    void *txPool = nullptr, *rxPool = nullptr;
+    int drain_calls = 0, dereg_calls = 0;
+    void drainTransmitDone() {
+        assert(!queueWorkLoop || (loop && loop->in_gate));
+        ++drain_calls;
+    }
+    void deregisterEthernetInterface(int) { ++dereg_calls; }
+    void prepareForTeardown();
+    void releaseNetworkResources();
+    void stop(IOService *provider) override;
 };
 static int g_clear_companion_calls = 0;
 static void itlVirtualSetCompanionLLW(void *, ItlLLWInterface *llw) {
@@ -966,12 +1278,48 @@ public:
     void destroyCompanionLLW();
     void releaseNetworkResources();
 };
-""" + "\n" + v2_fns + r"""
+""" + "\n" + v2_llw_fns + r"""
 static void runLlwTeardownTests() {
-    // Case A: destroyCompanionLLW detaches/prepares inside queueWorkLoop->runAction and stops outside
+    // Case A: Real prepareForTeardown() followed by stop(provider) STILL calls IO80211InfraInterface::stop(provider) (P1-1)
     {
         MockLoop loop;
-        ItlLLWInterface llw{&loop};
+        MockQueue llwQ{&loop};
+        ItlLLWInterface llw;
+        llw.loop = &loop;
+        llw.queueWorkLoop = &loop;
+        llw.packetQueues[0] = &llwQ;
+        llw.addedQueues = 1;
+        llw.nativeStarted = true;
+        llw.registrationAttempted = true;
+        llw.dataTransmitEnabled = true;
+
+        loop.runAction([](OSObject *o, void *, void *, void *, void *) -> IOReturn {
+            static_cast<ItlLLWInterface *>(o)->prepareForTeardown();
+            return kIOReturnSuccess;
+        }, &llw);
+        assert(llw.stopping && !llw.dataTransmitEnabled);
+        assert(llw.nativeStarted); // prepareForTeardown must NOT clear nativeStarted!
+        assert(llwQ.disable_in_gate.size() == 1 && llwQ.disable_in_gate[0]);
+
+        llw.stop(llw.getProvider());
+        assert(!llw.nativeStarted);
+        assert(llw.infra_stop_calls == 1);
+        assert(llw.drain_calls == 1 && llw.dereg_calls == 1);
+        assert(llw.addedQueues == 0 && llw.queueWorkLoop == nullptr);
+        assert(loop.removed_sources == 1);
+
+        // Second stop() is idempotent and does not call IO80211InfraInterface::stop again
+        llw.stop(llw.getProvider());
+        assert(llw.infra_stop_calls == 1);
+    }
+
+    // Case B: destroyCompanionLLW detaches/prepares inside queueWorkLoop->runAction and stops outside
+    {
+        MockLoop loop;
+        ItlLLWInterface llw;
+        llw.loop = &loop;
+        llw.queueWorkLoop = &loop;
+        llw.nativeStarted = true;
         ItlAWDLInterface awdl;
         awdl.queueWorkLoop = &loop;
         awdl.companionLLW = &llw;
@@ -983,15 +1331,22 @@ static void runLlwTeardownTests() {
         assert(!awdl.llwTearingDown);
         assert(itlAWDLLlwActive == 0U);
         assert(g_clear_companion_calls == 1);
-        assert(llw.prepare_calls == 1 && llw.stop_calls == 1 && llw.detach_calls == 1);
+        assert(llw.stopping && !llw.dataTransmitEnabled);
+        assert(llw.infra_stop_calls == 1 && llw.detach_calls == 1);
         assert(llw.refcount == 0);
         assert(awdl.set_prop_calls == 1);
     }
-    // Case B: releaseNetworkResources detaches companion, disables packetQueues[0], and drains TX inside runAction
+
+    // Case C: releaseNetworkResources detaches companion, disables packetQueues[0], and drains TX inside runAction
     {
         MockLoop loop;
-        MockQueue q{&loop};
-        ItlLLWInterface llw{&loop};
+        MockQueue q{&loop}, llwQ{&loop};
+        ItlLLWInterface llw;
+        llw.loop = &loop;
+        llw.queueWorkLoop = &loop;
+        llw.packetQueues[0] = &llwQ;
+        llw.addedQueues = 1;
+        llw.nativeStarted = true;
         ItlAWDLInterface awdl;
         awdl.queueWorkLoop = &loop;
         awdl.companionLLW = &llw;
@@ -1004,17 +1359,95 @@ static void runLlwTeardownTests() {
         assert(awdl.companionLLW == nullptr);
         assert(q.disable_in_gate.size() == 2 && q.disable_in_gate[0] == true);
         assert(awdl.drain_calls == 1);
-        assert(llw.prepare_calls == 1 && llw.stop_calls == 1 && llw.detach_calls == 1);
+        assert(llw.infra_stop_calls == 1 && llw.detach_calls == 1);
         assert(llw.refcount == 0);
         assert(awdl.transmitQueued == 0 && awdl.parkedQueued == 0);
     }
 }
 } // namespace LlwTeardownStageB
 
+// ================= 7c. Per-controller routeAwdlUmiTxResult / itlAWDLUmiTxResult (P2-7) =================
+namespace UmiRouteStageB {
+using IOSimpleLock = int;
+using IOEthernetController = void;
+#define nitems(a) (sizeof(a) / sizeof((a)[0]))
+static IOSimpleLock *IOSimpleLockAlloc() { return new IOSimpleLock(1); }
+static void IOSimpleLockFree(IOSimpleLock *l) { delete l; }
+static void IOSimpleLockLock(IOSimpleLock *) {}
+static void IOSimpleLockUnlock(IOSimpleLock *) {}
+static bool OSCompareAndSwapPtr(void *oldVal, void *newVal, void * volatile *addr) {
+    if (*addr != oldVal) return false;
+    *addr = newVal;
+    return true;
+}
+struct IOTimerEventSource {};
+class AirportItlwm {
+public:
+    struct UmiTxResult { uint8_t peer[6]; bool acked; };
+    IOSimpleLock *umiTxLock = nullptr;
+    IOTimerEventSource *umiStatusTimer = nullptr;
+    volatile bool adapterStopping = false;
+    volatile bool awdlTimersStopping = false;
+    UmiTxResult umiTxQueue[8] = {};
+    unsigned umiTxHead = 0, umiTxCount = 0, umiTxDropped = 0;
+    int refs = 1;
+    int kick_calls = 0;
+    void retain() { ++refs; }
+    void release() { --refs; }
+    void kickAwdlTimer(IOTimerEventSource * volatile *slot) {
+        if (slot && *slot) ++kick_calls;
+    }
+    void enqueueAwdlUmiTxResult(const uint8_t *peer, bool acked);
+    void kickAwdlUmiStatus();
+};
+static IOSimpleLock *itlControllerRegistryLock = nullptr;
+static AirportItlwm *itlActiveControllers[8] = {};
+""" + "\n" + v2_umi_fns + r"""
+static void runUmiRouteTests() {
+    IOSimpleLock lockA = 1, lockB = 1;
+    IOTimerEventSource timerA{}, timerB{};
+    AirportItlwm ctrlA, ctrlB;
+    ctrlA.umiTxLock = &lockA;
+    ctrlA.umiStatusTimer = &timerA;
+    ctrlB.umiTxLock = &lockB;
+    ctrlB.umiStatusTimer = &timerB;
+
+    registerActiveController(&ctrlA);
+    registerActiveController(&ctrlB);
+
+    const uint8_t peerA[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0xAA};
+    itlAWDLUmiTxResult(static_cast<IOEthernetController *>(&ctrlA), peerA, true);
+    assert(ctrlA.umiTxCount == 1 && ctrlA.kick_calls == 1);
+    assert(ctrlA.umiTxQueue[0].acked && memcmp(ctrlA.umiTxQueue[0].peer, peerA, 6) == 0);
+    assert(ctrlA.refs == 1);
+    // Controller B must NEVER be notified when owner is Controller A
+    assert(ctrlB.umiTxCount == 0 && ctrlB.kick_calls == 0 && ctrlB.refs == 1);
+
+    // Stopping controller A ignores its UMI result and still leaves controller B untouched
+    ctrlA.awdlTimersStopping = true;
+    itlAWDLUmiTxResult(static_cast<IOEthernetController *>(&ctrlA), peerA, false);
+    assert(ctrlA.umiTxCount == 1 && ctrlA.kick_calls == 1);
+    assert(ctrlB.umiTxCount == 0 && ctrlB.kick_calls == 0);
+
+    // Broadcast fallback (owner == nullptr) notifies active ctrlB and skips stopping ctrlA
+    const uint8_t peerB[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0xBB};
+    itlAWDLUmiTxResult(peerB, false);
+    assert(ctrlA.umiTxCount == 1 && ctrlA.kick_calls == 1);
+    assert(ctrlB.umiTxCount == 1 && ctrlB.kick_calls == 1);
+    assert(!ctrlB.umiTxQueue[0].acked && memcmp(ctrlB.umiTxQueue[0].peer, peerB, 6) == 0);
+
+    unregisterActiveController(&ctrlA);
+    unregisterActiveController(&ctrlB);
+    IOSimpleLockFree(itlControllerRegistryLock);
+    itlControllerRegistryLock = nullptr;
+}
+} // namespace UmiRouteStageB
+
 int main() {
     HalStageB::runIwxStageBTests();
     DmaStageB::runDmaTests();
     LlwTeardownStageB::runLlwTeardownTests();
+    UmiRouteStageB::runUmiRouteTests();
     std::puts("iwx_stage_b_rtg_llw: passed (ASan/UBSan)");
     return 0;
 }
