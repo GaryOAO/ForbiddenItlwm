@@ -1266,6 +1266,7 @@ static unsigned awdlPeerBaRefillKicks = 0, awdlPeerBaRefillFrames = 0, awdlPeerT
 static bool awdlCoexBaTraceEnabled = false, awdlCoexBaRefillEnabled = false, awdlCoexMovePending = false;
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 static bool awdlVht80TwoStream(unsigned) { return false; }
+static void awdlUmiInFlightDone(bool) {}
 static unsigned itlAWDLTransmitQueued(void *) { return 0; }
 static void *getController_stub = nullptr;
 static unsigned awdlCoexBaTxQueuedCap() { return 64; }

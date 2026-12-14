@@ -45,7 +45,7 @@ struct PendingAddbaRequests {
         const unsigned ready = pending & ~blocked;
         if (!ready)
             return false;
-        const unsigned tid = __builtin_ctz(ready);
+        const unsigned tid = 31U - unsigned(__builtin_clz(ready));
         request = requests[tid];
         discard(tid);
         return true;

@@ -1,9 +1,10 @@
-"""Check every virtual slot of the Ventura build's three driver classes against 22H730's native tables.
+"""Check every virtual slot of the Ventura build's four driver classes against 22H730's native tables.
 
 Usage: python3 tools/abi/audit_ventura.py <build>/obj [tools/abi/native-vtables-22H730.json]
   AirportItlwm                  against IO80211Controller        (458 slots)
   AirportItlwmSkywalkInterface  against IO80211InfraInterface    (443 slots)
   ItlAWDLInterface              against IO80211VirtualInterface  (640 slots)
+  ItlLLWInterface               against IO80211InfraInterface    (443 slots)
 A slot passes when it holds the native function, or the driver's override of the same method and signature
 (compared demangled, since the mangled names compress the class name differently). Exits 1 on any mismatch.
 The Sonoma-and-later targets use audit_vtable.py instead."""
@@ -13,7 +14,8 @@ obj_dir = Path(sys.argv[1])
 tables = json.loads((Path(sys.argv[2]) if len(sys.argv) > 2 else Path(__file__).parent / 'native-vtables-22H730.json').read_text())
 pairs = [('AirportItlwm', 'IO80211Controller', 'AirportItlwmV2-'),
          ('AirportItlwmSkywalkInterface', 'IO80211InfraInterface', 'AirportItlwmSkywalkInterface-'),
-         ('ItlAWDLInterface', 'IO80211VirtualInterface', 'AirportItlwmV2-')]
+         ('ItlAWDLInterface', 'IO80211VirtualInterface', 'AirportItlwmV2-'),
+         ('ItlLLWInterface', 'IO80211InfraInterface', 'AirportItlwmV2-')]
 
 def load(path):
     raw = path.read_bytes(); sections = []; p = 32

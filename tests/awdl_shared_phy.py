@@ -186,6 +186,7 @@ enum {
     IEEE80211_WEP_NKID = 4,
     IEEE80211_GROUP_NKID = 6,
     EDCA_AC_BE = 0,
+    EDCA_AC_VO = 3,
     LINK_STATE_UP = 1,
     IEEE80211_EVT_PORT_AUTHORIZED = 10,
     IEEE80211_C_TX_M4_ACK_WAIT = 0x00400000,
@@ -419,6 +420,22 @@ struct iwx_sf_cfg_cmd { uint32_t state; };
 
 // Globals expected by extracted ItlIwx methods
 static bool awdlCoexMulti = true, awdlCoexMultiActive = false, awdlCoexPhyShared = false;
+enum class PhyShareMode { None, ExactMatch, RtgShare };
+static PhyShareMode awdlCoexPhyShareMode = PhyShareMode::None;
+static inline void awdlCoexSetShareMode(PhyShareMode mode) {
+    awdlCoexPhyShareMode = mode;
+    awdlCoexPhyShared = (mode != PhyShareMode::None);
+}
+enum class RtgStep { Normal, Share, Unshare, Hold };
+static struct { bool want = false; void reset() { want = false; } } awdlCoexRtgHold;
+static ieee80211_channel *awdlCoexRtgReturnChan = nullptr;
+static uint8_t awdlCoexRtgReturnWidth = 0;
+static uint32_t awdlCoexRtgUnshares = 0;
+static int awdlCoexRtgWidth(ieee80211com *, unsigned) { return 0; }
+static RtgStep awdlCoexRtgDecide(iwx_softc *, uint64_t, bool *safety) {
+    if (safety) *safety = false;
+    return RtgStep::Normal;
+}
 static const char *awdlCoexMultiState = "off";
 static uint32_t awdlCoexPhyResult = 0, awdlCoexMultiBindResult = 0;
 static int awdlPhyBuildingId = -1;
@@ -475,6 +492,13 @@ static bool awdlCoexNoSharedBa = false, awdlAwSync = false, awdlCoexAwSyncAssume
 static bool awdlSchedHandover = false, awdlSlotDiag = false, awdlFrameDump = false, awdlRxLoss = false, awdlRx = false, awdlCoexBaPeerPauseEnabled = false;
 static bool awdlCoexScheduleCalibrated = false;
 static bool awdlCoexGate = false, awdlCoexBaTraceEnabled = false, awdlSchedSyncTx = false, awdlSchedSharedChannel = false;
+static bool awdlCoexRtGate = false, itlAWDLLlwActive = false, awdlUmiInFlight = false;
+static uint8_t awdlUmiInFlightPeer[6] = {};
+static uint32_t awdlCoexRtGateBypass = 0, awdlCoexRtGateVo = 0;
+static bool awdlCoexLlwTrafficActive(uint64_t) { return false; }
+static void awdlTimelineTick() {}
+static void itlAWDLUmiTxResult(void *, const uint8_t *, bool) {}
+static void awdlUmiInFlightDone(bool) {}
 static int awdlCoexQueue = -1, awdlCoexOrphanQueue = -1, awdlCoexOrphanGen = -1, awdlCoexPendingSlot = -1;
 static int awdlCoexGeneration = -1, awdlCoexAddingGen = -1, awdlCoexRemovingGen = -1, awdlCoexTxSettingUpGen = -1;
 static int awdlCoexBrokenGeneration = -1, awdlCoexPhyUncertainGen = -1, awdlCoexStationTransitionGen = -1, awdlCoexStationReadyGen = -1;
@@ -834,6 +858,7 @@ public:
     bool awdlSchedHandleEnsure(iwx_softc *);
     bool awdlSchedCh6Ensure(iwx_softc *);
     void awdlCoexRetarget(iwx_softc *);
+    bool awdlCoexRtgTransition(iwx_softc *, bool, bool, int, uint8_t, uint32_t) { return false; }
     int awdlCoexListener(iwx_softc *, bool);
     void awdlCoexScheduleStart(iwx_softc *);
     static bool awdlCoexDemandAllowed(const iwx_softc *) { return true; }

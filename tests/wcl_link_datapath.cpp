@@ -204,23 +204,30 @@ int main() {
         assert(failEv.mode == 1U);
     }
 
-    // 4. setLinkStatus(..., speed = 0) resolves speed > 0 with kIOMediumEthernetAuto ((medium & 0xe0) == 0x20).
+    // 4. setLinkStatus(..., speed = 0) resolves speed > 0 with kIOMediumIEEE80211Auto ((medium & 0xe0) == 0x80).
     {
         uint32_t med = 0;
         uint64_t spd = 0;
         ItlLinkMedium::resolveMediumAndSpeed(kLinkValid | kLinkActive, kMediumIEEE80211, 0, 866700000ULL, med, spd);
-        assert(med == ItlLinkMedium::kMediumEthernetAuto);
-        assert((med & 0xe0U) == 0x20U);
+        assert(med == ItlLinkMedium::kMediumIEEE80211Auto);
+        assert((med & 0xe0U) == 0x80U);
+        assert(spd == 866700000ULL);
+
+        // Non-802.11 / zero / None medium while active promotes to kMediumIEEE80211Auto (0x80).
+        ItlLinkMedium::resolveMediumAndSpeed(kLinkValid | kLinkActive, 0x20U, 0, 866700000ULL, med, spd);
+        assert(med == ItlLinkMedium::kMediumIEEE80211Auto);
+        assert((med & 0xe0U) == 0x80U);
         assert(spd == 866700000ULL);
 
         ItlLinkMedium::resolveMediumAndSpeed(kLinkValid | kLinkActive, 0, 0, 0, med, spd);
-        assert(med == ItlLinkMedium::kMediumEthernetAuto);
-        assert((med & 0xe0U) == 0x20U);
+        assert(med == ItlLinkMedium::kMediumIEEE80211Auto);
+        assert((med & 0xe0U) == 0x80U);
         assert(spd > 0);
 
-        ItlLinkMedium::resolveMediumAndSpeed(kLinkValid, ItlLinkMedium::kMediumEthernetAuto, 1000, 866700000ULL, med, spd);
-        assert(med == ItlLinkMedium::kMediumEthernetNone);
-        assert((med & 0xe0U) == 0x20U);
+        ItlLinkMedium::resolveMediumAndSpeed(kLinkValid, ItlLinkMedium::kMediumIEEE80211Auto, 1000, 866700000ULL, med, spd);
+        assert(med == ItlLinkMedium::kMediumIEEE80211None);
+        assert(med == 0x82U);
+        assert((med & 0xe0U) == 0x80U);
         assert(spd == 0);
     }
 

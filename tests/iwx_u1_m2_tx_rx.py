@@ -562,6 +562,7 @@ static unsigned awdlPeerBaTxSentAir = 0, awdlPeerBaTxAcked = 0, awdlCoexBaTxNoti
 static unsigned awdlCoexBaTxSentAir = 0, awdlCoexBaTxAcked = 0, awdlCoexBaTxLastRate = 0, awdlCoexBaTxPeakReportedFrames = 0;
 static unsigned awdlCoexBaTxVht80TwoStreamNotifs = 0;
 static bool awdlVht80TwoStream(uint32_t) { return false; }
+static void awdlUmiInFlightDone(bool) {}
 static unsigned awdlReclaimRefused = 0;
 static unsigned awdlTx80Requested = 0, awdlTx80ConsecutiveMisses = 0, awdlBaTxFixedFrames = 0;
 static unsigned awdlCoexLastBoundary = 0, awdlCoexLastSsn = 0, awdlCoexStuckStreak = 0, awdlCoexBadCompletions = 0;

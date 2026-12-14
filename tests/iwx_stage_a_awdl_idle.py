@@ -182,6 +182,7 @@ static bool awdlCoexBaPeerPauseEnabled = false, awdlCoexGate = false, awdlAwSync
 static bool awdlCoexScheduleCalibrated = false, awdlSchedSp = false, awdlSchedSpOff = false;
 static bool awdlSchedHandover = false, awdlSchedCh6Tx = false, awdlUmi = false, awdlSyncFirst = false;
 static bool awdlSlotDiag = false, awdlFrameDump = false, awdlRxLoss = false, awdlCoexBaTraceEnabled = false;
+static bool awdlCoexRtGate = false, itlAWDLLlwActive = false;
 static bool awdlCoexCountryLearned = true, awdlCoexCountryPending = false, itlFwCrashRec = false, itlBtCoexOff = false;
 static int awdlCoexGeneration = -1, awdlCoexAddingGen = -1, awdlCoexRemovingGen = -1, awdlCoexTxSettingUpGen = -1;
 static int awdlCoexStationReadyGen = -1, awdlCoexStationTransitionGen = -1, awdlCoexBrokenGeneration = -1;
@@ -239,6 +240,9 @@ static bool awdlMcastAwPosition(uint64_t, uint32_t *, bool *) { return false; }
 static bool awdlMiDue(uint64_t) { return false; }
 static bool awdlSchedFollowTxWindow(uint64_t) { return true; }
 static unsigned itlAWDLTransmitQueued(void *) { return 0; }
+static void awdlTimelineTick() {}
+static void awdlUmiInFlightDone(bool) {}
+static bool awdlCoexLlwTrafficActive(uint64_t) { return false; }
 
 struct IOWorkLoop { bool in_gate = true; bool inGate() { return in_gate; } };
 struct IOCommandGate {
