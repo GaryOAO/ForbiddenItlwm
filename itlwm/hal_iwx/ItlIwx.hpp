@@ -541,6 +541,12 @@ public:
            struct ieee80211_key *);
     static void    iwx_delete_key(struct ieee80211com *,
            struct ieee80211_node *, struct ieee80211_key *);
+    static void    iwx_setkey_task(void *);
+    int            iwx_install_key_sync(struct iwx_softc *, const struct iwx_setkey_item *);
+    void           iwx_drain_setkey_q(struct iwx_softc *);
+    void           iwx_remove_matching_setkey_q(struct iwx_softc *, const struct iwx_setkey_item *);
+    void           iwx_clear_sta_keys(struct iwx_softc *, struct iwx_node *);
+    uint8_t        iwx_alloc_gtk_slot(struct iwx_softc *, uint8_t, int8_t *);
     int    iwx_media_change(struct _ifnet *);
     static void    iwx_newstate_task(void *);
     static int    iwx_newstate(struct ieee80211com *, enum ieee80211_state, int);

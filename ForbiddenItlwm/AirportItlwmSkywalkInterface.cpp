@@ -216,7 +216,10 @@ void AirportItlwmSkywalkInterface::setPTK(const u_int8_t *key, size_t key_len) {
     struct ieee80211_node    * ni = ic->ic_bss;
     struct ieee80211_key *k;
     int keylen;
-    
+
+    if (ni == NULL)
+        return;
+
     ni->ni_rsn_supp_state = RNSA_SUPP_PTKDONE;
     
     if (ni->ni_rsncipher != IEEE80211_CIPHER_USEGROUP) {
@@ -238,12 +241,16 @@ void AirportItlwmSkywalkInterface::setPTK(const u_int8_t *key, size_t key_len) {
         k->k_len = keylen;
         memcpy(k->k_key, key, k->k_len);
         /* install the PTK */
-        if ((*ic->ic_set_key)(ic, ni, k) != 0) {
-            XYLog("setting PTK failed\n");
+        int res = (*ic->ic_set_key)(ic, ni, k);
+        if (res == EBUSY) {
+            ni->ni_tx_key_pending_mask |= (1U << 4);
+            XYLog("setting PTK deferred (EBUSY)\n");
+        } else if (res != 0) {
+            XYLog("setting PTK failed (%d)\n", res);
             return;
-        }
-        else
+        } else {
             XYLog("setting PTK successfully\n");
+        }
         ni->ni_flags &= ~IEEE80211_NODE_RSN_NEW_PTK;
         ni->ni_flags &= ~IEEE80211_NODE_TXRXPROT;
         ni->ni_flags |= IEEE80211_NODE_RXPROT;
@@ -257,8 +264,15 @@ void AirportItlwmSkywalkInterface::setGTK(const u_int8_t *gtk, size_t key_len, u
     struct ieee80211_node    * ni = ic->ic_bss;
     struct ieee80211_key *k;
     int keylen;
-    
+
+    if (ni == NULL)
+        return;
+
     if (gtk != NULL) {
+        if (kid >= IEEE80211_WEP_NKID) {
+            XYLog("GTK kid out of range: %u\n", kid);
+            return;
+        }
         /* check that key length matches that of group cipher */
         keylen = ieee80211_cipher_keylen(ni->ni_rsngroupcipher);
         if (keylen < 0 || key_len != (size_t)keylen) {
@@ -278,16 +292,20 @@ void AirportItlwmSkywalkInterface::setGTK(const u_int8_t *gtk, size_t key_len, u
             k->k_len = keylen;
             memcpy(k->k_key, gtk, k->k_len);
             /* install the GTK */
-            if ((*ic->ic_set_key)(ic, ni, k) != 0) {
-                XYLog("setting GTK failed\n");
+            int res = (*ic->ic_set_key)(ic, ni, k);
+            if (res == EBUSY) {
+                ni->ni_tx_key_pending_mask |= (1U << (kid & 3));
+                XYLog("setting GTK deferred (EBUSY)\n");
+            } else if (res != 0) {
+                XYLog("setting GTK failed (%d)\n", res);
                 return;
-            }
-            else
+            } else {
                 XYLog("setting GTK successfully\n");
+            }
         }
     }
     
-    if (true) {
+    if (ni->ni_tx_key_pending_mask == 0) {
         ni->ni_flags |= IEEE80211_NODE_TXRXPROT;
 #ifndef IEEE80211_STA_ONLY
         if (ic->ic_opmode != IEEE80211_M_IBSS ||

@@ -210,6 +210,7 @@ struct ieee80211_channel {
 struct ieee80211_node {
     uint8_t ni_bssid[6] = {};
     uint8_t ni_chw = IEEE80211_CHAN_WIDTH_20_NOHT;
+    uint32_t ni_assoc_gen = 0;
 };
 struct iwx_node {
     struct ieee80211_node in_ni;
@@ -347,6 +348,8 @@ struct iwx_softc {
     struct task ba_task;
     struct task mac_ctxt_task;
     struct task chan_ctxt_task;
+    struct task setkey_task;
+    uint32_t sc_assoc_gen = 0;
     struct taskq *sc_nswq = nullptr;
     struct { int refs = 1; } task_refs;
     struct { int uc_intr = 0; } sc_uc;
@@ -476,6 +479,8 @@ public:
     void iwx_leave_bss(struct iwx_softc *) {}
     void iwx_add_task(struct iwx_softc *, struct taskq *, struct task *) {}
     void iwx_del_task(struct iwx_softc *, struct taskq *, struct task *) {}
+    void iwx_drain_setkey_q(struct iwx_softc *) {}
+    void iwx_clear_sta_keys(struct iwx_softc *, struct iwx_node *) {}
     void iwx_stop_device(struct iwx_softc *) {}
     void iwx_reset_tx_ring(struct iwx_softc *, struct iwx_tx_ring *r) { r->queued = r->cur = r->tail = 0; }
     void iwx_clear_oactive(struct iwx_softc *, struct iwx_tx_ring *) {}
