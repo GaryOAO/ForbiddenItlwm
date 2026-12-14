@@ -127,6 +127,7 @@ enum {
     IEEE80211_F_AUTO_JOIN = 1 << 2,
     IEEE80211_F_PSK = 1 << 3,
     IEEE80211_F_DESBSSID = 1 << 4,
+    IEEE80211_F_RSNON = 1 << 21,
     IEEE80211_WPA_PROTO_WPA1 = 1 << 0,
     IEEE80211_WPA_PROTO_WPA2 = 1 << 1,
     IEEE80211_WPA_AKM_PSK = 1 << 0,
@@ -174,6 +175,7 @@ enum {
     IWX_MAX_TVQM_QUEUES = 32,
     IWX_MAX_BAID = 32,
     IWX_INVALID_QUEUE = 0xffff,
+    IWX_SF_UNINIT = 2,
 };
 
 enum iwx_txq_owner_state {
@@ -211,6 +213,7 @@ struct ieee80211_node {
     uint8_t ni_bssid[6] = {};
     uint8_t ni_chw = IEEE80211_CHAN_WIDTH_20_NOHT;
     uint32_t ni_assoc_gen = 0;
+    int ni_port_valid = 1;
 };
 struct iwx_node {
     struct ieee80211_node in_ni;
@@ -349,6 +352,8 @@ struct iwx_softc {
     struct task mac_ctxt_task;
     struct task chan_ctxt_task;
     struct task setkey_task;
+    struct task awdl_start_task;
+    int sc_sf_state = IWX_SF_UNINIT;
     uint32_t sc_assoc_gen = 0;
     struct taskq *sc_nswq = nullptr;
     struct { int refs = 1; } task_refs;
@@ -471,6 +476,7 @@ public:
     }
     int awdlSchedSpCancel(struct iwx_softc *) { return 0; }
     int awdlCoexListener(struct iwx_softc *, bool) { return 0; }
+    void awdlCoexScheduleStart(struct iwx_softc *) {}
     int iwx_run_stop(struct iwx_softc *) { return 0; }
     int iwx_deauth(struct iwx_softc *) { return 0; }
     int iwx_auth(struct iwx_softc *) { return 0; }

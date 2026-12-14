@@ -173,6 +173,7 @@ enum {
     IEEE80211_PROTO_WPA = 1 << 1,
     IEEE80211_F_BGSCAN = 1 << 0,
     IEEE80211_F_ASCAN = 1 << 1,
+    IEEE80211_F_RSNON = 1 << 21,
     IEEE80211_BA_AGREED = 2,
     IEEE80211_FC0_SUBTYPE_DEAUTH = 0xc0,
     IEEE80211_REASON_AUTH_LEAVE = 3,
@@ -200,6 +201,7 @@ enum {
     IWX_STATION_ID = 0,
     IWX_MONITOR_STA_ID = 2,
     IWX_FW_CTXT_ACTION_REMOVE = 3,
+    IWX_SF_UNINIT = 2,
     IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD = 1,
     IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA = 2,
     IWX_DEVICE_FAMILY_22000 = 1,
@@ -390,6 +392,8 @@ struct iwx_softc {
     struct task mac_ctxt_task = {"mac_ctxt"};
     struct task chan_ctxt_task = {"chan_ctxt"};
     struct task setkey_task = {"setkey"};
+    struct task awdl_start_task = {"awdl_start"};
+    int sc_sf_state = IWX_SF_UNINIT;
     TAILQ_HEAD(, iwx_setkey_item) sc_setkey_q;
     uint16_t sc_tid_disable_tx = 0xffff;
     uint16_t sc_tid_disable_tx_desired = 0xffff;
@@ -597,6 +601,7 @@ public:
     int iwx_rm_sta_cmd(struct iwx_softc *, struct iwx_node *);
     int iwx_rm_sta(struct iwx_softc *, struct iwx_node *);
     int iwx_deauth(struct iwx_softc *);
+    void awdlCoexScheduleStart(struct iwx_softc *) {}
     static void iwx_newstate_task(void *);
     static int iwx_newstate(struct ieee80211com *, enum ieee80211_state, int);
     void iwx_stop(struct _ifnet *);

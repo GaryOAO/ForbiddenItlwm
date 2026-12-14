@@ -725,6 +725,7 @@ struct iwx_softc {
     struct task mac_ctxt_task = {"mac_ctxt"};
     struct task chan_ctxt_task = {"chan_ctxt"};
     struct task setkey_task = {"setkey"};
+    struct task awdl_start_task = {"awdl_start"};
     TAILQ_HEAD(, iwx_setkey_item) sc_setkey_q;
     struct { uint16_t qid = IWX_INVALID_QUEUE; } sc_tid_data[17];
     uint32_t sc_assoc_gen = 0;
@@ -1056,6 +1057,7 @@ public:
     void iwx_tx_update_byte_tbl(struct iwx_softc *, struct iwx_tx_ring *, int, int, int) {}
     void iwx_clear_oactive(struct iwx_softc *, struct iwx_tx_ring *) {}
     void awdlAfterCompletion(struct iwx_softc *) {}
+    void awdlCoexScheduleStart(struct iwx_softc *) {}
     void iwx_toggle_tx_ant(struct iwx_softc *, uint8_t *) {}
     int iwx_send_cmd_pdu_status(struct iwx_softc *sc, uint32_t id, uint16_t len, const void *data, uint32_t *status) {
         if (id == IWX_ADD_STA_KEY) {

@@ -118,3 +118,4 @@ subprocess.run(["python3", str(root / "tests/wcl_scan_join_recover.py")], check=
 subprocess.run(["python3", str(root / "tests/iwx_ba_tid.py")], check=True)
 subprocess.run(["python3", str(root / "tests/iwx_key_recovery.py")], check=True)
 subprocess.run(["python3", str(root / "tests/iwx_m4_group_sync.py")], check=True)
+subprocess.run(["python3", str(root / "tests/awdl_shared_phy.py")], check=True)

@@ -26,10 +26,13 @@ static uint8_t etheranyaddr[6] = {};
 
 enum ieee80211_state { IEEE80211_S_INIT, IEEE80211_S_SCAN, IEEE80211_S_AUTH,
     IEEE80211_S_ASSOC, IEEE80211_S_RUN };
-enum { IWX_FLAG_SHUTDOWN = 1, IWX_FLAG_SCANNING = 2, IWX_FW_CTXT_ACTION_ADD = 1,
+enum { IWX_FLAG_SHUTDOWN = 1, IWX_FLAG_SCANNING = 2, IWX_FLAG_HW_ERR = 4, IWX_FW_CTXT_ACTION_ADD = 1,
     IWX_FW_CTXT_ACTION_MODIFY, IWX_FW_CTXT_ACTION_REMOVE, IWX_FW_CTXT_INVALID = 255,
     IWX_MAX_MACS_IN_BINDING = 4, IWX_LMAC_24G_INDEX = 0, IWX_LMAC_5G_INDEX = 1,
-    IWX_PHY_VHT_CHANNEL_MODE20 = 0, IWX_PHY_VHT_CHANNEL_MODE80 = 2,
+    IWX_PHY_VHT_CHANNEL_MODE20 = 0, IWX_PHY_VHT_CHANNEL_MODE40 = 1,
+    IWX_PHY_VHT_CHANNEL_MODE80 = 2, IWX_PHY_VHT_CHANNEL_MODE160 = 3,
+    IWX_SF_FULL_ON = 1, IWX_SF_UNINIT = 2, IWX_SF_INIT_OFF = 3,
+    IEEE80211_F_RSNON = 1 << 21,
     IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA = 0, IWX_UCODE_TLV_CAPA_CDB_SUPPORT = 1,
     IWX_BINDING_CONTEXT_CMD = 10, IWX_REMOVE_STA = 11, IWX_MONITOR_STA_ID = 12,
     IWX_MAC_CONF_GROUP = 1, IWX_FW_CMD_VER_UNKNOWN = 255, kIwxLowLatencyCmd = 3,
@@ -55,9 +58,10 @@ using AbsoluteTime = uint64_t;
 struct Pending { void clear() {} };
 struct ieee80211_channel {};
 struct iwx_phy_ctxt { int id = 0, color = 0; ieee80211_channel *channel = nullptr; };
-struct ieee80211_node {};
+struct ieee80211_node { int ni_port_valid = 1; };
 struct iwx_node : ieee80211_node { iwx_phy_ctxt *in_phyctxt = nullptr; int in_id = 0, in_color = 0; };
 struct ieee80211com { ieee80211_state ic_state = IEEE80211_S_RUN;
+    uint32_t ic_flags = 0;
     ieee80211_node *ic_bss = nullptr; ieee80211_channel ic_channels[256]; };
 struct Ring {};
 struct iwx_softc { ieee80211com sc_ic; int sc_generation = 7, sc_flags = 0;
@@ -83,7 +87,7 @@ static bool awdlCoexProbe = true, awdlCoexWant = true;
 static uint64_t awdlCoexLastCompletionUS, awdlCoexTxPauseUntilUS;
 static const char *awdlCoexQueueStage;
 static bool awdlCoexAdded, awdlCoexTxStaAdded, awdlCoexInFlight, awdlCoexAddrApplied,
-    awdlCoexMulti, awdlCoexMultiActive, awdlCoexMovePending, awdlCoexPromiscLive,
+    awdlCoexMulti, awdlCoexMultiActive, awdlCoexPhyShared, awdlCoexMovePending, awdlCoexPromiscLive,
     awdlCoexPromiscUncertain,
     awdlCoexBaFilterOff, awdlCoexRemoveRequested, awdlStopping, awdlCoexLowLatency,
     awdlCoexAddrKnown, awdlCoexTx, awdlCoexTxHalted;
@@ -140,6 +144,14 @@ static int ieee80211_chan2ieee(ieee80211com *, ieee80211_channel *) { return 6; 
 static uint64_t awdlUptimeUS() { return 1; }
 static int iwx_cmd_id(int, int, int) { return 0; }
 static void clock_interval_to_deadline(int, int, uint64_t *d) { *d = 1; }
+static bool awdlCoexCanSharePhy(iwx_softc *, iwx_node *, ieee80211_channel *, uint8_t) { return false; }
+static void awdlCoexOwnBinding(iwx_softc *, uint32_t action, bool, iwx_binding_cmd *bind) {
+    memset(bind, 0, sizeof(*bind));
+    bind->action = action;
+}
+static void awdlCoexStationBinding(iwx_softc *, iwx_node *, bool, bool, iwx_binding_cmd *bind) {
+    memset(bind, 0, sizeof(*bind));
+}
 struct Loop { bool inGate() { return true; } };
 struct Gate {
     int runAction(IOReturn (*action)(OSObject *, void *, void *, void *, void *), void *p) {
@@ -180,6 +192,8 @@ public:
     static void awdlCoexPublish() {}
     int awdlCoexPickOwn(iwx_softc *, uint8_t *) { return 0; }
     int iwx_phy_ctxt_cmd(iwx_softc *, iwx_phy_ctxt *, int, int, int, int) { return 0; }
+    int iwx_sf_config(iwx_softc *, int) { return 0; }
+    void awdlCoexScheduleStart(iwx_softc *) {}
     uint8_t iwx_lookup_cmd_ver(iwx_softc *, int, int) { return 1; }
     int awdlSchedHandleMac(iwx_softc *, uint32_t) { return 0; }   // unreachable here
     void awdlSchedCh6Remove(iwx_softc *) {}   // channel 6's handle, never added here

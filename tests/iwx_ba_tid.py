@@ -112,6 +112,7 @@ enum {
     IWX_FLAG_STA_ACTIVE = 0x20,
     IWX_FLAG_HW_ERR = 0x80,
     IWX_FLAG_SHUTDOWN = 0x100,
+    IWX_SF_UNINIT = 2,
     IEEE80211_M_STA = 1,
     IEEE80211_M_MONITOR = 8,
     IEEE80211_S_INIT = 0,
@@ -333,6 +334,7 @@ struct iwx_softc {
     uint8_t sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES] = {};
     int8_t sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES] = {};
     int sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES] = {};
+    int sc_sf_state = IWX_SF_UNINIT;
 };
 
 static std::vector<std::string> events;
