@@ -549,7 +549,8 @@ inline unsigned channelFromSpec(uint16_t spec) {
     const unsigned sb = (spec >> 8) & 0x7U;
     unsigned primary = 0;
     if (bw == 0x0000U || bw == 0x1000U) {
-        primary = ch;
+        if (sb == 0)
+            primary = ch;
     } else if (bw == 0x1800U) {
         if (sb < 2 && ch > 2)
             primary = ch - 2U + 4U * sb;

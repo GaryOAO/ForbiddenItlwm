@@ -138,6 +138,41 @@ route = '''        const bool scdRejected = qid == IWX_DQA_CMD_QUEUE && idx < sc
 guard = '((pkt->hdr.group_id & IWX_CMD_FAILED_MSK) && !scdRejected)'
 assert wcl_dispatch.count(route) == wcl_dispatch.count(guard) == 1
 wcl_dispatch = wcl_dispatch.replace(route, '').replace(guard, '(pkt->hdr.group_id & IWX_CMD_FAILED_MSK)')
+# Undo only the WCL scan UID ownership guards covered by wcl_scan_join_recover.py.
+wcl_scan_complete_guard = '''#ifdef AIRPORT_WCL
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_umac_scan_complete)) break;
+                const uint32_t uid = le32toh(notif->uid);
+                if (sc->sc_scan_abort_uid != 0 && uid == sc->sc_scan_abort_uid) {
+                    sc->sc_scan_abort_uid = 0;
+                    getMainCommandGate()->commandWakeup(&sc->sc_scan_abort_uid);
+                    break;
+                }
+                if (sc->sc_scan_uid == 0 || uid != sc->sc_scan_uid)
+                    break;
+#endif
+'''
+wcl_scan_complete_clear = '''#ifdef AIRPORT_WCL
+                if (sc->sc_scan_uid == uid)
+                    sc->sc_scan_uid = 0;
+#endif
+'''
+wcl_scan_iter_guard = '''#ifdef AIRPORT_WCL
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_umac_scan_iter_complete_notif)) break;
+                const uint32_t uid = le32toh(notif->uid);
+                if (sc->sc_scan_abort_uid != 0 && uid == sc->sc_scan_abort_uid)
+                    break;
+                if (sc->sc_scan_uid == 0 || uid != sc->sc_scan_uid)
+                    break;
+#endif
+'''
+assert wcl_dispatch.count(wcl_scan_complete_guard) == 1
+assert wcl_dispatch.count(wcl_scan_complete_clear) == 1
+assert wcl_dispatch.count(wcl_scan_iter_guard) == 1
+wcl_dispatch = (
+    wcl_dispatch.replace(wcl_scan_complete_guard, '')
+    .replace(wcl_scan_complete_clear, '')
+    .replace(wcl_scan_iter_guard, '')
+)
 assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='6413a7f4d3d4d89b364bdbf0b3f51bcb429c399311c0b2ffa00078a18c977589'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).

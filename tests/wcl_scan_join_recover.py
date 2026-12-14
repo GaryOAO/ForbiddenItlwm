@@ -38,6 +38,10 @@ scan_done_start = wcl_src.index("case IEEE80211_EVT_SCAN_DONE:")
 scan_done_end = wcl_src.index("case IEEE80211_EVT_STA_ASSOC_DONE:", scan_done_start)
 scan_done_case = wcl_src[scan_done_start:scan_done_end]
 
+scan_complete_start = iwx_src.index("case IWX_SCAN_COMPLETE_UMAC:")
+scan_complete_end = iwx_src.index("case IWX_MCC_CHUB_UPDATE_CMD:", scan_complete_start)
+scan_notif_cases = iwx_src[scan_complete_start:scan_complete_end]
+
 iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "uint8_t ItlIwx::\niwx_umac_scan_fill_channels("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_umac_scan_abort("),
@@ -160,12 +164,26 @@ enum {
     IWX_FLAG_TXFLUSH = 0x400,
     IWX_LONG_GROUP = 0x1,
     IWX_SCAN_ABORT_UMAC = 0x0f,
+    IWX_SCAN_COMPLETE_UMAC = 0x10,
+    IWX_SCAN_ITERATION_COMPLETE_UMAC = 0x11,
+    IWX_SCAN_OFFLOAD_COMPLETED = 1,
     IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER = 1,
     IWX_PHY_BAND_24 = 0,
     IWX_PHY_BAND_5 = 1,
     IWX_MAX_TID_COUNT = 8,
+    IWX_MAX_TVQM_QUEUES = 32,
     IWX_MAX_BAID = 32,
     IWX_INVALID_QUEUE = 0xffff,
+};
+
+enum iwx_txq_owner_state {
+    IWX_TXQ_FREE = 0,
+    IWX_TXQ_ACTIVE,
+    IWX_TXQ_STOP_PENDING,
+    IWX_TXQ_FLUSHING,
+    IWX_TXQ_DISABLING,
+    IWX_TXQ_RELEASED,
+    IWX_TXQ_QUARANTINED,
 };
 
 #define IWX_WIDE_ID(g, c) (((g) << 8) | (c))
@@ -178,8 +196,12 @@ struct task { const char *name = "t"; };
 struct taskq {};
 static taskq g_systq;
 static taskq *systq = &g_systq;
+static int g_init_task_calls = 0;
 static void task_del(taskq *, task *) {}
-static void task_add(taskq *, task *) {}
+static void task_add(taskq *, task *t) {
+    if (t && t->name && strcmp(t->name, "init") == 0)
+        ++g_init_task_calls;
+}
 
 struct ieee80211_channel {
     uint16_t ic_freq = 0;
@@ -266,6 +288,12 @@ struct iwx_scan_channel_cfg_umac {
     };
 };
 struct iwx_umac_scan_abort { uint32_t uid; uint32_t flags; };
+struct iwx_umac_scan_complete { uint32_t uid; uint32_t status; };
+struct iwx_umac_scan_iter_complete_notif { uint32_t uid; };
+struct iwx_rx_packet { uint8_t data[64]; size_t payload_len = 0; };
+#define SYNC_RESP_STRUCT(var, pkt, type) ((var) = reinterpret_cast<type>((pkt)->data))
+#define IWX_NOTIF_FITS(pkt, type) ((pkt)->payload_len >= sizeof(type))
+struct iwx_tx_ring { int qid = IWX_INVALID_QUEUE; int ring_count = 0; int queued = 0; int cur = 0; int tail = 0; };
 struct iwx_rxba_data { uint8_t baid = 0xff; int tid = 0; };
 
 static uint32_t awdlCoexStationTransitionNext = 0;
@@ -294,6 +322,9 @@ static bool awdlSchedCh6Added = false;
 static bool awdlSchedHandleAdded = false;
 static bool awdlSchedSpActive = false;
 static bool awdlSchedSpAwaitStart = false;
+static bool awdlBackgroundScanActive = false;
+static bool awdlCountryDiscovery = false;
+static bool awdlCountryScanDone = false;
 static struct { int txQueue; bool added; int txState; } awdlPeers[8] = {};
 static constexpr int kCoexBaTxOff = 0;
 static void awdlCoexPublish() {}
@@ -327,11 +358,22 @@ struct iwx_softc {
     int sc_rx_ba_sessions = 0;
     struct { uint16_t start_tidmask = 0; uint16_t stop_tidmask = 0; uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; } ba_rx, ba_tx;
     uint16_t sc_tid_disable_tx = 0xffff;
+    uint16_t sc_tid_disable_tx_desired = 0xffff;
     uint32_t sc_fw_key_table = 0;
     struct { uint16_t qid = IWX_INVALID_QUEUE; } sc_tid_data[17];
+    struct iwx_tx_ring txq[IWX_MAX_TVQM_QUEUES];
+    uint8_t sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES] = {};
+    int8_t sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES] = {};
+    int sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES] = {};
     int8_t sc_gtk_key_offsets[5] = {-1, -1, -1, -1, -1};
     struct iwx_rxba_data sc_rxba_data[IWX_MAX_BAID];
     int sc_tx_timer = 0;
+#ifdef AIRPORT_WCL
+    uint32_t sc_scan_uid = 0;
+    uint32_t sc_scan_next_uid = 0;
+    uint32_t sc_scan_abort_uid = 0;
+    uint8_t sc_scan_aborting = 0;
+#endif
 };
 
 struct WorkLoop { bool inGate() { return true; } };
@@ -350,7 +392,10 @@ struct ItlNativeScan {
 struct NativeScanMock {
     bool pending = false;
     bool draining = false;
+    bool submitted = false;
     bool busy() const { return pending; }
+    bool owns(uint32_t) const { return false; }
+    void finish(int) { pending = false; }
     ItlNativeScan::Request request;
     void reset(int) { pending = false; }
 };
@@ -362,7 +407,9 @@ static int g_scan_abort_cmd_calls = 0;
 static int g_scan_calls = 0;
 static int g_newstate_fail = 0;
 static bool g_inject_endscan_in_abort = false;
+static bool g_cancel_during_abort = false;
 static int g_abort_cmd_ret = 0;
+static uint32_t g_last_abort_uid = 0;
 static std::vector<uint8_t> g_last_filled_channels;
 static std::vector<std::pair<enum ieee80211_state, int>> g_sc_newstate_calls;
 
@@ -383,19 +430,33 @@ public:
     WorkLoop *getMainWorkLoop() { return &wl; }
     CommandGate *getMainCommandGate() { return &gate; }
 
-    int iwx_send_cmd_pdu(struct iwx_softc *sc, uint32_t id, uint32_t, uint16_t, const void *) {
+    int iwx_send_cmd_pdu(struct iwx_softc *sc, uint32_t id, uint32_t, uint16_t, const void *data) {
         if (id == IWX_WIDE_ID(IWX_LONG_GROUP, IWX_SCAN_ABORT_UMAC)) {
             ++g_scan_abort_cmd_calls;
+            g_last_abort_uid = le32toh(static_cast<const struct iwx_umac_scan_abort *>(data)->uid);
             if (g_inject_endscan_in_abort) {
                 g_inject_endscan_in_abort = false;
                 iwx_endscan(sc);
             }
+#ifdef AIRPORT_WCL
+            if (g_cancel_during_abort) {
+                g_cancel_during_abort = false;
+                sc->sc_ic.ic_wcl_join_requested = false;
+                sc->sc_ic.ic_wcl_scan_requested = false;
+            }
+#endif
             return g_abort_cmd_ret;
         }
         return 0;
     }
     int iwx_scan(struct iwx_softc *sc) {
         ++g_scan_calls;
+#ifdef AIRPORT_WCL
+        uint32_t scan_uid = ++sc->sc_scan_next_uid;
+        if (scan_uid == 0)
+            scan_uid = ++sc->sc_scan_next_uid;
+        sc->sc_scan_uid = scan_uid;
+#endif
         struct iwx_scan_channel_cfg_umac buf[64] = {};
         uint8_t n = iwx_umac_scan_fill_channels(sc, buf, 0, 0);
         g_last_filled_channels.clear();
@@ -413,9 +474,30 @@ public:
     int iwx_rs_init(struct iwx_softc *, struct iwx_node *, bool) { return 0; }
     int iwx_run(struct iwx_softc *) { return 0; }
     void iwx_leave_bss(struct iwx_softc *) {}
+    void iwx_add_task(struct iwx_softc *, struct taskq *, struct task *) {}
     void iwx_del_task(struct iwx_softc *, struct taskq *, struct task *) {}
     void iwx_stop_device(struct iwx_softc *) {}
+    void iwx_reset_tx_ring(struct iwx_softc *, struct iwx_tx_ring *r) { r->queued = r->cur = r->tail = 0; }
+    void iwx_clear_oactive(struct iwx_softc *, struct iwx_tx_ring *) {}
+    void iwx_free_tx_ring(struct iwx_softc *, struct iwx_tx_ring *r) { r->qid = IWX_INVALID_QUEUE; r->ring_count = 0; }
     void iwx_clear_reorder_buffer(struct iwx_softc *, struct iwx_rxba_data *) {}
+
+    void deliverScanNotif(struct iwx_softc *sc, int code, uint32_t uid) {
+        iwx_rx_packet raw{}, *pkt = &raw;
+        if (code == IWX_SCAN_COMPLETE_UMAC) {
+            pkt->payload_len = sizeof(iwx_umac_scan_complete);
+            auto *n = reinterpret_cast<iwx_umac_scan_complete *>(pkt->data);
+            n->uid = htole32(uid);
+            n->status = IWX_SCAN_OFFLOAD_COMPLETED;
+        } else {
+            pkt->payload_len = sizeof(iwx_umac_scan_iter_complete_notif);
+            auto *n = reinterpret_cast<iwx_umac_scan_iter_complete_notif *>(pkt->data);
+            n->uid = htole32(uid);
+        }
+        switch (code) {
+            // SCAN_NOTIF_CASES
+        }
+    }
 
     uint8_t iwx_umac_scan_fill_channels(struct iwx_softc *, struct iwx_scan_channel_cfg_umac *, int, int);
     int iwx_umac_scan_abort(struct iwx_softc *);
@@ -590,7 +672,10 @@ static void init_driver(ItlIwx &drv, iwx_node &bss) {
     auto *ic = &sc->sc_ic;
     sc->sc_ucode_api[0] = (1 << IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER);
     sc->sc_generation = 1;
+    sc->init_task.name = "init";
     sc->sc_newstate = mock_net80211_newstate;
+    for (int i = 0; i < IWX_MAX_TVQM_QUEUES; ++i)
+        sc->sc_tvqm_q_tid[i] = -1;
     ic->ic_softc = sc;
     ic->ic_if.if_softc = sc;
     ic->ic_if.if_flags = IFF_UP | IFF_RUNNING;
@@ -602,9 +687,12 @@ static void init_driver(ItlIwx &drv, iwx_node &bss) {
     g_next_scan_calls = 0;
     g_scan_abort_cmd_calls = 0;
     g_scan_calls = 0;
+    g_init_task_calls = 0;
     g_newstate_fail = 0;
     g_inject_endscan_in_abort = false;
+    g_cancel_during_abort = false;
     g_abort_cmd_ret = 0;
+    g_last_abort_uid = 0;
     g_last_filled_channels.clear();
     g_sc_newstate_calls.clear();
 }
@@ -651,6 +739,8 @@ int main() {
     assert(AirportWCL::channelFromSpec(0x4001) == 0);   // 6 GHz ignored
     assert(AirportWCL::channelFromSpec(0x1024) == 0);   // 2G band with 5G chan rejected
     assert(AirportWCL::channelFromSpec(0xd006) == 0);   // 5G band with 2G chan rejected
+    assert(AirportWCL::channelFromSpec(0xd795) == 0);   // 20 MHz with non-zero sideband rejected
+    assert(AirportWCL::channelFromSpec(0x1106) == 0);   // 20 MHz with non-zero sideband rejected
 
 #ifdef AIRPORT_WCL
     // 1. startWCLJoin during active S_SCAN preempts 20-channel scan and runs single-channel pass 1.
@@ -894,6 +984,144 @@ int main() {
         assert(!ic->ic_wcl_join_requested && ic->ic_wcl_join_channel == 0 && ic->ic_wcl_scan_preempt == 0);
         assert(!ic->ic_wcl_scan_requested);
         assert(!(sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)));
+        assert(sc->sc_scan_uid == 0 && sc->sc_scan_abort_uid == 0 && sc->sc_scan_aborting == 0);
+        g_wcl = nullptr;
+    }
+
+    // 5. Abort timeout (g_abort_cmd_ret = ETIMEDOUT): must NOT submit replacement scan or clear IWX_FLAG_SCANNING.
+    {
+        ItlIwx drv;
+        iwx_node bss;
+        init_driver(drv, bss);
+        auto *sc = &drv.com;
+        auto *ic = &sc->sc_ic;
+        ic->ic_event_handler = on_wcl_event;
+
+        IOService iosvc;
+        TimerMock scanTimer, joinTimer;
+        HalServiceMock hal{ic};
+        AirportItlwmSkywalkInterface wcl{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+
+        assert(drv.iwx_scan(sc) == 0);
+        const uint32_t scanA_uid = sc->sc_scan_uid;
+        assert(scanA_uid != 0);
+        g_scan_calls = 0;
+
+        auto join = make_join_req("Home5G", 0xd095);
+        assert(wcl.startWCLJoin(join) == kIOReturnSuccess);
+        assert(ic->ic_wcl_scan_preempt == 1);
+
+        g_abort_cmd_ret = ETIMEDOUT;
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_abort_cmd_calls == 1);
+        assert(g_last_abort_uid == scanA_uid);
+        assert(g_scan_calls == 0);
+        assert(g_init_task_calls == 1);
+        assert((sc->sc_flags & IWX_FLAG_SCANNING) != 0);
+        assert(sc->sc_scan_uid == scanA_uid);
+        assert(ic->ic_wcl_scan_preempt == 0);
+        g_wcl = nullptr;
+    }
+
+    // 6. Cancel during abort (ic_wcl_join_requested cleared while abort sleeps): must NOT submit replacement scan.
+    {
+        ItlIwx drv;
+        iwx_node bss;
+        init_driver(drv, bss);
+        auto *sc = &drv.com;
+        auto *ic = &sc->sc_ic;
+        ic->ic_event_handler = on_wcl_event;
+
+        IOService iosvc;
+        TimerMock scanTimer, joinTimer;
+        HalServiceMock hal{ic};
+        AirportItlwmSkywalkInterface wcl{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+
+        assert(drv.iwx_scan(sc) == 0);
+        g_scan_calls = 0;
+        auto join = make_join_req("Home5G", 0xd095);
+        assert(wcl.startWCLJoin(join) == kIOReturnSuccess);
+        assert(ic->ic_wcl_scan_preempt == 1);
+
+        g_cancel_during_abort = true;
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_abort_cmd_calls == 1);
+        assert(g_scan_calls == 0);
+        assert(!(sc->sc_flags & IWX_FLAG_SCANNING));
+        g_wcl = nullptr;
+    }
+
+    // 7. Late SCAN_ITERATION_COMPLETE_UMAC / SCAN_COMPLETE_UMAC with Scan A's uid after Scan B started
+    //    must NOT complete Scan B or clear Scan B's flags/uid/join channel!
+    {
+        ItlIwx drv;
+        iwx_node bss;
+        init_driver(drv, bss);
+        auto *sc = &drv.com;
+        auto *ic = &sc->sc_ic;
+        ic->ic_event_handler = on_wcl_event;
+
+        IOService iosvc;
+        TimerMock scanTimer, joinTimer;
+        HalServiceMock hal{ic};
+        AirportItlwmSkywalkInterface wcl{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+
+        assert(drv.iwx_scan(sc) == 0);
+        const uint32_t scanA_uid = sc->sc_scan_uid;
+        g_scan_calls = 0;
+
+        auto join = make_join_req("Home5G", 0xd095);
+        assert(wcl.startWCLJoin(join) == kIOReturnSuccess);
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_calls == 1);
+        const uint32_t scanB_uid = sc->sc_scan_uid;
+        assert(scanB_uid != 0 && scanB_uid != scanA_uid);
+        assert(sc->sc_scan_abort_uid == scanA_uid);
+        assert(ic->ic_wcl_join_channel == 149);
+        assert((sc->sc_flags & IWX_FLAG_SCANNING) != 0);
+
+        // Late Scan A iteration complete and terminal complete arrive AFTER Scan B started:
+        drv.deliverScanNotif(sc, IWX_SCAN_ITERATION_COMPLETE_UMAC, scanA_uid);
+        assert(g_endscan_calls == 0);
+        assert((sc->sc_flags & IWX_FLAG_SCANNING) != 0);
+        assert(sc->sc_scan_uid == scanB_uid);
+        assert(ic->ic_wcl_join_channel == 149);
+
+        drv.deliverScanNotif(sc, IWX_SCAN_COMPLETE_UMAC, scanA_uid);
+        assert(g_endscan_calls == 0);
+        assert(sc->sc_scan_abort_uid == 0);
+        assert((sc->sc_flags & IWX_FLAG_SCANNING) != 0);
+        assert(sc->sc_scan_uid == scanB_uid);
+        assert(ic->ic_wcl_join_channel == 149);
+
+        // Even another stray notification with scanA_uid after sc_scan_abort_uid cleared is ignored:
+        drv.deliverScanNotif(sc, IWX_SCAN_COMPLETE_UMAC, scanA_uid);
+        assert(g_endscan_calls == 0);
+        assert((sc->sc_flags & IWX_FLAG_SCANNING) != 0);
+        assert(sc->sc_scan_uid == scanB_uid);
+        assert(ic->ic_wcl_join_channel == 149);
+
+        // Now Scan B's own completion arrives -> completes Scan B cleanly!
+        drv.deliverScanNotif(sc, IWX_SCAN_COMPLETE_UMAC, scanB_uid);
+        assert(g_endscan_calls == 1);
+        assert(!(sc->sc_flags & IWX_FLAG_SCANNING));
+        assert(sc->sc_scan_uid == 0);
+        assert(ic->ic_wcl_join_channel == 0);
         g_wcl = nullptr;
     }
 #else
@@ -924,6 +1152,7 @@ int main() {
 
 program = (
     program.replace("// IWX_FNS", iwx_fns)
+    .replace("// SCAN_NOTIF_CASES", scan_notif_cases)
     .replace("// WCL_FNS", wcl_fns)
     .replace("// WCL_SCAN_DONE_CASE", scan_done_case)
 )

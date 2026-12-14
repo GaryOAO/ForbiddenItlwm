@@ -1393,12 +1393,16 @@ getStaDiagSnapshot(StaDiagSnapshot &out) const
     memset(&out, 0, sizeof(out));
     out.tx_completed_ok = sc->sc_diag.tx_completed_ok;
     out.tx_completed_fail = sc->sc_diag.tx_completed_fail;
+    out.tx_postponed = sc->sc_diag.tx_postponed;
+    out.tx_unknown_status = sc->sc_diag.tx_unknown_status;
     out.ba_notif_ok = sc->sc_diag.ba_notif_ok;
     out.ba_notif_fail = sc->sc_diag.ba_notif_fail;
     out.sta_tid_disable_tx = sc->sc_tid_disable_tx;
     out.fw_key_table = sc->sc_fw_key_table;
-    out.key_install_ok = sc->sc_diag.key_install_ok;
-    out.key_install_fail = sc->sc_diag.key_install_fail;
+    out.key_submitted = sc->sc_diag.key_submitted;
+    out.key_confirmed = sc->sc_diag.key_confirmed;
+    out.key_failed = sc->sc_diag.key_failed;
+    out.key_timeout = sc->sc_diag.key_timeout;
     out.m4_acked_count = sc->sc_diag.m4_acked_count;
     out.rekey_count = sc->sc_diag.rekey_count;
     uint16_t ba_mask = 0;
@@ -4632,7 +4636,13 @@ iwx_tvqm_alloc_txq(struct iwx_softc *sc, int tid, int ssn)
     
     if (queue < 0)
         return queue;
+    if (queue >= int(nitems(sc->txq)) ||
+        sc->sc_tvqm_q_state[queue] != IWX_TXQ_FREE)
+        return -EBUSY;
     sc->sc_tid_data[tid].qid = queue;
+    sc->sc_tvqm_q_state[queue] = IWX_TXQ_ACTIVE;
+    sc->sc_tvqm_q_tid[queue] = int8_t(tid);
+    sc->sc_tvqm_q_gen[queue] = sc->sc_generation;
     return queue;
 }
 
@@ -4896,7 +4906,14 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
         goto fail;
     }
 #endif
-    if (!ownerCurrent()) {
+    if (!spareMonitorAuxSlot && !spareBaSlot &&
+        (sc->txq[fwqid].qid != IWX_INVALID_QUEUE || sc->txq[fwqid].ring_count != 0)) {
+        failureStage = "queue-not-free";
+        err = -EBUSY;
+        goto fail;
+    }
+    if (!ownerCurrent() || enableGen != sc->sc_generation ||
+        (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR))) {
         failureStage = "stale-peer";
         err = -ECANCELED;
         goto fail;
@@ -4961,37 +4978,86 @@ iwx_tvqm_disable_txq(struct iwx_softc *sc, int tid, int qid, int generation)
     if (tid >= 0 && tid < int(nitems(sc->sc_tid_data)))
         sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
 
-    if (generation == sc->sc_generation &&
-        !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)) &&
-        (sc->sc_flags & IWX_FLAG_STA_ACTIVE)) {
-        if (tid >= 0 && tid < 16)
-            (void)iwx_flush_sta_tids(sc, IWX_STATION_ID, uint16_t(1U << tid));
-        if (generation == sc->sc_generation &&
-            !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)) &&
-            (sc->sc_flags & IWX_FLAG_STA_ACTIVE)) {
-            struct iwx_tx_queue_cfg_cmd disableCmd = {};
-            struct iwx_rx_packet *pkt;
-            struct iwx_tx_queue_cfg_rsp *resp;
-            disableCmd.sta_id = IWX_STATION_ID;
-            disableCmd.tid = static_cast<uint8_t>(tid);
-            disableCmd.flags = htole16(0);
-            struct iwx_host_cmd disableHcmd = {
-                .id = IWX_SCD_QUEUE_CFG,
-                .len = { sizeof(disableCmd), },
-                .data = { &disableCmd, },
-                .flags = IWX_CMD_WANT_RESP,
-                .resp_pkt_len = sizeof(*pkt) + sizeof(*resp),
-            };
-            if (iwx_send_cmd(sc, &disableHcmd) == 0)
-                iwx_free_resp(sc, &disableHcmd);
+    const bool validQid = (qid >= 0 && qid < int(nitems(sc->txq)));
+    if (generation != sc->sc_generation)
+        return;
+
+    if ((sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)) ||
+        !(sc->sc_flags & IWX_FLAG_STA_ACTIVE)) {
+        if (validQid && (sc->sc_tvqm_q_state[qid] != IWX_TXQ_FREE ||
+                         sc->txq[qid].qid != IWX_INVALID_QUEUE)) {
+            sc->sc_tvqm_q_state[qid] = IWX_TXQ_QUARANTINED;
         }
+        return;
     }
 
-    if (generation == sc->sc_generation &&
-        qid >= 0 && qid < int(nitems(sc->txq))) {
+    if (validQid && sc->sc_tvqm_q_state[qid] != IWX_TXQ_FREE) {
+        sc->sc_tvqm_q_state[qid] = IWX_TXQ_FLUSHING;
+        if (tid >= 0 && tid < IWX_MAX_TID_COUNT)
+            sc->sc_tvqm_q_tid[qid] = int8_t(tid);
+        sc->sc_tvqm_q_gen[qid] = generation;
+    }
+
+    int err = -1;
+    if (tid >= 0 && tid < 16)
+        err = iwx_flush_sta_tids(sc, IWX_STATION_ID, uint16_t(1U << tid));
+
+    if (generation != sc->sc_generation)
+        return;
+
+    if (err != 0 || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)) ||
+        !(sc->sc_flags & IWX_FLAG_STA_ACTIVE)) {
+        if (validQid && (sc->sc_tvqm_q_state[qid] != IWX_TXQ_FREE ||
+                         sc->txq[qid].qid != IWX_INVALID_QUEUE)) {
+            sc->sc_tvqm_q_state[qid] = IWX_TXQ_QUARANTINED;
+        }
+        return;
+    }
+
+    if (validQid && sc->sc_tvqm_q_state[qid] != IWX_TXQ_FREE)
+        sc->sc_tvqm_q_state[qid] = IWX_TXQ_DISABLING;
+
+    struct iwx_tx_queue_cfg_cmd disableCmd = {};
+    struct iwx_rx_packet *pkt = NULL;
+    struct iwx_tx_queue_cfg_rsp *resp = NULL;
+    disableCmd.sta_id = IWX_STATION_ID;
+    disableCmd.tid = static_cast<uint8_t>(tid);
+    disableCmd.flags = htole16(0);
+    struct iwx_host_cmd disableHcmd = {
+        .id = IWX_SCD_QUEUE_CFG,
+        .len = { sizeof(disableCmd), },
+        .data = { &disableCmd, },
+        .flags = IWX_CMD_WANT_RESP,
+        .resp_pkt_len = sizeof(*pkt) + sizeof(*resp),
+    };
+    err = iwx_send_cmd(sc, &disableHcmd);
+    pkt = disableHcmd.resp_pkt;
+    const bool disableOk = (err == 0 && pkt != NULL &&
+                            !(pkt->hdr.group_id & IWX_CMD_FAILED_MSK) &&
+                            iwx_rx_packet_payload_len(pkt) >= sizeof(*resp));
+    if (pkt != NULL)
+        iwx_free_resp(sc, &disableHcmd);
+
+    if (generation != sc->sc_generation)
+        return;
+
+    if (!disableOk || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)) ||
+        !(sc->sc_flags & IWX_FLAG_STA_ACTIVE)) {
+        if (validQid && (sc->sc_tvqm_q_state[qid] != IWX_TXQ_FREE ||
+                         sc->txq[qid].qid != IWX_INVALID_QUEUE)) {
+            sc->sc_tvqm_q_state[qid] = IWX_TXQ_QUARANTINED;
+        }
+        return;
+    }
+
+    if (validQid) {
+        sc->sc_tvqm_q_state[qid] = IWX_TXQ_RELEASED;
         iwx_reset_tx_ring(sc, &sc->txq[qid]);
         iwx_clear_oactive(sc, &sc->txq[qid]);
         iwx_free_tx_ring(sc, &sc->txq[qid]);
+        sc->sc_tvqm_q_state[qid] = IWX_TXQ_FREE;
+        sc->sc_tvqm_q_tid[qid] = -1;
+        sc->sc_tvqm_q_gen[qid] = 0;
     }
 }
 
@@ -5896,41 +5962,72 @@ iwx_ba_task(void *arg)
             break;
         if (sc->ba_tx.stop_tidmask & (1U << tid)) {
             int stop_qid = sc->ba_tx.stop_qid[tid];
-            sc->ba_tx.stop_tidmask &= ~(1U << tid);
-            sc->ba_tx.stop_qid[tid] = IWX_INVALID_QUEUE;
-            sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
-            sc->sc_tid_disable_tx |= (1U << tid);
-            if ((sc->sc_flags & IWX_FLAG_STA_ACTIVE) && ic->ic_bss != NULL &&
-                !(sc->sc_flags & IWX_FLAG_HW_ERR)) {
-                if (that->iwx_nic_lock(sc)) {
-                    struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
-                    struct iwx_add_sta_cmd cmd;
-                    uint32_t status = IWX_ADD_STA_SUCCESS;
-                    memset(&cmd, 0, sizeof(cmd));
-                    cmd.sta_id = IWX_STATION_ID;
-                    cmd.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
-                    cmd.add_modify = IWX_STA_MODE_MODIFY;
-                    cmd.tid_disable_tx = htole16(sc->sc_tid_disable_tx);
-                    cmd.modify_mask = IWX_STA_MODIFY_TID_DISABLE_TX;
-                    (void)that->iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
-                    if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
-                        that->iwx_nic_unlock(sc);
-                        splx(s);
-                        return;
-                    }
-                    that->iwx_tvqm_disable_txq(sc, tid, stop_qid, generation);
-                    if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
-                        that->iwx_nic_unlock(sc);
-                        splx(s);
-                        return;
-                    }
-                    that->iwx_nic_unlock(sc);
+            if (sc->sc_flags & IWX_FLAG_HW_ERR) {
+                sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
+                sc->sc_tid_disable_tx_desired |= (1U << tid);
+                if (stop_qid >= 0 && stop_qid < int(nitems(sc->sc_tvqm_q_state)) &&
+                    (sc->sc_tvqm_q_state[stop_qid] != IWX_TXQ_FREE ||
+                     sc->txq[stop_qid].qid != IWX_INVALID_QUEUE)) {
+                    sc->sc_tvqm_q_state[stop_qid] = IWX_TXQ_QUARANTINED;
                 }
-            } else if (generation == sc->sc_generation &&
-                       stop_qid >= 0 && stop_qid < int(nitems(sc->txq))) {
-                that->iwx_reset_tx_ring(sc, &sc->txq[stop_qid]);
-                that->iwx_clear_oactive(sc, &sc->txq[stop_qid]);
-                that->iwx_free_tx_ring(sc, &sc->txq[stop_qid]);
+                sc->ba_tx.stop_tidmask &= ~(1U << tid);
+                sc->ba_tx.stop_qid[tid] = IWX_INVALID_QUEUE;
+            } else if (!(sc->sc_flags & IWX_FLAG_STA_ACTIVE) || ic->ic_bss == NULL) {
+                sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
+                sc->sc_tid_disable_tx_desired |= (1U << tid);
+                if (stop_qid >= 0 && stop_qid < int(nitems(sc->sc_tvqm_q_state)) &&
+                    (sc->sc_tvqm_q_state[stop_qid] != IWX_TXQ_FREE ||
+                     sc->txq[stop_qid].qid != IWX_INVALID_QUEUE)) {
+                    sc->sc_tvqm_q_state[stop_qid] = IWX_TXQ_QUARANTINED;
+                }
+                sc->ba_tx.stop_tidmask &= ~(1U << tid);
+                sc->ba_tx.stop_qid[tid] = IWX_INVALID_QUEUE;
+            } else {
+                if (!that->iwx_nic_lock(sc)) {
+                    if (!(sc->sc_flags & IWX_FLAG_SHUTDOWN))
+                        that->iwx_add_task(sc, systq, &sc->ba_task);
+                    splx(s);
+                    return;
+                }
+                sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
+                sc->sc_tid_disable_tx_desired |= (1U << tid);
+                struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
+                struct iwx_add_sta_cmd cmd;
+                uint32_t status = IWX_ADD_STA_SUCCESS;
+                uint16_t desired = sc->sc_tid_disable_tx | (1U << tid);
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.sta_id = IWX_STATION_ID;
+                cmd.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
+                cmd.add_modify = IWX_STA_MODE_MODIFY;
+                cmd.tid_disable_tx = htole16(desired);
+                cmd.modify_mask = IWX_STA_MODIFY_TID_DISABLE_TX;
+                err = that->iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+                if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
+                    that->iwx_nic_unlock(sc);
+                    splx(s);
+                    return;
+                }
+                if (err != 0 || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
+                    if (stop_qid >= 0 && stop_qid < int(nitems(sc->sc_tvqm_q_state)) &&
+                        (sc->sc_tvqm_q_state[stop_qid] != IWX_TXQ_FREE ||
+                         sc->txq[stop_qid].qid != IWX_INVALID_QUEUE)) {
+                        sc->sc_tvqm_q_state[stop_qid] = IWX_TXQ_QUARANTINED;
+                    }
+                    sc->ba_tx.stop_tidmask &= ~(1U << tid);
+                    sc->ba_tx.stop_qid[tid] = IWX_INVALID_QUEUE;
+                    that->iwx_nic_unlock(sc);
+                    continue;
+                }
+                sc->sc_tid_disable_tx = desired;
+                sc->ba_tx.stop_tidmask &= ~(1U << tid);
+                sc->ba_tx.stop_qid[tid] = IWX_INVALID_QUEUE;
+                that->iwx_tvqm_disable_txq(sc, tid, stop_qid, generation);
+                if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
+                    that->iwx_nic_unlock(sc);
+                    splx(s);
+                    return;
+                }
+                that->iwx_nic_unlock(sc);
             }
         }
     }
@@ -5976,7 +6073,8 @@ iwx_ba_task(void *arg)
             qid = -1;
             ba = &ni->ni_tx_ba[tid];
             XYLog("%s ba_tx_start tid=%d, ssn=%d\n", __FUNCTION__, tid, ba->ba_winstart);
-            if (!(sc->sc_flags & IWX_FLAG_STA_ACTIVE) || ic->ic_bss == NULL || ic->ic_bss != ni) {
+            if (!(sc->sc_flags & IWX_FLAG_STA_ACTIVE) || (sc->sc_flags & IWX_FLAG_HW_ERR) ||
+                ic->ic_bss == NULL || ic->ic_bss != ni) {
                 err = -1;
                 goto out;
             }
@@ -6023,6 +6121,7 @@ iwx_ba_task(void *arg)
                     goto out_rollback_queue;
                 }
                 sc->sc_tid_disable_tx = next_tid_disable_tx;
+                sc->sc_tid_disable_tx_desired = (sc->sc_tid_disable_tx_desired & ~(1U << tid));
             }
             ring = &sc->txq[qid];
             ba->ba_winstart = IWX_AGG_SSN_TO_TXQ_IDX(ring->cur, ring->ring_count);
@@ -6032,7 +6131,7 @@ iwx_ba_task(void *arg)
             XYLog("%s tx queue alloc succeed qid=%d ssn=%d\n", __FUNCTION__, qid, ba->ba_winstart);
             goto out;
         out_rollback_queue:
-            sc->sc_tid_disable_tx |= (1U << tid);
+            sc->sc_tid_disable_tx_desired |= (1U << tid);
             that->iwx_tvqm_disable_txq(sc, tid, qid, generation);
             if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
                 that->iwx_nic_unlock(sc);
@@ -6147,8 +6246,15 @@ iwx_ampdu_tx_stop(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t ti
     if (sc->ba_tx.stop_tidmask & (1U << tid))
         return;
 
-    sc->ba_tx.stop_qid[tid] = sc->sc_tid_data[tid].qid;
+    uint16_t stop_qid = sc->sc_tid_data[tid].qid;
+    sc->ba_tx.stop_qid[tid] = stop_qid;
     sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
+    sc->sc_tid_disable_tx_desired |= (1U << tid);
+    if (stop_qid < nitems(sc->sc_tvqm_q_state)) {
+        sc->sc_tvqm_q_state[stop_qid] = IWX_TXQ_STOP_PENDING;
+        sc->sc_tvqm_q_tid[stop_qid] = int8_t(tid);
+        sc->sc_tvqm_q_gen[stop_qid] = sc->sc_generation;
+    }
     ic->ic_stats.is_ht_tx_ba_agreements--;
     sc->ba_tx.stop_tidmask |= (1U << tid);
     if (!(sc->sc_flags & IWX_FLAG_SHUTDOWN))
@@ -14037,13 +14143,22 @@ iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
         }
         awdlTxLog("single-frame firmware completion queue %d status %d\n", awdlMonitorQueue, status);
     }
-    txfail = (status != IWX_TX_STATUS_SUCCESS);
+    txfail = (status >= IWX_TX_STATUS_FAIL_INTERNAL_CROSSED_RETRY) ||
+        (status != IWX_TX_STATUS_SUCCESS &&
+         status != IWX_TX_STATUS_DIRECT_DONE &&
+         !(status >= IWX_TX_STATUS_POSTPONE_DELAY &&
+           status <= IWX_TX_STATUS_POSTPONE_CALC_TTAK));
 
     if (!coexFrame && !burstFrame) {
         if (status == IWX_TX_STATUS_SUCCESS || status == IWX_TX_STATUS_DIRECT_DONE)
             sc->sc_diag.tx_completed_ok++;
+        else if (status >= IWX_TX_STATUS_POSTPONE_DELAY &&
+                 status <= IWX_TX_STATUS_POSTPONE_CALC_TTAK)
+            sc->sc_diag.tx_postponed++;
         else if (status >= IWX_TX_STATUS_FAIL_INTERNAL_CROSSED_RETRY)
             sc->sc_diag.tx_completed_fail++;
+        else
+            sc->sc_diag.tx_unknown_status++;
     }
     
     if (txfail) {
@@ -16488,7 +16603,10 @@ iwx_flush_sta_tids(struct iwx_softc *sc, int sta_id, uint16_t tids)
         if (qid >= nitems(sc->txq) || tid >= nitems(sc->sc_tid_data))
             continue;
 
-        if (sc->sc_tid_data[tid].qid != qid)
+        if (sc->sc_tid_data[tid].qid != qid &&
+            !(sta_id == IWX_STATION_ID &&
+              sc->sc_tvqm_q_tid[qid] == int8_t(tid) &&
+              sc->sc_tvqm_q_state[qid] != IWX_TXQ_FREE))
             continue;
         txq = &sc->txq[qid];
         
@@ -16734,8 +16852,10 @@ iwx_add_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
     add_sta_cmd.add_modify = update ? 1 : 0;
     add_sta_cmd.station_flags_msk
     |= htole32(IWX_STA_FLG_FAT_EN_MSK | IWX_STA_FLG_MIMO_EN_MSK);
-    if (!update)
+    if (!update) {
         sc->sc_tid_disable_tx = 0xffff;
+        sc->sc_tid_disable_tx_desired = 0xffff;
+    }
     add_sta_cmd.tid_disable_tx = htole16(sc->sc_tid_disable_tx);
         
     if ((in->in_ni.ni_flags & IEEE80211_NODE_HT) ||
@@ -16929,11 +17049,16 @@ iwx_rm_sta(struct iwx_softc *sc, struct iwx_node *in)
     sc->ba_tx.start_tidmask = 0;
     sc->ba_tx.stop_tidmask = 0;
     sc->sc_tid_disable_tx = 0xffff;
+    sc->sc_tid_disable_tx_desired = 0xffff;
     sc->sc_fw_key_table = 0;
     for (i = 0; i < IWX_MAX_TID_COUNT; i++)
         sc->ba_tx.stop_qid[i] = IWX_INVALID_QUEUE;
     for (i = 0; i < nitems(sc->sc_tid_data); i++)
         sc->sc_tid_data[i].qid = IWX_INVALID_QUEUE;
+    for (i = 0; i < int(nitems(sc->sc_tvqm_q_state)); i++) {
+        if (sc->sc_tvqm_q_state[i] != IWX_TXQ_FREE)
+            sc->sc_tvqm_q_state[i] = IWX_TXQ_QUARANTINED;
+    }
     for (i = 0; i < IEEE80211_NUM_TID; i++) {
         struct ieee80211_tx_ba *ba = &ni->ni_tx_ba[i];
         if (ba->ba_state != IEEE80211_BA_AGREED)
@@ -17540,7 +17665,13 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
     hcmd.len[0] = (uint16_t)req_len;
     hcmd.data[0] = (void *)req;
     hcmd.flags |= async ? IWX_CMD_ASYNC : 0;
-#ifndef AIRPORT_WCL
+#ifdef AIRPORT_WCL
+    uint32_t scan_uid = ++sc->sc_scan_next_uid;
+    if (scan_uid == 0)
+        scan_uid = ++sc->sc_scan_next_uid;
+    sc->sc_scan_uid = scan_uid;
+    req->uid = htole32(scan_uid);
+#else
     req->uid = htole32(nativeScan.pending ? nativeScan.uid : 0);
 #endif
     
@@ -17705,6 +17836,10 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
     else
         err = iwx_fill_probe_req_v1(sc, &tailv1->preq);
     if (err) {
+#ifdef AIRPORT_WCL
+        if (sc->sc_scan_uid == scan_uid)
+            sc->sc_scan_uid = 0;
+#endif
         ::free(req);
         return err;
     }
@@ -17719,7 +17854,10 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
     if (normalScan) nativeNormalScanInFlight = true;
 #endif
     err = iwx_send_cmd(sc, &hcmd);
-#ifndef AIRPORT_WCL
+#ifdef AIRPORT_WCL
+    if (err && sc->sc_scan_uid == scan_uid)
+        sc->sc_scan_uid = 0;
+#else
     if (err && normalScan && scanGeneration == sc->sc_generation)
         nativeNormalScanInFlight = false;
 #endif
@@ -17780,7 +17918,13 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
     hcmd.len[0] = (uint16_t)req_len;
     hcmd.data[0] = (void *)req;
     hcmd.flags |= async ? IWX_CMD_ASYNC : 0;
-#ifndef AIRPORT_WCL
+#ifdef AIRPORT_WCL
+    uint32_t scan_uid = ++sc->sc_scan_next_uid;
+    if (scan_uid == 0)
+        scan_uid = ++sc->sc_scan_next_uid;
+    sc->sc_scan_uid = scan_uid;
+    req->uid = htole32(scan_uid);
+#else
     req->uid = htole32(nativeScan.pending ? nativeScan.uid : 0);
 #endif
     
@@ -17840,7 +17984,10 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
     
     err = iwx_fill_probe_req(sc, &req->scan_params.probe_params.preq);
     if (err) {
-#ifndef AIRPORT_WCL
+#ifdef AIRPORT_WCL
+        if (sc->sc_scan_uid == scan_uid)
+            sc->sc_scan_uid = 0;
+#else
         ::free(req);
 #endif
         return err;
@@ -17883,7 +18030,10 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
     if (normalScan) nativeNormalScanInFlight = true;
 #endif
     err = iwx_send_cmd(sc, &hcmd);
-#ifndef AIRPORT_WCL
+#ifdef AIRPORT_WCL
+    if (err && sc->sc_scan_uid == scan_uid)
+        sc->sc_scan_uid = 0;
+#else
     if (err && normalScan && scanGeneration == sc->sc_generation)
         nativeNormalScanInFlight = false;
 #endif
@@ -17944,7 +18094,13 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
     hcmd.len[0] = (uint16_t)req_len;
     hcmd.data[0] = (void *)req;
     hcmd.flags |= async ? IWX_CMD_ASYNC : 0;
-#ifndef AIRPORT_WCL
+#ifdef AIRPORT_WCL
+    uint32_t scan_uid = ++sc->sc_scan_next_uid;
+    if (scan_uid == 0)
+        scan_uid = ++sc->sc_scan_next_uid;
+    sc->sc_scan_uid = scan_uid;
+    req->uid = htole32(scan_uid);
+#else
     req->uid = htole32(nativeScan.pending ? nativeScan.uid : 0);
 #endif
     
@@ -18003,7 +18159,10 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
     
     err = iwx_fill_probe_req(sc, &req->scan_params.probe_params.preq);
     if (err) {
-#ifndef AIRPORT_WCL
+#ifdef AIRPORT_WCL
+        if (sc->sc_scan_uid == scan_uid)
+            sc->sc_scan_uid = 0;
+#else
         ::free(req);
 #endif
         return err;
@@ -18040,7 +18199,10 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
     if (normalScan) nativeNormalScanInFlight = true;
 #endif
     err = iwx_send_cmd(sc, &hcmd);
-#ifndef AIRPORT_WCL
+#ifdef AIRPORT_WCL
+    if (err && sc->sc_scan_uid == scan_uid)
+        sc->sc_scan_uid = 0;
+#else
     if (err && normalScan && scanGeneration == sc->sc_generation)
         nativeNormalScanInFlight = false;
 #endif
@@ -18753,12 +18915,39 @@ int ItlIwx::
 iwx_umac_scan_abort(struct iwx_softc *sc)
 {
     struct iwx_umac_scan_abort cmd = { 0 };
+#ifdef AIRPORT_WCL
+    const int generation = sc->sc_generation;
+    const uint32_t abort_uid = sc->sc_scan_uid;
+    int err;
 
+    cmd.uid = htole32(abort_uid);
+    if (abort_uid != 0)
+        sc->sc_scan_abort_uid = abort_uid;
+    sc->sc_scan_uid = 0;
+    sc->sc_scan_aborting = 1;
+    err = iwx_send_cmd_pdu(sc,
+                           IWX_WIDE_ID(IWX_LONG_GROUP, IWX_SCAN_ABORT_UMAC),
+                           0, sizeof(cmd), &cmd);
+    if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN))
+        return err ? err : ECANCELED;
+    sc->sc_scan_aborting = 0;
+    if (err != 0) {
+        if (sc->sc_scan_uid == 0 && abort_uid != 0) {
+            sc->sc_scan_uid = abort_uid;
+            if (sc->sc_scan_abort_uid == abort_uid)
+                sc->sc_scan_abort_uid = 0;
+        }
+        return err;
+    }
+    sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
+    return 0;
+#else
     /* Clear active scan expectation before sleeping on the abort command. */
     sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
     return iwx_send_cmd_pdu(sc,
                             IWX_WIDE_ID(IWX_LONG_GROUP, IWX_SCAN_ABORT_UMAC),
                             0, sizeof(cmd), &cmd);
+#endif
 }
 
 int ItlIwx::
@@ -18766,7 +18955,9 @@ iwx_scan_abort(struct iwx_softc *sc)
 {
     XYLog("%s\n", __FUNCTION__);
 
+#ifndef AIRPORT_WCL
     sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
+#endif
     return iwx_umac_scan_abort(sc);
 }
 
@@ -23005,9 +23196,9 @@ iwx_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
     int err = that->iwx_send_cmd_pdu(sc, IWX_ADD_STA_KEY, IWX_CMD_ASYNC,
                             sizeof(cmd), &cmd);
     if (err) {
-        sc->sc_diag.key_install_fail++;
+        sc->sc_diag.key_failed++;
     } else {
-        sc->sc_diag.key_install_ok++;
+        sc->sc_diag.key_submitted++;
         if (cmd.common.key_offset < 32)
             sc->sc_fw_key_table |= (1U << cmd.common.key_offset);
     }
@@ -23159,14 +23350,24 @@ iwx_newstate_task(void *psc)
                         splx(s);
                         return;
                     }
+                    if (err != 0) {
+                        ic->ic_wcl_scan_preempt = 0;
+                        goto out;
+                    }
+                    if (!ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested) {
+                        splx(s);
+                        return;
+                    }
                     goto next_scan;
                 }
                 if (!ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested && arg == 0) {
-                    (void)that->iwx_scan_abort(sc);
+                    err = that->iwx_scan_abort(sc);
                     if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
                         splx(s);
                         return;
                     }
+                    if (err != 0)
+                        goto out;
                     if (ic->ic_wcl_join_requested || ic->ic_wcl_scan_requested) {
                         ic->ic_wcl_scan_preempt = 0;
                         goto next_scan;
@@ -23364,7 +23565,8 @@ iwx_endscan(struct iwx_softc *sc)
         return;
 
 #ifdef AIRPORT_WCL
-    if (ic->ic_wcl_scan_preempt) {
+    if (ic->ic_wcl_scan_preempt ||
+        (sc->sc_scan_uid == 0 && (sc->sc_scan_aborting || sc->sc_scan_abort_uid != 0))) {
         sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
         return;
     }
@@ -24560,11 +24762,27 @@ iwx_stop(struct _ifnet *ifp)
     sc->ba_tx.start_tidmask = 0;
     sc->ba_tx.stop_tidmask = 0;
     sc->sc_tid_disable_tx = 0xffff;
+    sc->sc_tid_disable_tx_desired = 0xffff;
     sc->sc_fw_key_table = 0;
+#ifdef AIRPORT_WCL
+    sc->sc_scan_uid = 0;
+    sc->sc_scan_abort_uid = 0;
+    sc->sc_scan_aborting = 0;
+#endif
     for (i = 0; i < IWX_MAX_TID_COUNT; i++)
         sc->ba_tx.stop_qid[i] = IWX_INVALID_QUEUE;
     for (i = 0; i < nitems(sc->sc_tid_data); i++)
         sc->sc_tid_data[i].qid = IWX_INVALID_QUEUE;
+    for (i = 0; i < int(nitems(sc->sc_tvqm_q_state)); i++) {
+        if (sc->sc_tvqm_q_state[i] != IWX_TXQ_FREE) {
+            iwx_reset_tx_ring(sc, &sc->txq[i]);
+            iwx_clear_oactive(sc, &sc->txq[i]);
+            iwx_free_tx_ring(sc, &sc->txq[i]);
+            sc->sc_tvqm_q_state[i] = IWX_TXQ_FREE;
+            sc->sc_tvqm_q_tid[i] = -1;
+            sc->sc_tvqm_q_gen[i] = 0;
+        }
+    }
     for (i = 0; i < nitems(sc->sc_gtk_key_offsets); i++)
         sc->sc_gtk_key_offsets[i] = -1;
     
@@ -25348,6 +25566,17 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_SCAN_COMPLETE_UMAC: {
                 struct iwx_umac_scan_complete *notif;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwx_umac_scan_complete *);
+#ifdef AIRPORT_WCL
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_umac_scan_complete)) break;
+                const uint32_t uid = le32toh(notif->uid);
+                if (sc->sc_scan_abort_uid != 0 && uid == sc->sc_scan_abort_uid) {
+                    sc->sc_scan_abort_uid = 0;
+                    getMainCommandGate()->commandWakeup(&sc->sc_scan_abort_uid);
+                    break;
+                }
+                if (sc->sc_scan_uid == 0 || uid != sc->sc_scan_uid)
+                    break;
+#endif
 #ifndef AIRPORT_WCL
                 if (!IWX_NOTIF_FITS(pkt, struct iwx_umac_scan_complete)) break;
                 const uint32_t uid = le32toh(notif->uid);
@@ -25383,12 +25612,24 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                     getMainCommandGate()->commandWakeup(&awdlCountryDiscovery);
                 }
                 iwx_endscan(sc);
+#ifdef AIRPORT_WCL
+                if (sc->sc_scan_uid == uid)
+                    sc->sc_scan_uid = 0;
+#endif
                 break;
             }
                 
             case IWX_SCAN_ITERATION_COMPLETE_UMAC: {
                 struct iwx_umac_scan_iter_complete_notif *notif;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwx_umac_scan_iter_complete_notif *);
+#ifdef AIRPORT_WCL
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_umac_scan_iter_complete_notif)) break;
+                const uint32_t uid = le32toh(notif->uid);
+                if (sc->sc_scan_abort_uid != 0 && uid == sc->sc_scan_abort_uid)
+                    break;
+                if (sc->sc_scan_uid == 0 || uid != sc->sc_scan_uid)
+                    break;
+#endif
 #ifndef AIRPORT_WCL
                 if (!IWX_NOTIF_FITS(pkt, struct iwx_umac_scan_iter_complete_notif)) break;
                 if (le32toh(notif->uid) || nativeScan.busy()) break;
@@ -27889,7 +28130,19 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     task_set(&sc->mac_ctxt_task, iwx_mac_ctxt_task, sc, "iwx_mac_ctxt_task");
     task_set(&sc->chan_ctxt_task, iwx_chan_ctxt_task, sc, "iwx_chan_ctxt_task");
     sc->sc_tid_disable_tx = 0xffff;
+    sc->sc_tid_disable_tx_desired = 0xffff;
     sc->sc_fw_key_table = 0;
+#ifdef AIRPORT_WCL
+    sc->sc_scan_uid = 0;
+    sc->sc_scan_next_uid = 0;
+    sc->sc_scan_abort_uid = 0;
+    sc->sc_scan_aborting = 0;
+#endif
+    for (i = 0; i < int(nitems(sc->sc_tvqm_q_state)); i++) {
+        sc->sc_tvqm_q_state[i] = IWX_TXQ_FREE;
+        sc->sc_tvqm_q_tid[i] = -1;
+        sc->sc_tvqm_q_gen[i] = 0;
+    }
     for (i = 0; i < IWX_MAX_TID_COUNT; i++)
         sc->ba_tx.stop_qid[i] = IWX_INVALID_QUEUE;
     for (i = 0; i < nitems(sc->sc_tid_data); i++)

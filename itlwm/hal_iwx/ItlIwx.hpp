@@ -299,14 +299,18 @@ public:
     struct StaDiagSnapshot {
         uint64_t tx_completed_ok;
         uint64_t tx_completed_fail;
+        uint64_t tx_postponed;
+        uint64_t tx_unknown_status;
         uint64_t ba_notif_ok;
         uint64_t ba_notif_fail;
         uint16_t sta_tid_ba_mask;
         uint16_t sta_tid_disable_tx;
         uint16_t sta_tid_qids[16];
         uint32_t fw_key_table;
-        uint32_t key_install_ok;
-        uint32_t key_install_fail;
+        uint32_t key_submitted;
+        uint32_t key_confirmed;
+        uint32_t key_failed;
+        uint32_t key_timeout;
         uint32_t m4_acked_count;
         uint32_t rekey_count;
     };

@@ -465,6 +465,16 @@ struct iwx_self_init_dram {
 #define IWX_MAX_TID_COUNT 8
 #define IWX_INVALID_QUEUE 0xFFFF
 
+enum iwx_txq_owner_state {
+    IWX_TXQ_FREE = 0,
+    IWX_TXQ_ACTIVE,
+    IWX_TXQ_STOP_PENDING,
+    IWX_TXQ_FLUSHING,
+    IWX_TXQ_DISABLING,
+    IWX_TXQ_RELEASED,
+    IWX_TXQ_QUARANTINED,
+};
+
 struct iwx_tid_data {
     uint16_t seq_number;
     uint16_t next_reclaimed;
@@ -609,10 +619,14 @@ struct iwx_setkey_item {
 struct iwx_diag_stats {
     uint64_t tx_completed_ok;
     uint64_t tx_completed_fail;
+    uint64_t tx_postponed;
+    uint64_t tx_unknown_status;
     uint64_t ba_notif_ok;
     uint64_t ba_notif_fail;
-    uint32_t key_install_ok;
-    uint32_t key_install_fail;
+    uint32_t key_submitted;
+    uint32_t key_confirmed;
+    uint32_t key_failed;
+    uint32_t key_timeout;
     uint32_t m4_acked_count;
     uint32_t rekey_count;
 };
@@ -644,11 +658,21 @@ struct iwx_softc {
     struct task        setkey_task;
     TAILQ_HEAD(, iwx_setkey_item) sc_setkey_q;
     uint16_t           sc_tid_disable_tx;
+    uint16_t           sc_tid_disable_tx_desired;
+    uint8_t            sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES];
+    int8_t             sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES];
+    int                sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES];
     uint32_t           sc_assoc_gen;
     uint32_t           sc_fw_key_table;
     int8_t             sc_gtk_key_offsets[IEEE80211_WEP_NKID + 1];
     int                sc_in_rx_intr;
     struct iwx_diag_stats sc_diag;
+#ifdef AIRPORT_WCL
+    uint32_t           sc_scan_uid;
+    uint32_t           sc_scan_next_uid;
+    uint32_t           sc_scan_abort_uid;
+    uint8_t            sc_scan_aborting;
+#endif
 
 	bus_space_tag_t sc_st;
 	bus_space_handle_t sc_sh;

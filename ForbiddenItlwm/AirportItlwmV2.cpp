@@ -2714,11 +2714,13 @@ void AirportItlwm::publishStaTelemetry()
     staTelemetryPublished = true;
     staTelemetryLast = snap;
 
-    char txText[192];
+    char txText[256];
     snprintf(txText, sizeof(txText),
-             "tx_ok=%llu tx_fail=%llu ba_ok=%llu ba_fail=%llu",
+             "tx_ok=%llu tx_fail=%llu tx_postponed=%llu tx_unknown=%llu ba_ok=%llu ba_fail=%llu",
              (unsigned long long)snap.tx_completed_ok,
              (unsigned long long)snap.tx_completed_fail,
+             (unsigned long long)snap.tx_postponed,
+             (unsigned long long)snap.tx_unknown_status,
              (unsigned long long)snap.ba_notif_ok,
              (unsigned long long)snap.ba_notif_fail);
     setProperty("ItlwmStaTxStats", txText);
@@ -2734,10 +2736,11 @@ void AirportItlwm::publishStaTelemetry()
              snap.sta_tid_qids[8]);
     setProperty("ItlwmStaBaState", baText);
 
-    char keyText[192];
+    char keyText[256];
     snprintf(keyText, sizeof(keyText),
-             "fw_key_table=0x%x key_ok=%u key_fail=%u m4_acked=%u rekey=%u",
-             snap.fw_key_table, snap.key_install_ok, snap.key_install_fail,
+             "fw_key_table=0x%x key_submitted=%u key_confirmed=%u key_failed=%u key_timeout=%u m4_acked=%u rekey=%u",
+             snap.fw_key_table, snap.key_submitted, snap.key_confirmed,
+             snap.key_failed, snap.key_timeout,
              snap.m4_acked_count, snap.rekey_count);
     setProperty("ItlwmStaKeys", keyText);
 }
