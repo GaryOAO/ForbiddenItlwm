@@ -119,3 +119,7 @@ subprocess.run(["python3", str(root / "tests/iwx_ba_tid.py")], check=True)
 subprocess.run(["python3", str(root / "tests/iwx_key_recovery.py")], check=True)
 subprocess.run(["python3", str(root / "tests/iwx_m4_group_sync.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_shared_phy.py")], check=True)
+subprocess.run(["python3", str(root / "tests/wcl_link_datapath.py")], check=True)
+
+# Keep the full cross-callback matrix last so all existing probes run first.
+subprocess.run(["python3", "-B", str(root / "tests/wifi_interleavings.py")], check=True)

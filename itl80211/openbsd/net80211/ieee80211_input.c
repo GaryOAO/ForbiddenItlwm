@@ -598,16 +598,36 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
                 int is_unicast = !IEEE80211_IS_MULTICAST(wh->i_addr1);
                 /* protection is on for Rx */
                 if (!(rxi->rxi_flags & IEEE80211_RXI_HWDEC)) {
+                    int allow_unenc_eapol = 0;
                     if (!(wh->i_fc[1] & IEEE80211_FC1_PROTECTED)) {
-                        /* drop unencrypted */
-                        ic->ic_stats.is_rx_unencrypted++;
-                        goto err;
+                        if (ic->ic_opmode == IEEE80211_M_STA &&
+                            ni == ic->ic_bss &&
+                            !ni->ni_port_valid &&
+                            !(hasqos && (qos & IEEE80211_QOS_AMSDU)) &&
+                            mbuf_len(m) >= (size_t)(hdrlen + LLC_SNAPFRAMELEN)) {
+                            struct llc *llc = (struct llc *)((caddr_t)wh + hdrlen);
+                            if (llc->llc_dsap == LLC_SNAP_LSAP &&
+                                llc->llc_ssap == LLC_SNAP_LSAP &&
+                                llc->llc_control == LLC_UI &&
+                                llc->llc_snap.org_code[0] == 0 &&
+                                llc->llc_snap.org_code[1] == 0 &&
+                                llc->llc_snap.org_code[2] == 0 &&
+                                llc->llc_snap.ether_type == htons(ETHERTYPE_PAE))
+                                allow_unenc_eapol = 1;
+                        }
+                        if (!allow_unenc_eapol) {
+                            /* drop unencrypted */
+                            ic->ic_stats.is_rx_unencrypted++;
+                            goto err;
+                        }
                     }
-                    /* do software decryption */
-                    m = ieee80211_decrypt(ic, m, ni);
-                    if (m == NULL) {
-                        ic->ic_stats.is_rx_wepfail++;
-                        goto err;
+                    if (!allow_unenc_eapol) {
+                        /* do software decryption */
+                        m = ieee80211_decrypt(ic, m, ni);
+                        if (m == NULL) {
+                            ic->ic_stats.is_rx_wepfail++;
+                            goto err;
+                        }
                     }
                 } else {
                     m = ieee80211_input_hwdecrypt(ic, ni, m, rxi);
@@ -642,16 +662,20 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
                     ni->ni_m4_acked = 1;
                     ni->ni_m4_wait_ticks = 0;
                     if (ic->ic_state == IEEE80211_S_RUN && group_ok) {
-                        ni->ni_port_valid = 1;
-                        ni->ni_assoc_fail = 0;
-                        ic->ic_rsngroupcipher = ni->ni_rsngroupcipher;
-                        ieee80211_set_link_state(ic, LINK_STATE_UP);
-                        if (ic->ic_event_handler != NULL) {
-                            bool rekey = false;
-                            (*ic->ic_event_handler)(ic, IEEE80211_EVT_PORT_AUTHORIZED, &rekey);
-                        }
-                        if (ic->ic_port_authorized != NULL)
+                        if (ic->ic_port_authorized != NULL) {
+                            // The driver defers link-up and its Apple framework
+                            // callbacks out of the RX interrupt thread.
                             (*ic->ic_port_authorized)(ic);
+                        } else {
+                            ni->ni_port_valid = 1;
+                            ni->ni_assoc_fail = 0;
+                            ic->ic_rsngroupcipher = ni->ni_rsngroupcipher;
+                            ieee80211_set_link_state(ic, LINK_STATE_UP);
+                            if (ic->ic_event_handler != NULL) {
+                                bool rekey = false;
+                                (*ic->ic_event_handler)(ic, IEEE80211_EVT_PORT_AUTHORIZED, &rekey);
+                            }
+                        }
                     }
                 }
             } else if ((wh->i_fc[1] & IEEE80211_FC1_PROTECTED) ||

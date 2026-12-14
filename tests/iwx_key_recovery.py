@@ -400,6 +400,8 @@ struct iwx_softc {
     struct task chan_ctxt_task = {"chan_ctxt"};
     struct task setkey_task = {"setkey"};
     struct task awdl_start_task = {"awdl_start"};
+    struct task port_auth_task = {"port_auth"};
+    uint32_t port_auth_gen = 0, port_auth_assoc_gen = 0, port_auth_m4_gen = 0;
     int sc_sf_state = IWX_SF_UNINIT;
     TAILQ_HEAD(, iwx_setkey_item) sc_setkey_q;
     uint16_t sc_tid_disable_tx = 0xffff;

@@ -1139,6 +1139,38 @@ OSDefineMetaClassAndStructors(ItlIwx, ItlHalService)
 
 #define IC2IFP(_ic_) (&(_ic_)->ic_if)
 
+/*
+ * Runtime Wi-Fi 6 (802.11ax) switch. -1 until the driver sets it from the
+ * itlwm_he boot argument (or on the first attach). It can be changed while
+ * running with `sysctl -w kern.itlwm_he=0|1`; the new value is applied when
+ * the interface is reinitialised (switch Wi-Fi off/on or power-cycle the
+ * adapter), because iwx_init() calls iwx_setup_he_rates().
+ */
+int itlwmHeRuntime = -1;
+extern "C" {
+SYSCTL_INT(_kern, OID_AUTO, itlwm_he, CTLFLAG_RW, &itlwmHeRuntime, 0,
+    "ForbiddenItlwm Wi-Fi 6 (802.11ax): 1 on, 0 off (applied when Wi-Fi restarts)");
+}
+static bool itlwmHeSysctlRegistered;
+
+static void
+itlwmHeSysctlRegister(void)
+{
+    if (!itlwmHeSysctlRegistered) {
+        sysctl_register_oid(&sysctl__kern_itlwm_he);
+        itlwmHeSysctlRegistered = true;
+    }
+}
+
+static void
+itlwmHeSysctlUnregister(void)
+{
+    if (itlwmHeSysctlRegistered) {
+        sysctl_unregister_oid(&sysctl__kern_itlwm_he);
+        itlwmHeSysctlRegistered = false;
+    }
+}
+
 #define IWX_DEBUG
 
 #ifdef IWX_DEBUG
@@ -1164,12 +1196,16 @@ bool ItlIwx::attach(IOPCIDevice *device)
         detach(device);     // detach ends with releaseAll() (audit HL04: it ran twice)
         return false;
     }
+    if (itlwmHeRuntime < 0)
+        itlwmHeRuntime = (com.sc_ic.ic_userflags & IEEE80211_F_HEON) ? 1 : 0;
+    itlwmHeSysctlRegister();
     return true;
 }
 
 void ItlIwx::
 detach(IOPCIDevice *device)
 {
+    itlwmHeSysctlUnregister();
     // The AWDL timers and their tasks are global and take the softc: stop them before anything goes. The
     // flag and all three frees run as one gated action, so no gated task sees the flag clear and then a
     // freed timer (audit P-H02; each timer call was already gated and a freed timer can't be re-armed).
@@ -1197,6 +1233,7 @@ detach(IOPCIDevice *device)
         that->com.sc_generation++;
         that->com.sc_assoc_gen++;
         that->iwx_del_task(&that->com, systq, &that->com.setkey_task);
+        that->iwx_del_task(&that->com, systq, &that->com.port_auth_task);
         that->iwx_drain_setkey_q(&that->com);
         // Wake anything waiting on an in-flight listener add or TX setup (PR #12): with the generation
         // bumped it sees the shutdown and rolls back.
@@ -3854,23 +3891,52 @@ iwx_handle_m4_tx_done(struct iwx_softc *sc, struct iwx_tx_data *txd,
             !ni->ni_port_valid &&
             (ni->ni_flags & IEEE80211_NODE_TXRXPROT) &&
             group_ok) {
-            DPRINTF(("marking port %s valid\n",
-                     ether_sprintf(ni->ni_macaddr)));
-            ni->ni_port_valid = 1;
-            ni->ni_assoc_fail = 0;
-            if (ic->ic_opmode == IEEE80211_M_STA)
-                ic->ic_rsngroupcipher = ni->ni_rsngroupcipher;
-            ieee80211_set_link_state(ic, LINK_STATE_UP);
-            if (ic->ic_event_handler != NULL) {
-                bool rekey = false;
-                (*ic->ic_event_handler)(ic, IEEE80211_EVT_PORT_AUTHORIZED, &rekey);
-            }
-            container_of(sc, ItlIwx, com)->awdlCoexScheduleStart(sc);
+            // This runs on the RX interrupt workloop. Apple's framework
+            // callbacks (link status, WCL events) must not run there, so a
+            // systq task promotes the port under the main command gate.
+            container_of(sc, ItlIwx, com)->iwx_queue_port_auth(sc, assoc_gen, m4_gen);
         }
     } else if (status >= IWX_TX_STATUS_FAIL_INTERNAL_CROSSED_RETRY) {
         XYLog("%s: EAPOL M4 TX failed (status=0x%x m4_gen=%u)\n",
               DEVNAME(sc), status, m4_gen);
     }
+}
+
+void ItlIwx::
+iwx_queue_port_auth(struct iwx_softc *sc, uint32_t assoc_gen, uint32_t m4_gen)
+{
+    if (sc == NULL || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)))
+        return;
+    sc->port_auth_gen = sc->sc_generation;
+    sc->port_auth_assoc_gen = assoc_gen;
+    sc->port_auth_m4_gen = m4_gen;
+    iwx_add_task(sc, systq, &sc->port_auth_task);
+}
+
+void ItlIwx::
+iwx_port_auth_task(void *arg)
+{
+    struct iwx_softc *sc = (struct iwx_softc *)arg;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwx_port_auth_task(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct ieee80211_node *ni = ic->ic_bss;
+    if ((sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)) ||
+        sc->port_auth_gen != sc->sc_generation ||
+        sc->port_auth_assoc_gen != sc->sc_assoc_gen ||
+        ni == NULL || ic->ic_state != IEEE80211_S_RUN ||
+        ni->ni_assoc_gen != sc->port_auth_assoc_gen ||
+        ni->ni_m4_gen != sc->port_auth_m4_gen ||
+        ni->ni_port_valid || !ni->ni_m4_acked)
+        return;
+    that->iwx_try_promote_port_on_run(sc);
 }
 
 void ItlIwx::
@@ -3904,6 +3970,7 @@ iwx_try_promote_port_on_run(struct iwx_softc *sc)
         return;
     ni->ni_port_valid = 1;
     ni->ni_m4_wait_ticks = 0;
+    ni->ni_assoc_fail = 0;
     if (ni->ni_rsngroupcipher != IEEE80211_CIPHER_NONE)
         ic->ic_rsngroupcipher = ni->ni_rsngroupcipher;
     ieee80211_set_link_state(ic, LINK_STATE_UP);
@@ -5290,7 +5357,7 @@ iwx_schedule_protect_session(struct iwx_softc *sc, struct iwx_node *in,
         .id_and_color =
             htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color)),
         .action = htole32(IWX_FW_CTXT_ACTION_ADD),
-        .duration_tu = htole32(duration * IEEE80211_DUR_TU),
+        .duration_tu = htole32(duration),
     };
     int err;
     
@@ -5743,7 +5810,16 @@ void ItlIwx::
 iwx_setup_he_rates(struct iwx_softc *sc)
 {
     struct ieee80211com *ic = &sc->sc_ic;
+    // kern.itlwm_he overrides the boot argument on every interface init.
+    if (itlwmHeRuntime >= 0) {
+        if (itlwmHeRuntime)
+            ic->ic_userflags |= IEEE80211_F_HEON;
+        else
+            ic->ic_userflags &= ~IEEE80211_F_HEON;
+    }
     ic->ic_flags &= ~IEEE80211_F_HEON;
+    ic->ic_modecaps &= ~(1 << IEEE80211_MODE_11AX);
+    ic->ic_caps &= ~IEEE80211_C_HE;
     memset(&ic->ic_he_cap_elem, 0, sizeof(ic->ic_he_cap_elem));
     memset(&ic->ic_he_mcs_nss_supp, 0xff, sizeof(ic->ic_he_mcs_nss_supp));
     memset(ic->ic_ppe_thres, 0, sizeof(ic->ic_ppe_thres));
@@ -5787,6 +5863,8 @@ iwx_setup_he_rates(struct iwx_softc *sc)
         ic->ic_he_mcs_nss_supp.tx_mcs_160 = ic->ic_he_mcs_nss_supp.tx_mcs_80;
     }
     ic->ic_flags |= IEEE80211_F_HEON;
+    ic->ic_modecaps |= 1 << IEEE80211_MODE_11AX;
+    ic->ic_caps |= IEEE80211_C_HE;
     XYLog("Experimental HE enabled: context-v%u rx80=%04x tx80=%04x width-bits=%02x\n",
         version, le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_80),
         le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80), ic->ic_he_cap_elem.phy_cap_info[0]);
@@ -14347,6 +14425,12 @@ iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
     }
     if (m4StatusKnown)
         iwx_handle_m4_tx_done(sc, txd, status, coexFrame);
+    if (status >= IWX_TX_STATUS_FAIL_INTERNAL_CROSSED_RETRY && !coexFrame &&
+        txd->type != IEEE80211_FC0_TYPE_MGT &&
+        (txd->is_eapol_m4 ||
+         (ic->ic_bss != NULL && !ic->ic_bss->ni_port_valid &&
+          txd->type == IEEE80211_FC0_TYPE_DATA)))
+        iwx_toggle_tx_ant(sc, &sc->sc_mgmt_last_antenna_idx);
 
     txfail = (status >= IWX_TX_STATUS_FAIL_INTERNAL_CROSSED_RETRY);
 
@@ -15894,6 +15978,15 @@ iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
     } else if (awdlUnicastData && iwx_ridx2rate(rs, awdlDataRidx)) {
         // macOS's unicast AWDL data, not a probe: the lowest rate would limit a transfer.
         ridx = awdlDataRidx;
+        *flags |= IWX_TX_FLAGS_CMD_RATE;
+    } else if (ic->ic_opmode == IEEE80211_M_STA &&
+               ic->ic_state != IEEE80211_S_RUN && ni == ic->ic_bss &&
+               (ic->ic_flags & IEEE80211_F_RSNON) && !ni->ni_port_valid &&
+               type == IEEE80211_FC0_TYPE_DATA && !ieee80211_has_qos(wh) &&
+               min_ridx >= 0 && min_ridx < int(nitems(iwx_rates))) {
+        // The controlled port admits only EAPOL here. Use the AP's basic
+        // rate until authorization, before data rate adaptation has settled.
+        ridx = min_ridx;
         *flags |= IWX_TX_FLAGS_CMD_RATE;
     // The monitor station has no rate table, so its unicast data needs a fixed rate too.
     } else if (IEEE80211_IS_MULTICAST(wh->i_addr1) ||
@@ -20247,6 +20340,7 @@ iwx_deauth(struct iwx_softc *sc)
 
     iwx_del_task(sc, systq, &sc->setkey_task);
     iwx_del_task(sc, systq, &sc->awdl_start_task);
+    iwx_del_task(sc, systq, &sc->port_auth_task);
     iwx_drain_setkey_q(sc);
     
     if (!isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD))
@@ -23533,9 +23627,14 @@ iwx_port_authorized(struct ieee80211com *ic)
     if (ic == NULL || ic->ic_softc == NULL)
         return;
     struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
-    if (sc->sc_flags & IWX_FLAG_SHUTDOWN)
+    if (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR))
         return;
-    container_of(sc, ItlIwx, com)->awdlCoexScheduleStart(sc);
+    struct ieee80211_node *ni = ic->ic_bss;
+    if (ni == NULL || ni->ni_m4_gen == 0)
+        return;
+    // Called from the RX path after implicit confirmation of M4. Promote and
+    // notify through the same deferred task as the M4 TX completion path.
+    container_of(sc, ItlIwx, com)->iwx_queue_port_auth(sc, sc->sc_assoc_gen, ni->ni_m4_gen);
 }
 
 void ItlIwx::
@@ -24842,6 +24941,7 @@ iwx_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 
     if (ic->ic_state >= IEEE80211_S_AUTH && nstate < ic->ic_state) {
         that->iwx_del_task(sc, systq, &sc->setkey_task);
+        that->iwx_del_task(sc, systq, &sc->port_auth_task);
         that->iwx_drain_setkey_q(sc);
         if (ni != NULL) {
             ni->ni_tx_key_pending_mask = 0;
@@ -24868,6 +24968,7 @@ iwx_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
             ieee80211_ba_del(ni);
         }
         that->iwx_del_task(sc, systq, &sc->awdl_start_task);
+        that->iwx_del_task(sc, systq, &sc->port_auth_task);
         that->iwx_del_task(sc, systq, &sc->ba_task);
         that->iwx_del_task(sc, systq, &sc->mac_ctxt_task);
         that->iwx_del_task(sc, systq, &sc->chan_ctxt_task);
@@ -25949,10 +26050,8 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
             goto sendit;
         }
         
-        if (
-#ifndef AIRPORT
-            ic->ic_state != IEEE80211_S_RUN ||
-#endif
+        if ((ic->ic_opmode != IEEE80211_M_MONITOR &&
+             ic->ic_state != IEEE80211_S_RUN) ||
             (ic->ic_xflags & IEEE80211_F_TX_MGMT_ONLY))
             break;
         
@@ -26058,6 +26157,7 @@ iwx_stop(struct _ifnet *ifp)
     iwx_del_task(sc, systq, &sc->chan_ctxt_task);
     iwx_del_task(sc, systq, &sc->setkey_task);
     iwx_del_task(sc, systq, &sc->awdl_start_task);
+    iwx_del_task(sc, systq, &sc->port_auth_task);
     iwx_drain_setkey_q(sc);
     KASSERT(sc->task_refs.refs >= 1, "sc->task_refs.refs >= 1");
     //    refcnt_finalize(&sc->task_refs, "iwxstop");
@@ -26221,15 +26321,29 @@ iwx_watchdog(struct _ifnet *ifp)
         !ni->ni_m4_acked &&
         ni->ni_tx_key_pending_mask == 0 &&
         (ni->ni_flags & IEEE80211_NODE_TXRXPROT)) {
-        if (ni->ni_m4_wait_ticks < 2)
-            ni->ni_m4_wait_ticks++;
-        if (ni->ni_m4_wait_ticks >= 2) {
-            XYLog("%s: M4 ACK wait timed out; promoting port (m4_gen=%u)\n",
-                  DEVNAME(sc), ni->ni_m4_gen);
-            ni->ni_m4_acked = 1;
-            ni->ni_m4_wait_ticks = 0;
-            that->iwx_try_promote_port_on_run(sc);
+        // A failed or missing TX response is not an ACK. Keep the port
+        // closed until a matching completion or protected unicast RX.
+        // Allow time for AP retransmission and never override teardown.
+        if (sc->ns_nstate != IEEE80211_S_RUN ||
+            ni->ni_assoc_gen != sc->sc_assoc_gen)
+            return;
+        if (++ni->ni_m4_wait_ticks < 5) {
+            ifp->if_timer = 1;
+            return;
         }
+        XYLog("%s: M4 unconfirmed; restarting association (m4_gen=%u)\n",
+              DEVNAME(sc), ni->ni_m4_gen);
+        ni->ni_m4_wait_ticks = 0;
+        // Leave the way a received deauthentication does: tell the AP, then
+        // the WCL layer (it finishes the pending join and clears its state),
+        // then rescan. Without this the AP keeps the association and WCL
+        // keeps waiting for a join that will never finish.
+        ic->ic_deauth_reason = IEEE80211_REASON_AUTH_LEAVE;
+        IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_DEAUTH,
+                            IEEE80211_REASON_AUTH_LEAVE);
+        if (ic->ic_event_handler != NULL)
+            (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_DEAUTH, NULL);
+        ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
     } else if (!(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)) &&
                ic->ic_opmode == IEEE80211_M_STA &&
                ic->ic_state == IEEE80211_S_RUN &&
@@ -29559,6 +29673,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     task_set(&sc->chan_ctxt_task, iwx_chan_ctxt_task, sc, "iwx_chan_ctxt_task");
     task_set(&sc->setkey_task, iwx_setkey_task, sc, "iwx_setkey_task");
     task_set(&sc->awdl_start_task, awdlCoexStartTask, sc, "awdl_start_task");
+    task_set(&sc->port_auth_task, iwx_port_auth_task, sc, "iwx_port_auth_task");
     sc->sc_tid_disable_tx = 0xffff;
     sc->sc_tid_disable_tx_desired = 0xffff;
     sc->sc_assoc_gen = 0;

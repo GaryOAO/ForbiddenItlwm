@@ -15,6 +15,7 @@ root = Path(__file__).resolve().parents[1]
 pae_out_src = (root / "itl80211/openbsd/net80211/ieee80211_pae_output.c").read_text()
 pae_in_src = (root / "itl80211/openbsd/net80211/ieee80211_pae_input.c").read_text()
 input_c_src = (root / "itl80211/openbsd/net80211/ieee80211_input.c").read_text()
+output_c_src = (root / "itl80211/openbsd/net80211/ieee80211_output.c").read_text()
 proto_c_src = (root / "itl80211/openbsd/net80211/ieee80211_proto.c").read_text()
 crypto_c_src = (root / "itl80211/openbsd/net80211/ieee80211_crypto.c").read_text()
 awdl_hdr_src = (root / "include/AWDLBlockAck.hpp").read_text()
@@ -82,6 +83,9 @@ static int run_data_rx_decrypt_and_confirm(struct ieee80211com *ic, mbuf_t m,
                                            struct ieee80211_node *ni,
                                            struct ieee80211_rxinfo *rxi) {{
     struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+    int hdrlen = ieee80211_get_hdrlen(wh);
+    int hasqos = ieee80211_has_qos(wh);
+    u_int16_t qos = hasqos ? ieee80211_get_qos(wh) : 0;
     {rx_decrypt_block}
     mbuf_freem(m);
     return 0;
@@ -90,6 +94,9 @@ err:
     return -1;
 }}
 """
+
+encap_start = output_c_src.index("mbuf_t\nieee80211_encap(")
+output_encap_fn = output_c_src[encap_start : output_c_src.index("\n}\n", encap_start) + 2]
 
 m4_tag_hdr_start = pae_out_src.index("#define IEEE80211_M4_TAG_MODULE")
 m4_tag_hdr_end = pae_out_src.index("};", m4_tag_hdr_start) + 2
@@ -119,8 +126,11 @@ iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "int ItlIwx::\niwx_set_key("),
     extract_fn(iwx_src, "static bool\niwx_txq_reclaim_ok("),
     extract_fn(iwx_src, "static void\niwx_handle_m4_tx_done("),
+    extract_fn(iwx_src, "void ItlIwx::\niwx_queue_port_auth(") if "void ItlIwx::\niwx_queue_port_auth(" in iwx_src else "void ItlIwx::iwx_queue_port_auth(struct iwx_softc *, uint32_t, uint32_t) {}",
+    extract_fn(iwx_src, "void ItlIwx::\niwx_port_auth_task(") if "void ItlIwx::\niwx_port_auth_task(" in iwx_src else "void ItlIwx::iwx_port_auth_task(void *) {}",
     extract_fn(iwx_src, "void ItlIwx::\niwx_try_promote_port_on_run("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_port_authorized(") if "void ItlIwx::\niwx_port_authorized(" in iwx_src else "void ItlIwx::iwx_port_authorized(struct ieee80211com *) {}",
+    extract_fn(iwx_src, "const struct iwx_rate *ItlIwx::\niwx_tx_fill_cmd("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_rx_tx_cmd_single("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_rx_tx_ba_notif("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_txd_done("),
@@ -135,6 +145,7 @@ iwx_fns = "\n\n".join([
 
 program = r"""
 #define IWX_TEST_WCL_SCAN_UID 1
+#define IEEE80211_STA_ONLY 1
 #include <sys/queue.h>
 #include <cassert>
 #include <cerrno>
@@ -160,6 +171,11 @@ using IOReturn = int;
 using mbuf_tag_id_t = uint32_t;
 using mbuf_tag_type_t = uint16_t;
 using mbuf_how_t = uint32_t;
+using caddr_t = char *;
+
+#ifndef htons
+static inline uint16_t htons(uint16_t x) { return uint16_t((x >> 8) | (x << 8)); }
+#endif
 
 constexpr IOReturn kIOReturnSuccess = 0;
 
@@ -368,26 +384,48 @@ enum {
     IEEE80211_NODE_PMK = 1 << 8,
     IEEE80211_NODE_RSN_NEW_PTK = 1 << 9,
     IEEE80211_NODE_RXPROT = 1 << 10,
-    IEEE80211_NODE_TXRXPROT = 1 << 11,
+    IEEE80211_NODE_TXPROT = 1 << 11,
+    IEEE80211_NODE_TXRXPROT = (IEEE80211_NODE_TXPROT | IEEE80211_NODE_RXPROT),
     IEEE80211_NODE_TXMGMTPROT = 1 << 12,
     IEEE80211_NODE_RXMGMTPROT = 1 << 13,
     IEEE80211_C_TX_M4_ACK_WAIT = 0x00400000,
+    IEEE80211_C_TX_AMPDU_SETUP_IN_RS = 0x00800000,
     IEEE80211_F_RSNON = 1 << 21,
     IEEE80211_F_WEPON = 1 << 8,
+    IEEE80211_F_COUNTERM = 1 << 22,
+    IEEE80211_F_QOS = 1 << 23,
     IEEE80211_RXI_HWDEC = 1 << 1,
     IEEE80211_BA_AGREED = 2,
     IEEE80211_ADDR_LEN = 6,
+    IEEE80211_FC0_VERSION_0 = 0x00,
     IEEE80211_FC0_TYPE_MASK = 0x0c,
     IEEE80211_FC0_TYPE_MGT = 0x00,
     IEEE80211_FC0_TYPE_CTL = 0x04,
     IEEE80211_FC0_TYPE_DATA = 0x08,
     IEEE80211_FC0_SUBTYPE_MASK = 0xf0,
     IEEE80211_FC0_SUBTYPE_NODATA = 0x40,
+    IEEE80211_FC0_SUBTYPE_QOS = 0x80,
     IEEE80211_FC0_SUBTYPE_ASSOC_REQ = 0x00,
     IEEE80211_FC0_SUBTYPE_DEAUTH = 0xc0,
+    IEEE80211_FC1_DIR_MASK = 0x03,
+    IEEE80211_FC1_DIR_NODS = 0x00,
+    IEEE80211_FC1_DIR_TODS = 0x01,
+    IEEE80211_FC1_DIR_FROMDS = 0x02,
+    IEEE80211_FC1_DIR_DSTODS = 0x03,
     IEEE80211_FC1_RETRY = 0x08,
     IEEE80211_FC1_PROTECTED = 0x40,
+    IEEE80211_SEQ_SEQ_SHIFT = 4,
     IEEE80211_QOS_TID = 0x0f,
+    IEEE80211_QOS_AMSDU = 0x0080,
+    IEEE80211_QOS_ACK_POLICY_NORMAL = 0x0000,
+    IEEE80211_QOS_ACK_POLICY_NOACK = 0x0020,
+    IEEE80211_RATE_VAL = 0x7f,
+    ETHERTYPE_PAE = 0x888e,
+    LLC_SNAPFRAMELEN = 8,
+    LLC_SNAP_LSAP = 0xaa,
+    LLC_UI = 0x03,
+    DLT_IEEE802_11 = 105,
+    DLT_IEEE802_11_RADIO = 127,
     IEEE80211_REASON_AUTH_LEAVE = 3,
     IEEE80211_REASON_RSN_DIFFERENT_IE = 17,
     IEEE80211_REASON_BAD_PAIRWISE_CIPHER = 19,
@@ -417,6 +455,7 @@ enum {
     LINK_STATE_DOWN = 0,
     LINK_STATE_UP = 1,
     IEEE80211_EVT_PORT_AUTHORIZED = 10,
+    IEEE80211_EVT_STA_DEAUTH = 2,
     IFF_UP = 0x1,
     IFF_RUNNING = 0x40,
     IFF_DEBUG = 0x04,
@@ -470,6 +509,71 @@ enum {
     IWX_RATE_MCS_NSS_MSK = 0x7 << 14,
     IWX_RATE_MCS_ANT_AB_MSK = 0x3 << 16,
     IWX_RATE_MCS_ANT_POS = 16,
+    IWX_RATE_MCS_CCK_MSK = 0,
+    IWX_RATE_MCS_LEGACY_OFDM_MSK = 1 << 8,
+    IWX_RATE_MCS_HT_MSK = 2 << 8,
+    IWX_RATE_MCS_HT_MSK_V1 = 1 << 8,
+    IWX_RATE_MCS_CCK_MSK_V1 = 1 << 9,
+    IWX_RATE_HT_MCS_CODE_MSK = 0x7,
+    IWX_RATE_1M_INDEX = 0,
+    IWX_RATE_2M_INDEX = 1,
+    IWX_RATE_5M_INDEX = 2,
+    IWX_RATE_11M_INDEX = 3,
+    IWX_RATE_6M_INDEX = 4,
+    IWX_RATE_MCS_0_INDEX = 4,
+    IWX_RATE_9M_INDEX = 5,
+    IWX_RATE_12M_INDEX = 6,
+    IWX_RATE_MCS_1_INDEX = 6,
+    IWX_RATE_MCS_8_INDEX = 7,
+    IWX_RATE_18M_INDEX = 8,
+    IWX_RATE_MCS_2_INDEX = 8,
+    IWX_RATE_24M_INDEX = 9,
+    IWX_RATE_MCS_3_INDEX = 9,
+    IWX_RATE_MCS_9_INDEX = 10,
+    IWX_RATE_36M_INDEX = 11,
+    IWX_RATE_MCS_4_INDEX = 11,
+    IWX_RATE_MCS_10_INDEX = 12,
+    IWX_RATE_48M_INDEX = 13,
+    IWX_RATE_MCS_5_INDEX = 13,
+    IWX_RATE_MCS_11_INDEX = 14,
+    IWX_RATE_54M_INDEX = 15,
+    IWX_RATE_MCS_6_INDEX = 15,
+    IWX_RATE_MCS_7_INDEX = 16,
+    IWX_RATE_MCS_12_INDEX = 17,
+    IWX_RATE_MCS_13_INDEX = 18,
+    IWX_RATE_MCS_14_INDEX = 19,
+    IWX_RATE_MCS_15_INDEX = 20,
+    IWX_RIDX_OFDM = 4,
+    IWX_RATE_1M_PLCP = 10,
+    IWX_RATE_2M_PLCP = 20,
+    IWX_RATE_5M_PLCP = 55,
+    IWX_RATE_11M_PLCP = 110,
+    IWX_RATE_6M_PLCP = 13,
+    IWX_RATE_9M_PLCP = 15,
+    IWX_RATE_12M_PLCP = 5,
+    IWX_RATE_18M_PLCP = 7,
+    IWX_RATE_24M_PLCP = 9,
+    IWX_RATE_36M_PLCP = 11,
+    IWX_RATE_48M_PLCP = 1,
+    IWX_RATE_54M_PLCP = 3,
+    IWX_RATE_INVM_PLCP = 0xff,
+    IWX_RATE_HT_SISO_MCS_0_PLCP = 0,
+    IWX_RATE_HT_SISO_MCS_1_PLCP = 1,
+    IWX_RATE_HT_SISO_MCS_2_PLCP = 2,
+    IWX_RATE_HT_SISO_MCS_3_PLCP = 3,
+    IWX_RATE_HT_SISO_MCS_4_PLCP = 4,
+    IWX_RATE_HT_SISO_MCS_5_PLCP = 5,
+    IWX_RATE_HT_SISO_MCS_6_PLCP = 6,
+    IWX_RATE_HT_SISO_MCS_7_PLCP = 7,
+    IWX_RATE_HT_MIMO2_MCS_8_PLCP = 0x8,
+    IWX_RATE_HT_MIMO2_MCS_9_PLCP = 0x9,
+    IWX_RATE_HT_MIMO2_MCS_10_PLCP = 0xa,
+    IWX_RATE_HT_MIMO2_MCS_11_PLCP = 0xb,
+    IWX_RATE_HT_MIMO2_MCS_12_PLCP = 0xc,
+    IWX_RATE_HT_MIMO2_MCS_13_PLCP = 0xd,
+    IWX_RATE_HT_MIMO2_MCS_14_PLCP = 0xe,
+    IWX_RATE_HT_MIMO2_MCS_15_PLCP = 0xf,
+    IWX_RATE_HT_SISO_MCS_INV_PLCP = 0x1a,
     IWX_TX_FLAGS_CMD_RATE = 1 << 6,
     IWX_FW_CMD_VER_UNKNOWN = 255,
     IWX_LONG_GROUP = 1,
@@ -492,6 +596,9 @@ static int awdlCoexStationTransitionGen = -1, awdlCoexStationReadyGen = -1;
 static int awdlCoexAddingGen = -1, awdlCoexRemovingGen = -1, awdlCoexTxSettingUpGen = -1;
 static int awdlCoexBrokenGeneration = -1;
 static int g_init_task_calls = 0;
+static bool g_port_auth_scheduled = false;
+static int g_last_event_code = -1;
+static void test_event_handler(struct ieee80211com *, int code, void *) { g_last_event_code = code; }
 static bool task_add(taskq *, task *t) { if (t && strcmp(t->name, "init") == 0) ++g_init_task_calls; return true; }
 
 struct ieee80211_eapol_key {
@@ -526,6 +633,32 @@ struct ieee80211_frame_min {
     uint8_t i_addr2[6];
 } __attribute__((packed));
 
+struct ieee80211_qosframe {
+    uint8_t i_fc[2];
+    uint8_t i_dur[2];
+    uint8_t i_addr1[6];
+    uint8_t i_addr2[6];
+    uint8_t i_addr3[6];
+    uint8_t i_seq[2];
+    uint8_t i_qos[2];
+} __attribute__((packed));
+
+struct ether_header {
+    uint8_t ether_dhost[6];
+    uint8_t ether_shost[6];
+    uint16_t ether_type;
+} __attribute__((packed));
+
+struct llc {
+    uint8_t llc_dsap;
+    uint8_t llc_ssap;
+    uint8_t llc_control;
+    struct {
+        uint8_t org_code[3];
+        uint16_t ether_type;
+    } __attribute__((packed)) llc_snap;
+} __attribute__((packed));
+
 struct ieee80211_key {
     u_int8_t k_id;
     enum ieee80211_cipher k_cipher;
@@ -547,7 +680,7 @@ struct ieee80211_ptk {
 struct ieee80211_sae { int sae_state = 0; int sae_h2e = 0; };
 struct ieee80211_channel { uint16_t ic_freq = 5180; uint32_t ic_flags = 0; };
 struct ieee80211_tx_ba { int ba_state = 0; };
-struct ieee80211_rateset { uint8_t rs_nrates = 1; };
+struct ieee80211_rateset { uint8_t rs_nrates = 1; uint8_t rs_rates[16] = {12, 24, 48}; };
 
 struct ieee80211_node {
     uint8_t ni_macaddr[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
@@ -583,6 +716,11 @@ struct ieee80211_node {
     uint16_t ni_tx_key_pending_mask = 0;
     struct ieee80211_tx_ba ni_tx_ba[IEEE80211_NUM_TID] = {};
     struct ieee80211_rateset ni_rates = {};
+    int ni_inact = 0;
+    uint16_t ni_txseq = 0;
+    uint16_t ni_qos_txseqs[IEEE80211_NUM_TID] = {};
+    int ni_txrate = 0;
+    int ni_txmcs = 0;
     int refcnt = 1;
 };
 
@@ -608,6 +746,9 @@ struct ieee80211_stats {
     uint64_t is_rx_eapol_badmic = 0;
     uint64_t is_rx_unencrypted = 0;
     uint64_t is_rx_wepfail = 0;
+    uint64_t is_tx_nonode = 0;
+    uint64_t is_tx_noauth = 0;
+    uint64_t is_tx_nombuf = 0;
 };
 struct ieee80211_rxinfo {
     uint32_t rxi_flags = 0;
@@ -634,7 +775,11 @@ struct ieee80211com {
     int (*ic_set_key)(struct ieee80211com *, struct ieee80211_node *, struct ieee80211_key *) = nullptr;
     void (*ic_delete_key)(struct ieee80211com *, struct ieee80211_node *, struct ieee80211_key *) = nullptr;
     void (*ic_event_handler)(struct ieee80211com *, int, void *) = nullptr;
+    uint16_t ic_deauth_reason = 0;
     void (*ic_port_authorized)(struct ieee80211com *) = nullptr;
+    uint32_t ic_tid_noack = 0;
+    int ic_fixed_mcs = -1;
+    int ic_fixed_rate = -1;
 #ifdef AIRPORT_WCL
     uint64_t ic_wcl_tx_packets[4] = {};
     u_int ic_wcl_scan_preempt = 0;
@@ -828,7 +973,41 @@ struct QFullMask {
 };
 
 struct IOPhysicalSegment { uint64_t location = 0x2000; uint64_t length = 64; };
-struct iwx_rate { uint8_t ht_plcp = 0; uint8_t rate = 12; };
+struct iwx_rate {
+    uint16_t rate;
+    uint8_t plcp;
+    uint8_t ht_plcp;
+};
+static const struct iwx_rate iwx_rates[] = {
+    {   2, IWX_RATE_1M_PLCP,  IWX_RATE_HT_SISO_MCS_INV_PLCP },
+    {   4, IWX_RATE_2M_PLCP,  IWX_RATE_HT_SISO_MCS_INV_PLCP },
+    {  11, IWX_RATE_5M_PLCP,  IWX_RATE_HT_SISO_MCS_INV_PLCP },
+    {  22, IWX_RATE_11M_PLCP, IWX_RATE_HT_SISO_MCS_INV_PLCP },
+    {  12, IWX_RATE_6M_PLCP,  IWX_RATE_HT_SISO_MCS_0_PLCP   },
+    {  18, IWX_RATE_9M_PLCP,  IWX_RATE_HT_SISO_MCS_INV_PLCP },
+    {  24, IWX_RATE_12M_PLCP, IWX_RATE_HT_SISO_MCS_1_PLCP   },
+    {  26, IWX_RATE_12M_PLCP, IWX_RATE_HT_MIMO2_MCS_8_PLCP  },
+    {  36, IWX_RATE_18M_PLCP, IWX_RATE_HT_SISO_MCS_2_PLCP   },
+    {  48, IWX_RATE_24M_PLCP, IWX_RATE_HT_SISO_MCS_3_PLCP   },
+    {  52, IWX_RATE_24M_PLCP, IWX_RATE_HT_MIMO2_MCS_9_PLCP  },
+    {  72, IWX_RATE_36M_PLCP, IWX_RATE_HT_SISO_MCS_4_PLCP   },
+    {  78, IWX_RATE_36M_PLCP, IWX_RATE_HT_MIMO2_MCS_10_PLCP },
+    {  96, IWX_RATE_48M_PLCP, IWX_RATE_HT_SISO_MCS_5_PLCP   },
+    { 104, IWX_RATE_48M_PLCP, IWX_RATE_HT_MIMO2_MCS_11_PLCP },
+    { 108, IWX_RATE_54M_PLCP, IWX_RATE_HT_SISO_MCS_6_PLCP   },
+    { 128, IWX_RATE_54M_PLCP, IWX_RATE_HT_SISO_MCS_7_PLCP   },
+    { 156, IWX_RATE_54M_PLCP, IWX_RATE_HT_MIMO2_MCS_12_PLCP },
+    { 208, IWX_RATE_54M_PLCP, IWX_RATE_HT_MIMO2_MCS_13_PLCP },
+    { 234, IWX_RATE_54M_PLCP, IWX_RATE_HT_MIMO2_MCS_14_PLCP },
+    { 260, IWX_RATE_54M_PLCP, IWX_RATE_HT_MIMO2_MCS_15_PLCP },
+};
+#define IWX_RIDX_IS_CCK(_i_) ((_i_) < IWX_RIDX_OFDM)
+static const int iwx_mcs2ridx[] = {
+    IWX_RATE_MCS_0_INDEX, IWX_RATE_MCS_1_INDEX, IWX_RATE_MCS_2_INDEX, IWX_RATE_MCS_3_INDEX,
+    IWX_RATE_MCS_4_INDEX, IWX_RATE_MCS_5_INDEX, IWX_RATE_MCS_6_INDEX, IWX_RATE_MCS_7_INDEX,
+    IWX_RATE_MCS_8_INDEX, IWX_RATE_MCS_9_INDEX, IWX_RATE_MCS_10_INDEX, IWX_RATE_MCS_11_INDEX,
+    IWX_RATE_MCS_12_INDEX, IWX_RATE_MCS_13_INDEX, IWX_RATE_MCS_14_INDEX, IWX_RATE_MCS_15_INDEX,
+};
 struct iwx_phy_ctxt { struct ieee80211_channel *channel = nullptr; };
 
 struct iwx_softc {
@@ -843,6 +1022,10 @@ struct iwx_softc {
     struct task chan_ctxt_task = {"chan_ctxt"};
     struct task setkey_task = {"setkey"};
     struct task awdl_start_task = {"awdl_start"};
+    struct task port_auth_task = {"port_auth"};
+    uint32_t port_auth_gen = 0;
+    uint32_t port_auth_assoc_gen = 0;
+    uint32_t port_auth_m4_gen = 0;
     TAILQ_HEAD(, iwx_setkey_item) sc_setkey_q;
     struct { uint16_t qid = IWX_INVALID_QUEUE; } sc_tid_data[17];
     uint32_t sc_assoc_gen = 0;
@@ -857,6 +1040,7 @@ struct iwx_softc {
     int sc_flags = 0;
     int sc_generation = 1;
     int sc_tx_timer = 0;
+    int sc_fixed_ridx = 0;
     uint8_t sc_mgmt_last_antenna_idx = 0;
     struct taskq *sc_nswq = nullptr;
     struct iwx_phy_ctxt sc_phyctxt[1];
@@ -891,8 +1075,20 @@ static void ieee80211_release_node(struct ieee80211com *, struct ieee80211_node 
 static struct ieee80211_node *ieee80211_ref_node(struct ieee80211_node *ni) { ++ni->refcnt; return ni; }
 
 static bool ieee80211_has_qos(const struct ieee80211_frame *wh) { return (wh->i_fc[0] & 0x80) != 0; }
-static uint16_t ieee80211_get_qos(const struct ieee80211_frame *) { return 0; }
-static unsigned ieee80211_get_hdrlen(const struct ieee80211_frame *) { return sizeof(struct ieee80211_frame); }
+static uint16_t ieee80211_get_qos(const struct ieee80211_frame *wh) {
+    return ieee80211_has_qos(wh) ? LE_READ_2(reinterpret_cast<const uint8_t *>(wh) + sizeof(struct ieee80211_frame)) : 0;
+}
+static unsigned ieee80211_get_hdrlen(const struct ieee80211_frame *wh) {
+    return sizeof(struct ieee80211_frame) + (ieee80211_has_qos(wh) ? 2 : 0);
+}
+static int mbuf_pullup(mbuf_t *, size_t) { return 0; }
+static struct ieee80211_node *ieee80211_find_txnode(struct ieee80211com *ic, const uint8_t *) {
+    return ic->ic_bss ? ieee80211_ref_node(ic->ic_bss) : nullptr;
+}
+static int ieee80211_classify(struct ieee80211com *, mbuf_t) { return 0; }
+static int ieee80211_can_use_ampdu(struct ieee80211com *, struct ieee80211_node *) { return 0; }
+static void ieee80211_node_trigger_addba_req(struct ieee80211_node *, int) {}
+static int ieee80211_min_basic_rate(struct ieee80211com *) { return 12; }
 static struct ieee80211_key *ieee80211_get_txkey(struct ieee80211com *, const struct ieee80211_frame *, struct ieee80211_node *ni) {
     return &ni->ni_pairwise_key;
 }
@@ -916,7 +1112,9 @@ static void ieee80211_delete_key(struct ieee80211com *, struct ieee80211_node *,
 }
 static void ieee80211_watchdog(struct _ifnet *) {}
 static bool g_decrypt_fail = false;
+static int g_sw_decrypt_calls = 0;
 static mbuf_t ieee80211_decrypt(struct ieee80211com *, mbuf_t m, struct ieee80211_node *) {
+    ++g_sw_decrypt_calls;
     if (g_decrypt_fail) {
         mbuf_freem(m);
         return nullptr;
@@ -1028,7 +1226,7 @@ static unsigned awdlCoexBaTxRespLastFailStatus = 0, awdlBaTxSingles = 0, awdlTxL
 static unsigned awdlBaTxNotifs = 0, awdlBaTxSentAir = 0, awdlBaTxAcked = 0;
 static unsigned awdlPeerBaTxSentAir = 0, awdlPeerBaTxAcked = 0;
 static unsigned awdlCoexBaTxSentAir = 0, awdlCoexBaTxAcked = 0, awdlCoexBaTxLastRate = 0;
-static unsigned awdlCoexBaTxPeakReportedFrames = 0, awdlCoexBaTxVht80TwoStreamNotifs = 0;
+static unsigned awdlCoexBaTxPeakReportedFrames = 0, awdlCoexBaTxVht80TwoStreamNotifs = 0, awdlCoexVhtFrames = 0;
 static unsigned awdlCoexBaEmptyWithReady = 0, awdlCoexBaEmptyNoReady = 0;
 static unsigned awdlCoexBaRefillKicks = 0, awdlCoexBaRefillFrames = 0, awdlCoexBaRefillStillEmptyReady = 0;
 static unsigned awdlPeerBaRefillKicks = 0, awdlPeerBaRefillFrames = 0, awdlPeerTxAggFrames = 0, awdlCoexBaTxFrames = 0;
@@ -1081,6 +1279,8 @@ static int kCoexBaTxAgreed = 1;
 namespace ItlAWDL {
 constexpr unsigned kMaxPeerSlots = 8;
 constexpr unsigned kAmsduMaxSubframes = 4;
+constexpr unsigned kLegacyRateTop = 3;
+static int htMcsForStep(unsigned) { return -1; }
 enum class AckProbe { None, PeerForeign };
 enum class ParseResult { Valid, Invalid };
 struct ActionFrame {};
@@ -1104,7 +1304,8 @@ struct PeerSlot {
 static bool ackProbeIsPeer(AckProbe) { return false; }
 static void recordAck(int, int, unsigned, uint8_t) {}
 static void recordPeerProbe(int *, int, int, uint8_t *, bool, int) {}
-static void noteDataResult(int, bool) {}
+template <typename T>
+static void noteDataResult(const T &, bool) {}
 static bool amsduWellFormed(const uint8_t *, size_t, unsigned) { return false; }
 static ParseResult parseAction(const uint8_t *, size_t, ActionFrame *) { return ParseResult::Invalid; }
 static bool isAddbaFrame(const uint8_t *, size_t) { return false; }
@@ -1137,7 +1338,8 @@ static void awdlAdvNote(int, uint64_t, uint64_t) {}
 static void awdlCoexBaEvent(char, uint8_t, uint8_t, unsigned, unsigned, uint32_t) {}
 static int ieee80211_chan2ieee(struct ieee80211com *, const struct ieee80211_channel *) { return 36; }
 static ItlAWDL::AckProbe awdlAckPending = ItlAWDL::AckProbe::None;
-static int awdlAcks = 0, awdlPeerProbes[4] = {}, awdlPeerProbeCount = 0, awdlDataRate = 0;
+static int awdlAcks = 0, awdlPeerProbes[4] = {}, awdlPeerProbeCount = 0;
+static struct { unsigned step = 0; } awdlDataRate;
 static ItlAWDL::ResendState awdlResend;
 struct {
     struct Entry { bool isRetry = false; bool requestedWideRate = false; uint64_t submitUS = 0; int step = 0; } e;
@@ -1219,21 +1421,42 @@ public:
     CommandGate *getMainCommandGate() { return &cmd_gate; }
     uint32_t getTxQueueSize() { return 65536; }
 
-    void iwx_add_task(struct iwx_softc *, struct taskq *, struct task *) {}
+    void iwx_add_task(struct iwx_softc *sc, struct taskq *, struct task *t) {
+        if (t == &sc->port_auth_task) g_port_auth_scheduled = true;
+    }
     void iwx_del_task(struct iwx_softc *, struct taskq *, struct task *) {}
     uint8_t iwx_lookup_cmd_ver(struct iwx_softc *, uint8_t, uint8_t) { return 8; }
     uint8_t iwx_fw_valid_tx_ant(struct iwx_softc *) { return 0x3; }
-    const struct iwx_rate *iwx_tx_fill_cmd(struct iwx_softc *, struct iwx_node *,
-                                           struct ieee80211_frame *, uint32_t *, uint32_t *) {
-        static struct iwx_rate r{0, 12};
-        return &r;
+    uint8_t iwx_ridx2rate(struct ieee80211_rateset *rs, int ridx) {
+        for (int i = 0; i < rs->rs_nrates; i++) {
+            uint8_t rval = (rs->rs_rates[i] & IEEE80211_RATE_VAL);
+            if (rval == iwx_rates[ridx].rate)
+                return rs->rs_rates[i];
+        }
+        return 0;
     }
+    int iwx_rval2ridx(int rval) {
+        for (size_t ridx = 0; ridx < nitems(iwx_rates); ridx++) {
+            if (iwx_rates[ridx].plcp == IWX_RATE_INVM_PLCP)
+                continue;
+            if (rval == iwx_rates[ridx].rate)
+                return int(ridx);
+        }
+        return int(nitems(iwx_rates));
+    }
+    int iwx_rate2idx(int) { return 0; }
+    uint32_t iwx_get_tx_ant(struct iwx_softc *sc, struct ieee80211_node *,
+                            const struct iwx_rate *, int, struct ieee80211_frame *) {
+        return ((1U << sc->sc_mgmt_last_antenna_idx) << IWX_RATE_MCS_ANT_POS);
+    }
+    const struct iwx_rate *iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
+                                           struct ieee80211_frame *wh, uint32_t *flags, uint32_t *rate_n_flags);
     void iwx_tx_update_byte_tbl(struct iwx_softc *, struct iwx_tx_ring *, int, int, int) {}
     void iwx_clear_oactive(struct iwx_softc *, struct iwx_tx_ring *) {}
     void awdlAfterCompletion(struct iwx_softc *) {}
     void *getController() { return getController_stub; }
     void awdlCoexScheduleStart(struct iwx_softc *) { ++awdlCoexStartCalls; }
-    void iwx_toggle_tx_ant(struct iwx_softc *, uint8_t *) {}
+    void iwx_toggle_tx_ant(struct iwx_softc *, uint8_t *ant) { *ant = (*ant + 1) & 1; }
     void iwx_nic_error(struct iwx_softc *) {}
     int iwx_scan_abort(struct iwx_softc *) { return 0; }
     int awdlSchedSpCancel(struct iwx_softc *) { return 0; }
@@ -1278,6 +1501,8 @@ public:
     void iwx_reset_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring);
     static int iwx_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg);
     static void iwx_newstate_task(void *psc);
+    static void iwx_port_auth_task(void *arg);
+    void iwx_queue_port_auth(struct iwx_softc *sc, uint32_t assoc_gen, uint32_t m4_gen);
     static void iwx_watchdog(struct _ifnet *ifp);
 };
 
@@ -1286,6 +1511,7 @@ public:
 // CRYPTO_CLEAR_FN
 // PROTO_ASSOC_FN
 // INPUT_RX_FN
+// OUTPUT_ENCAP_FN
 // IWX_FNS
 
 static int mock_sc_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int) {
@@ -1360,7 +1586,14 @@ static EapolMsgBuf build_wpa_group_msg1(uint64_t replay, uint8_t kid, uint8_t gt
     return out;
 }
 
-static void deliver_tx_cmd(ItlIwx &drv, int qid, int ssn_idx, int status, int hdr_idx = -1) {
+static void drain_port_auth(ItlIwx &drv) {
+    if (g_port_auth_scheduled) {
+        g_port_auth_scheduled = false;
+        ItlIwx::iwx_port_auth_task(&drv.com);
+    }
+}
+
+static void deliver_tx_cmd(ItlIwx &drv, int qid, int ssn_idx, int status, int hdr_idx = -1, bool drain = true) {
     struct iwx_rx_packet pkt{};
     pkt.payload_len = sizeof(struct iwx_tx_resp) + sizeof(uint32_t);
     if (hdr_idx < 0 && drv.com.txq[qid].ring_count > 0) {
@@ -1376,6 +1609,7 @@ static void deliver_tx_cmd(ItlIwx &drv, int qid, int ssn_idx, int status, int hd
     memcpy(&resp->status + 1, &ssn, sizeof(ssn));
     struct iwx_rx_data rxd{};
     drv.iwx_rx_tx_cmd(&drv.com, &pkt, &rxd);
+    if (drain) drain_port_auth(drv);
 }
 
 static void deliver_ba_notif(ItlIwx &drv, int qid, int tfd_idx, uint16_t txed, uint16_t done, uint32_t flags = IWX_BA_RESP_TX_AGG) {
@@ -1390,6 +1624,7 @@ static void deliver_ba_notif(ItlIwx &drv, int qid, int tfd_idx, uint16_t txed, u
     ba->tfd[0].tfd_index = htole16(uint16_t(tfd_idx));
     struct iwx_rx_data rxd{};
     drv.iwx_rx_tx_ba_notif(&drv.com, &pkt, &rxd);
+    drain_port_auth(drv);
 }
 
 static void reset_env(ItlIwx &drv, struct iwx_node &bss, bool wait_m4_ack, bool is_wpa = false) {
@@ -1451,6 +1686,10 @@ static void reset_env(ItlIwx &drv, struct iwx_node &bss, bool wait_m4_ack, bool 
     g_link_state = LINK_STATE_DOWN;
     g_link_up_calls = 0;
     g_mgmt_deauth_calls = 0;
+    g_port_auth_scheduled = false;
+    g_last_event_code = -1;
+    ic->ic_event_handler = nullptr;
+    ic->ic_deauth_reason = 0;
     g_sent_eapol.clear();
     g_key_cmds.clear();
     g_next_cmd_err = 0;
@@ -2093,18 +2332,26 @@ int main() {
         wh_ok->i_fc[1] = IEEE80211_FC1_PROTECTED;
         wh_ok->i_addr1[0] = 0x10;
         assert(run_data_rx_decrypt_and_confirm(ic, ucast_ok, &bss.in_ni, &rxi) == 0);
-        assert(bss.in_ni.ni_m4_acked == 1 && bss.in_ni.ni_port_valid == 1);
+        // Implicit confirmation now schedules the port-auth task instead of
+        // running Apple framework callbacks on the RX interrupt thread.
+        assert(bss.in_ni.ni_m4_acked == 1 && bss.in_ni.ni_port_valid == 0);
+        assert(g_link_state == LINK_STATE_DOWN && awdlCoexStartCalls == 0);
+        assert(g_port_auth_scheduled);
+        g_port_auth_scheduled = false;
+        ItlIwx::iwx_port_auth_task(sc);
+        assert(bss.in_ni.ni_port_valid == 1);
         assert(g_link_state == LINK_STATE_UP && awdlCoexStartCalls == 1);
         deliver_tx_cmd(drv, 1, 1, IWX_TX_STATUS_FAIL_SHORT_LIMIT);
         assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
     }
 
     // -------------------------------------------------------------------------
-    // Case 13: Bounded 2s M4 watchdog fallback in S_RUN
+    // Case 13: M4 watchdog must not manufacture a successful ACK in S_RUN
     // -------------------------------------------------------------------------
     reset_env(drv, bss, true);
     ic->ic_if.netStat->outputErrors = 0;
     {
+        ic->ic_event_handler = test_event_handler;
         auto m3 = build_m3(false, 11, true, 1, 0xc7);
         sc->sc_in_rx_intr = 1;
         ieee80211_recv_4way_msg3(ic, m3.key(), &bss.in_ni);
@@ -2112,19 +2359,95 @@ int main() {
         ItlIwx::iwx_setkey_task(sc);
         deliver_tx_cmd(drv, 1, 1, IWX_TX_STATUS_FAIL_SHORT_LIMIT);
         assert(!bss.in_ni.ni_m4_acked && !bss.in_ni.ni_port_valid);
+        assert(g_mgmt_deauth_calls == 0 && g_last_event_code == -1);
 
         awdlCoexStartCalls = 0;
+        const uint32_t assoc = sc->sc_assoc_gen;
+        for (int tick = 1; tick < 5; ++tick) {
+            ItlIwx::iwx_watchdog(&ic->ic_if);
+            assert(bss.in_ni.ni_m4_wait_ticks == tick && ic->ic_if.if_timer == 1);
+            assert(!bss.in_ni.ni_m4_acked && !bss.in_ni.ni_port_valid);
+            assert(sc->ns_nstate == IEEE80211_S_RUN);
+        }
         ItlIwx::iwx_watchdog(&ic->ic_if);
-        assert(bss.in_ni.ni_m4_wait_ticks == 1);
         assert(!bss.in_ni.ni_m4_acked && !bss.in_ni.ni_port_valid);
-
+        assert(g_link_state == LINK_STATE_DOWN && !awdlCoexStartCalls);
+        assert(sc->ns_nstate == IEEE80211_S_SCAN && sc->sc_assoc_gen != assoc);
+        // The recovery leaves like a received deauthentication: tell the AP
+        // and WCL, not just reset the local state machine.
+        assert(ic->ic_deauth_reason == IEEE80211_REASON_AUTH_LEAVE);
+        assert(g_mgmt_deauth_calls == 1);
+        assert(g_last_event_code == IEEE80211_EVT_STA_DEAUTH);
+        const auto next = sc->sc_assoc_gen;
         ItlIwx::iwx_watchdog(&ic->ic_if);
-        assert(bss.in_ni.ni_m4_acked == 1 && bss.in_ni.ni_port_valid == 1);
-        assert(g_link_state == LINK_STATE_UP && awdlCoexStartCalls == 1);
+        assert(sc->sc_assoc_gen == next);
         assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
     }
 
     // -------------------------------------------------------------------------
+    // M4 ACK arriving in the RX interrupt context is applied by a deferred
+    // task under the gate; nothing Apple-visible runs on the RX thread.
+    // -------------------------------------------------------------------------
+    reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
+    awdlCoexStartCalls = 0;
+    {
+        ic->ic_event_handler = test_event_handler;
+        auto m3 = build_m3(false, 11, true, 1, 0xca);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3.key(), &bss.in_ni);
+        sc->sc_in_rx_intr = 0;
+        ItlIwx::iwx_setkey_task(sc);
+        deliver_tx_cmd(drv, 1, 1, IWX_TX_STATUS_SUCCESS, -1, false);
+        assert(bss.in_ni.ni_m4_acked == 1);
+        assert(!bss.in_ni.ni_port_valid && g_link_state == LINK_STATE_DOWN);
+        assert(!bss.in_ni.ni_m4_wait_ticks && g_last_event_code == -1 && awdlCoexStartCalls == 0);
+        assert(g_port_auth_scheduled);
+        drain_port_auth(drv);
+        assert(bss.in_ni.ni_port_valid == 1 && g_link_state == LINK_STATE_UP);
+        assert(g_last_event_code == IEEE80211_EVT_PORT_AUTHORIZED && awdlCoexStartCalls == 1);
+        assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
+    }
+
+    // Deferred authorization is discarded if the association generation,
+    // M4 generation, or firmware generation changed, or the driver stopped.
+    for (int mode = 0; mode < 4; ++mode) {
+        reset_env(drv, bss, true);
+        awdlCoexStartCalls = 0;
+        auto m3 = build_m3(false, 11, true, 1, 0xcb + mode);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3.key(), &bss.in_ni);
+        sc->sc_in_rx_intr = 0;
+        ItlIwx::iwx_setkey_task(sc);
+        deliver_tx_cmd(drv, 1, 1, IWX_TX_STATUS_SUCCESS, -1, false);
+        assert(g_port_auth_scheduled);
+        if (mode == 0) sc->sc_assoc_gen++;
+        if (mode == 1) bss.in_ni.ni_m4_gen++;
+        if (mode == 2) sc->sc_generation++;
+        if (mode == 3) sc->sc_flags |= IWX_FLAG_SHUTDOWN;
+        drain_port_auth(drv);
+        assert(!bss.in_ni.ni_port_valid && g_link_state == LINK_STATE_DOWN);
+        assert(g_last_event_code == -1 && awdlCoexStartCalls == 0);
+        assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // A real late ACK wins while the watchdog is still waiting.
+    reset_env(drv, bss, true);
+    {
+        auto m3 = build_m3(false, 11, true, 1, 0xc8);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3.key(), &bss.in_ni);
+        sc->sc_in_rx_intr = 0;
+        ItlIwx::iwx_setkey_task(sc);
+        for (int i = 0; i < 3; ++i) ItlIwx::iwx_watchdog(&ic->ic_if);
+        assert(!bss.in_ni.ni_port_valid && g_link_up_calls == 0);
+        deliver_tx_cmd(drv, 1, 1, IWX_TX_STATUS_SUCCESS);
+        assert(bss.in_ni.ni_port_valid && bss.in_ni.ni_m4_acked);
+        assert(!bss.in_ni.ni_m4_wait_ticks && g_link_up_calls == 1);
+        assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
+    }
+
     // Case 14 (P2-10 & P2-11): Exclude awdlMonitorQueue from STA telemetry &
     //                          keep outputErrors == tx_completed_fail
     // -------------------------------------------------------------------------
@@ -2207,7 +2530,193 @@ int main() {
         assert(!g_sent_mgmt_subtypes.empty() && g_sent_mgmt_subtypes.back() == IEEE80211_FC0_SUBTYPE_ASSOC_REQ);
     }
 
-    std::puts("M4 ACK sync, F1/F2/F3, implicit RX & 2s fallback, P2-10/11, RSN/WPA Group Msg 1, and mutant kills: passed (ASan/UBSan)");
+    // -------------------------------------------------------------------------
+    // Case 16 (I-1a): Unencrypted EAPOL M3 retry allowed under RXPROT && !ni_port_valid
+    //                 without calling ieee80211_decrypt or triggering implicit PTK confirm;
+    //                 non-EAPOL, post-port_valid, A-MSDU, and short plaintext still drop.
+    // -------------------------------------------------------------------------
+    reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
+    {
+        auto m3 = build_m3(false, 11, true, 1, 0xd0);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3.key(), &bss.in_ni);
+        sc->sc_in_rx_intr = 0;
+        ItlIwx::iwx_setkey_task(sc);
+        assert((bss.in_ni.ni_flags & IEEE80211_NODE_RXPROT) != 0);
+        assert(!bss.in_ni.ni_port_valid && !bss.in_ni.ni_m4_acked && bss.in_ni.ni_m4_gen == 1);
+
+        auto build_rx_snap = [&](uint16_t ether_type, bool qos_amsdu, size_t total_len) {
+            mbuf_t m = mbuf_alloc_test(64);
+            m->len = total_len;
+            m->pkthdr_len = total_len;
+            memset(mtod(m, uint8_t *), 0, total_len);
+            auto *wh = mtod(m, struct ieee80211_frame *);
+            wh->i_fc[0] = IEEE80211_FC0_TYPE_DATA | (qos_amsdu ? IEEE80211_FC0_SUBTYPE_QOS : 0);
+            wh->i_fc[1] = 0; // unencrypted
+            wh->i_addr1[0] = 0x10; // unicast
+            if (qos_amsdu) {
+                uint8_t *q = reinterpret_cast<uint8_t *>(wh) + sizeof(*wh);
+                q[0] = IEEE80211_QOS_AMSDU;
+                q[1] = 0;
+            }
+            const size_t hlen = ieee80211_get_hdrlen(wh);
+            if (total_len >= hlen + LLC_SNAPFRAMELEN) {
+                auto *llc = reinterpret_cast<struct llc *>(reinterpret_cast<caddr_t>(wh) + hlen);
+                llc->llc_dsap = LLC_SNAP_LSAP;
+                llc->llc_ssap = LLC_SNAP_LSAP;
+                llc->llc_control = LLC_UI;
+                llc->llc_snap.org_code[0] = 0;
+                llc->llc_snap.org_code[1] = 0;
+                llc->llc_snap.org_code[2] = 0;
+                llc->llc_snap.ether_type = htons(ether_type);
+            }
+            return m;
+        };
+
+        // Valid unencrypted EAPOL M3 retry passes decrypt gate, skips ieee80211_decrypt, and does NOT confirm M4
+        struct ieee80211_rxinfo rxi{};
+        g_sw_decrypt_calls = 0;
+        ic->ic_stats.is_rx_unencrypted = 0;
+        mbuf_t m3_retry = build_rx_snap(ETHERTYPE_PAE, false, sizeof(struct ieee80211_frame) + LLC_SNAPFRAMELEN + 16);
+        assert(run_data_rx_decrypt_and_confirm(ic, m3_retry, &bss.in_ni, &rxi) == 0);
+        assert(g_sw_decrypt_calls == 0);
+        assert(ic->ic_stats.is_rx_unencrypted == 0);
+        assert(bss.in_ni.ni_m4_acked == 0 && bss.in_ni.ni_port_valid == 0);
+
+        // Plaintext non-EAPOL (IPv4) MUST drop with is_rx_unencrypted++
+        mbuf_t plain_ip = build_rx_snap(0x0800, false, sizeof(struct ieee80211_frame) + LLC_SNAPFRAMELEN + 16);
+        assert(run_data_rx_decrypt_and_confirm(ic, plain_ip, &bss.in_ni, &rxi) == -1);
+        assert(ic->ic_stats.is_rx_unencrypted == 1);
+
+        // Plaintext QoS A-MSDU claiming EAPOL MUST drop with is_rx_unencrypted++
+        mbuf_t amsdu_eapol = build_rx_snap(ETHERTYPE_PAE, true, sizeof(struct ieee80211_qosframe) + LLC_SNAPFRAMELEN + 16);
+        assert(run_data_rx_decrypt_and_confirm(ic, amsdu_eapol, &bss.in_ni, &rxi) == -1);
+        assert(ic->ic_stats.is_rx_unencrypted == 2);
+
+        // Plaintext short frame (< hdrlen + LLC_SNAPFRAMELEN) MUST drop
+        mbuf_t short_plain = build_rx_snap(ETHERTYPE_PAE, false, sizeof(struct ieee80211_frame) + LLC_SNAPFRAMELEN - 1);
+        assert(run_data_rx_decrypt_and_confirm(ic, short_plain, &bss.in_ni, &rxi) == -1);
+        assert(ic->ic_stats.is_rx_unencrypted == 3);
+
+        // Plaintext EAPOL after ni_port_valid == 1 MUST drop with is_rx_unencrypted++
+        bss.in_ni.ni_port_valid = 1;
+        mbuf_t post_auth_eapol = build_rx_snap(ETHERTYPE_PAE, false, sizeof(struct ieee80211_frame) + LLC_SNAPFRAMELEN + 16);
+        assert(run_data_rx_decrypt_and_confirm(ic, post_auth_eapol, &bss.in_ni, &rxi) == -1);
+        assert(ic->ic_stats.is_rx_unencrypted == 4);
+
+        deliver_tx_cmd(drv, 1, 1, IWX_TX_STATUS_FAIL_SHORT_LIMIT);
+        assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 17 (I-1b): ieee80211_encap leaves ETHERTYPE_PAE unencrypted under
+    //                 TXRXPROT when !ni_port_valid, and encrypts rekey EAPOL
+    //                 (ni_port_valid == 1) and normal data frames.
+    // -------------------------------------------------------------------------
+    reset_env(drv, bss, true);
+    {
+        bss.in_ni.ni_flags |= IEEE80211_NODE_TXRXPROT;
+        auto make_eth_mbuf = [&](uint16_t ether_type) {
+            mbuf_t m = mbuf_alloc_test(64);
+            m->len = sizeof(struct ether_header) + 32;
+            m->pkthdr_len = m->len;
+            memset(mtod(m, uint8_t *), 0, m->len);
+            auto *eh = mtod(m, struct ether_header *);
+            memcpy(eh->ether_dhost, bss.in_ni.ni_bssid, 6);
+            memcpy(eh->ether_shost, ic->ic_myaddr, 6);
+            eh->ether_type = htons(ether_type);
+            return m;
+        };
+
+        // Initial 4-way handshake EAPOL (!ni_port_valid) -> MUST NOT set IEEE80211_FC1_PROTECTED
+        bss.in_ni.ni_port_valid = 0;
+        struct ieee80211_node *out_ni = nullptr;
+        mbuf_t m4_enc = ieee80211_encap(&ic->ic_if, make_eth_mbuf(ETHERTYPE_PAE), &out_ni);
+        assert(m4_enc != nullptr && out_ni == &bss.in_ni);
+        assert((mtod(m4_enc, struct ieee80211_frame *)->i_fc[1] & IEEE80211_FC1_PROTECTED) == 0);
+        mbuf_freem(m4_enc);
+        ieee80211_release_node(ic, out_ni);
+
+        // Rekey EAPOL (ni_port_valid == 1) -> MUST set IEEE80211_FC1_PROTECTED
+        bss.in_ni.ni_port_valid = 1;
+        out_ni = nullptr;
+        mbuf_t rekey_enc = ieee80211_encap(&ic->ic_if, make_eth_mbuf(ETHERTYPE_PAE), &out_ni);
+        assert(rekey_enc != nullptr && out_ni == &bss.in_ni);
+        assert((mtod(rekey_enc, struct ieee80211_frame *)->i_fc[1] & IEEE80211_FC1_PROTECTED) != 0);
+        mbuf_freem(rekey_enc);
+        ieee80211_release_node(ic, out_ni);
+
+        // Normal data (IPv4) with ni_port_valid == 1 -> MUST set IEEE80211_FC1_PROTECTED
+        out_ni = nullptr;
+        mbuf_t data_enc = ieee80211_encap(&ic->ic_if, make_eth_mbuf(0x0800), &out_ni);
+        assert(data_enc != nullptr && out_ni == &bss.in_ni);
+        assert((mtod(data_enc, struct ieee80211_frame *)->i_fc[1] & IEEE80211_FC1_PROTECTED) != 0);
+        mbuf_freem(data_enc);
+        ieee80211_release_node(ic, out_ni);
+        assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 18 (I-1c): iwx_tx_fill_cmd in S_RUN does not lock EAPOL to CMD_RATE;
+    //                 iwx_rx_tx_cmd_single failure on M4 / pre-auth DATA toggles antenna.
+    // -------------------------------------------------------------------------
+    reset_env(drv, bss, true);
+    {
+        struct ieee80211_frame wh{};
+        wh.i_fc[0] = IEEE80211_FC0_TYPE_DATA;
+        wh.i_addr1[0] = 0xaa; // unicast
+        uint32_t tx_flags = 0, rate_n_flags = 0;
+
+        // In S_ASSOC with !ni_port_valid: still locks to CMD_RATE
+        ic->ic_state = IEEE80211_S_ASSOC;
+        bss.in_ni.ni_port_valid = 0;
+        drv.iwx_tx_fill_cmd(sc, &bss, &wh, &tx_flags, &rate_n_flags);
+        assert((tx_flags & IWX_TX_FLAGS_CMD_RATE) != 0);
+
+        // In S_RUN with !ni_port_valid: MUST NOT set IWX_TX_FLAGS_CMD_RATE (uses FW TLC)
+        ic->ic_state = IEEE80211_S_RUN;
+        tx_flags = 0;
+        rate_n_flags = 0;
+        drv.iwx_tx_fill_cmd(sc, &bss, &wh, &tx_flags, &rate_n_flags);
+        assert((tx_flags & IWX_TX_FLAGS_CMD_RATE) == 0);
+
+        // M4 failure in iwx_rx_tx_cmd_single toggles sc_mgmt_last_antenna_idx
+        sc->sc_mgmt_last_antenna_idx = 0;
+        struct iwx_rx_packet fpkt{};
+        fpkt.payload_len = sizeof(struct iwx_tx_resp) + sizeof(uint32_t);
+        auto *fresp = reinterpret_cast<struct iwx_tx_resp *>(fpkt.data);
+        fresp->frame_count = 1;
+        fresp->tx_queue = 1;
+        fresp->status.status = htole16(IWX_TX_STATUS_FAIL_SHORT_LIMIT);
+
+        struct iwx_tx_data m4_txd{};
+        m4_txd.type = IEEE80211_FC0_TYPE_DATA;
+        m4_txd.is_eapol_m4 = 1;
+        bss.in_ni.ni_port_valid = 1; // even if port_valid already set, is_eapol_m4 toggles
+        drv.iwx_rx_tx_cmd_single(sc, &fpkt, &m4_txd, true, false);
+        assert(sc->sc_mgmt_last_antenna_idx == 1);
+
+        // Pre-auth DATA failure (!ni_port_valid, is_eapol_m4 == 0) also toggles antenna
+        struct iwx_tx_data preauth_txd{};
+        preauth_txd.type = IEEE80211_FC0_TYPE_DATA;
+        preauth_txd.is_eapol_m4 = 0;
+        bss.in_ni.ni_port_valid = 0;
+        drv.iwx_rx_tx_cmd_single(sc, &fpkt, &preauth_txd, true, false);
+        assert(sc->sc_mgmt_last_antenna_idx == 0);
+
+        // Post-auth non-M4 DATA failure does NOT toggle management antenna
+        bss.in_ni.ni_port_valid = 1;
+        drv.iwx_rx_tx_cmd_single(sc, &fpkt, &preauth_txd, true, false);
+        assert(sc->sc_mgmt_last_antenna_idx == 0);
+
+        // Coex failure MUST NOT toggle STA management antenna
+        bss.in_ni.ni_port_valid = 0;
+        drv.iwx_rx_tx_cmd_single(sc, &fpkt, &m4_txd, false, false);
+        assert(sc->sc_mgmt_last_antenna_idx == 0);
+    }
+
+    std::puts("M4 ACK sync, F1/F2/F3, implicit RX & unconfirmed M4 recovery, P2-10/11, RSN/WPA Group Msg 1, I-1 TX/RX retry, and mutant kills: passed (ASan/UBSan)");
     return 0;
 }
 """
@@ -2220,10 +2729,19 @@ program = (
     .replace("// CRYPTO_CLEAR_FN", crypto_clear_fn)
     .replace("// PROTO_ASSOC_FN", proto_assoc_fn)
     .replace("// INPUT_RX_FN", input_rx_fn)
+    .replace("// OUTPUT_ENCAP_FN", output_encap_fn)
     .replace("// IWX_FNS", iwx_fns)
 )
 
 with tempfile.TemporaryDirectory(prefix="iwx-m4-group-sync-") as d:
+    sched_prot_fn = extract_fn(iwx_src, "int ItlIwx::\niwx_schedule_protect_session(")
+    assert ".duration_tu = htole32(duration)" in sched_prot_fn, "iwx_schedule_protect_session must pass TU directly"
+    assert "IEEE80211_DUR_TU" not in sched_prot_fn, "iwx_schedule_protect_session must not multiply TU by 1024"
+
+    start_task_fn = extract_fn(iwx_src, "IOReturn ItlIwx::\n_iwx_start_task(")
+    assert "ic->ic_opmode != IEEE80211_M_MONITOR" in start_task_fn, "_iwx_start_task must gate non-monitor if_snd on S_RUN"
+    assert "#ifndef AIRPORT" not in start_task_fn, "_iwx_start_task must not bypass S_RUN gate for STA under AIRPORT"
+
     cpp = Path(d) / "test.cpp"
     cpp.write_text(program)
     for wcl in (1, 0):

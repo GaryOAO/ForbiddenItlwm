@@ -553,6 +553,8 @@ public:
     uint8_t        iwx_alloc_gtk_slot(struct iwx_softc *, uint8_t, int8_t *);
     int    iwx_media_change(struct _ifnet *);
     static void    iwx_newstate_task(void *);
+    static void    iwx_port_auth_task(void *);
+    void           iwx_queue_port_auth(struct iwx_softc *, uint32_t, uint32_t);
     void           iwx_try_promote_port_on_run(struct iwx_softc *);
     static int    iwx_newstate(struct ieee80211com *, enum ieee80211_state, int);
     void    iwx_endscan(struct iwx_softc *);

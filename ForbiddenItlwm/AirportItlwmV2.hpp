@@ -136,6 +136,28 @@ public:
                                UInt64                  speed        = 0,
                                OSData *                data         = 0) override;
     static IOReturn setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3);
+
+    struct DeferredWorkloopTask {
+        enum Kind : uint8_t {
+            kPostMessage = 0,
+            kSetLinkState = 1,
+        };
+        AirportItlwm *controller;
+        IOCommandGate *gate;
+        IO80211WorkQueue *queue;
+        thread_call_t call;
+        Kind kind;
+        uint32_t linkGeneration;
+        uintptr_t arg0;
+        uintptr_t arg1;
+    };
+    volatile bool adapterStopping = false;
+    volatile uint32_t linkStateGeneration = 0;
+    void postInfraMessageSafe(UInt32 msg);
+    void deferWorkloopTask(DeferredWorkloopTask::Kind kind, uintptr_t arg0, uintptr_t arg1, uint32_t generation = 0);
+    static void deferredWorkloopThread(void *arg, void *);
+    static IOReturn deferredWorkloopGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3);
+    static IOReturn stopBarrierGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3);
     
     static IOReturn tsleepHandler(OSObject* owner, void* arg0 = 0, void* arg1 = 0, void* arg2 = 0, void* arg3 = 0);
     static void eventHandler(struct ieee80211com *, int, void *);

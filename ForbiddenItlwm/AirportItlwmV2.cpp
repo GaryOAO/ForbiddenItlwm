@@ -2346,8 +2346,104 @@ void AirportItlwm::teardownAWDLInterface()
     }
 }
 
+void AirportItlwm::deferWorkloopTask(DeferredWorkloopTask::Kind kind, uintptr_t arg0, uintptr_t arg1, uint32_t generation)
+{
+    if (__atomic_load_n(&adapterStopping, __ATOMIC_ACQUIRE))
+        return;
+    IOCommandGate *gate = getCommandGate();
+    IO80211WorkQueue *queue = getWorkQueue();
+    if (!gate || !queue)
+        return;
+    auto *task = static_cast<DeferredWorkloopTask *>(IOMalloc(sizeof(DeferredWorkloopTask)));
+    if (!task)
+        return;
+    task->call = thread_call_allocate(deferredWorkloopThread, task);
+    if (!task->call) {
+        IOFree(task, sizeof(*task));
+        return;
+    }
+    task->controller = this;
+    task->gate = gate;
+    task->queue = queue;
+    task->kind = kind;
+    task->linkGeneration = generation;
+    task->arg0 = arg0;
+    task->arg1 = arg1;
+    retain();
+    gate->retain();
+    queue->retain();
+    thread_call_enter(task->call);
+}
+
+void AirportItlwm::deferredWorkloopThread(void *arg, void *)
+{
+    auto *task = static_cast<DeferredWorkloopTask *>(arg);
+    if (!__atomic_load_n(&task->controller->adapterStopping, __ATOMIC_ACQUIRE))
+        task->gate->runAction(deferredWorkloopGated, task);
+    thread_call_free(task->call);
+    task->controller->release();
+    task->gate->release();
+    task->queue->release();
+    IOFree(task, sizeof(*task));
+}
+
+IOReturn AirportItlwm::deferredWorkloopGated(OSObject *, void *arg0, void *, void *, void *)
+{
+    auto *task = static_cast<DeferredWorkloopTask *>(arg0);
+    AirportItlwm *self = task->controller;
+    if (__atomic_load_n(&self->adapterStopping, __ATOMIC_ACQUIRE))
+        return kIOReturnNotReady;
+    if (!task->queue || !task->queue->inGate() || task->queue->onThread())
+        return kIOReturnNotPermitted;
+    switch (task->kind) {
+        case DeferredWorkloopTask::kPostMessage:
+            if (!self->fNetIf)
+                return kIOReturnNotReady;
+            self->fNetIf->postMessage(static_cast<UInt32>(task->arg0), NULL, 0, 0);
+            return kIOReturnSuccess;
+        case DeferredWorkloopTask::kSetLinkState:
+            if (task->linkGeneration != __atomic_load_n(&self->linkStateGeneration, __ATOMIC_ACQUIRE))
+                return kIOReturnAborted;
+            if (!self->fNetIf)
+                return kIOReturnNotReady;
+            return setLinkStateGated(self, reinterpret_cast<void *>(task->arg0),
+                                     reinterpret_cast<void *>(task->arg1), nullptr, nullptr);
+    }
+    return kIOReturnUnsupported;
+}
+
+IOReturn AirportItlwm::stopBarrierGated(OSObject *, void *, void *, void *, void *)
+{
+    return kIOReturnSuccess;
+}
+
+void AirportItlwm::postInfraMessageSafe(UInt32 msg)
+{
+    if (__atomic_load_n(&adapterStopping, __ATOMIC_ACQUIRE) || !fNetIf)
+        return;
+    IO80211WorkQueue *queue = getWorkQueue();
+    if (queue && queue->onThread()) {
+        deferWorkloopTask(DeferredWorkloopTask::kPostMessage, static_cast<uintptr_t>(msg), 0);
+        return;
+    }
+    if (queue && !queue->inGate()) {
+        if (IOCommandGate *gate = getCommandGate()) {
+            DeferredWorkloopTask syncTask = {};
+            syncTask.controller = this;
+            syncTask.gate = gate;
+            syncTask.queue = queue;
+            syncTask.kind = DeferredWorkloopTask::kPostMessage;
+            syncTask.arg0 = static_cast<uintptr_t>(msg);
+            gate->runAction(deferredWorkloopGated, &syncTask);
+        }
+        return;
+    }
+    fNetIf->postMessage(msg, NULL, 0, 0);
+}
+
 void AirportItlwm::releaseAll()
 {
+    __atomic_store_n(&adapterStopping, true, __ATOMIC_RELEASE);
     // First, while the command gate the power calls use still exists.
     unregistPM();
     // The watchdog uses the HAL and the gate, both released below.
@@ -2434,7 +2530,7 @@ eventHandler(struct ieee80211com *ic, int msgCode, void *data)
 #else
     switch (msgCode) {
         case IEEE80211_EVT_COUNTRY_CODE_UPDATE:
-            interface->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, NULL, 0, 0);
+            that->postInfraMessageSafe(APPLE80211_M_COUNTRY_CODE_CHANGED);
             break;
         case IEEE80211_EVT_STA_ASSOC_DONE:
             interface->postMessage(APPLE80211_M_ASSOC_DONE, NULL, 0, 0);
@@ -2853,6 +2949,8 @@ bool AirportItlwm::init(OSDictionary *properties)
         requests->release();
     }
     power_state = 0;
+    adapterStopping = false;
+    linkStateGeneration = 0;
     memset(geo_location_cc, 0, sizeof(geo_location_cc));
     return ret;
 }
@@ -3023,6 +3121,7 @@ static void itlMccProbeReadBios(IOPCIDevice *pci)
 // device, which stays, as ItlwmStartLog. A successful start removes that property again.
 bool AirportItlwm::start(IOService *provider)
 {
+    __atomic_store_n(&adapterStopping, false, __ATOMIC_RELEASE);
     const uint32_t mark = itlLogMark();
     itlLogStartup = true;
     const bool started = startDriver(provider);
@@ -3157,8 +3256,10 @@ bool AirportItlwm::startDriver(IOService *provider)
 
 #ifdef AIRPORT_WCL
     itlMccProbeReadBios(pciNub);
+    extern int itlwmHeRuntime;
     int he_enabled = 0;
-    if (PE_parse_boot_argn("itlwm_he", &he_enabled, sizeof(he_enabled)) && he_enabled == 1)
+    itlwmHeRuntime = (PE_parse_boot_argn("itlwm_he", &he_enabled, sizeof(he_enabled)) && he_enabled == 1) ? 1 : 0;
+    if (itlwmHeRuntime)
         fHalService->get80211Controller()->ic_userflags |= IEEE80211_F_HEON;
     // itlwm_scanout=N (120..480 TU): longer visits off the home channel during full scans while
     // associated, so several passive channels are covered per visit. Out of range or unset: 120.
@@ -3307,6 +3408,7 @@ void AirportItlwm::systemWillShutdown(IOOptionBits specifier)
 
 void AirportItlwm::stop(IOService *provider)
 {
+    __atomic_store_n(&adapterStopping, true, __ATOMIC_RELEASE);
 #if defined(ITL_AWDL_NATIVE)
     if (_fWorkloop) {
         _fWorkloop->runAction([](OSObject *owner, void*, void*, void*, void*) -> IOReturn {
@@ -3333,6 +3435,8 @@ void AirportItlwm::stop(IOService *provider)
     disableAdapter(bsdInterface);
     setLinkStatus(kIONetworkLinkValid);
     fHalService->detach(pciNub);
+    if (IOCommandGate *gate = getCommandGate())
+        gate->runAction(stopBarrierGated);
     ether_ifdetach(ifp);
     detachInterface(fNetIf, true);
     OSSafeReleaseNULL(fNetIf);
@@ -3592,18 +3696,43 @@ setLinkStatus(UInt32 status, const IONetworkMedium * activeMedium, UInt64 speed,
     if (fNetIf) {
         if (status & kIONetworkLinkActive) {
 #ifdef __PRIVATE_SPI__
-            bsdInterface->startOutputThread();
+            if (bsdInterface)
+                bsdInterface->startOutputThread();
 #endif
+#ifndef AIRPORT_WCL
+            const uint32_t gen = __atomic_add_fetch(&linkStateGeneration, 1U, __ATOMIC_RELEASE);
+            if (getWorkQueue() && getWorkQueue()->onThread()) {
+                deferWorkloopTask(DeferredWorkloopTask::kSetLinkState,
+                                  static_cast<uintptr_t>(kIO80211NetworkLinkUp), 0, gen);
+            } else if (IOCommandGate *gate = getCommandGate()) {
+                gate->runAction(setLinkStateGated, (void *)kIO80211NetworkLinkUp, (void *)0);
+            }
+#else
             getCommandGate()->runAction(setLinkStateGated, (void *)kIO80211NetworkLinkUp, (void *)0);
+#endif
 //            fNetIf->setLinkQualityMetric(100);
         } else if (!(status & kIONetworkLinkNoNetworkChange)) {
 #ifdef __PRIVATE_SPI__
-            bsdInterface->stopOutputThread();
-            bsdInterface->flushOutputQueue();
+            if (bsdInterface) {
+                bsdInterface->stopOutputThread();
+                bsdInterface->flushOutputQueue();
+            }
 #endif
             ifq_flush(&ifq->if_snd);
             mq_purge(&fHalService->get80211Controller()->ic_mgtq);
+#ifndef AIRPORT_WCL
+            const uint32_t gen = __atomic_add_fetch(&linkStateGeneration, 1U, __ATOMIC_RELEASE);
+            void *reason = reinterpret_cast<void *>(uintptr_t(fHalService->get80211Controller()->ic_deauth_reason));
+            if (getWorkQueue() && getWorkQueue()->onThread()) {
+                deferWorkloopTask(DeferredWorkloopTask::kSetLinkState,
+                                  static_cast<uintptr_t>(kIO80211NetworkLinkDown),
+                                  reinterpret_cast<uintptr_t>(reason), gen);
+            } else if (IOCommandGate *gate = getCommandGate()) {
+                gate->runAction(setLinkStateGated, (void *)kIO80211NetworkLinkDown, reason);
+            }
+#else
             getCommandGate()->runAction(setLinkStateGated, (void *)kIO80211NetworkLinkDown, (void *)fHalService->get80211Controller()->ic_deauth_reason);
+#endif
         }
     }
     return ret;
@@ -3616,18 +3745,20 @@ setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *ar
 #ifdef AIRPORT_WCL
     const IO80211LinkState linkState = (IO80211LinkState)(uint64_t)arg0;
     const bool up = (linkState == kIO80211NetworkLinkUp);
-    if (that->fNetIf) {
+    // M4 completion can enter this gate on the interrupt workloop.
+    // runAction serializes callers but does not switch threads. Legacy
+    // SSID_CHANGED synchronously queries WCL and panics on that thread.
+    // Let handleWCLLink publish the native link/first-beacon events instead.
+    if (that->fNetIf)
         that->fNetIf->setRunningState(up);
-        that->fNetIf->postMessage(APPLE80211_M_LINK_CHANGED, NULL, 0, false);
-        that->fNetIf->postMessage(APPLE80211_M_BSSID_CHANGED, NULL, 0, false);
-        that->fNetIf->postMessage(APPLE80211_M_SSID_CHANGED, NULL, 0, false);
-    }
     if (that->bsdInterface)
         that->bsdInterface->setLinkState(linkState);
     if (that->fNetIf)
         static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->handleWCLLink(up);
     return kIOReturnSuccess;
 #else
+    if (!that || !that->fNetIf)
+        return kIOReturnNotReady;
     IOReturn ret = that->fNetIf->setLinkState((IO80211LinkState)(uint64_t)arg0, (unsigned int)(uint64_t)arg1);
     that->fNetIf->setRunningState((IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp);
     that->fNetIf->postMessage(APPLE80211_M_LINK_CHANGED, NULL, 0, false);
@@ -3638,7 +3769,8 @@ setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *ar
     } else {
         that->fNetIf->reportLinkStatus(1, 0);
     }
-    that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
+    if (that->bsdInterface)
+        that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
     return ret;
 #endif
 }
@@ -4119,7 +4251,7 @@ setCOUNTRY_CODE(OSObject *object, struct apple80211_country_code_data *data)
     XYLog("%s cc=%s\n", __FUNCTION__, data->cc);
     if (data && data->cc[0] != 120 && data->cc[0] != 88) {
         memcpy(geo_location_cc, data->cc, sizeof(geo_location_cc));
-        fNetIf->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, NULL, 0, 0);
+        postInfraMessageSafe(APPLE80211_M_COUNTRY_CODE_CHANGED);
     }
 #endif
     return kIOReturnSuccess;

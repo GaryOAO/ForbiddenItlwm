@@ -49,6 +49,9 @@ extracted = "\n\n".join([
     extract_fn(iwx_src, "void ItlIwx::\nawdlCoexDataPump("),
     extract_fn(iwx_src, "void ItlIwx::\nawdlCoexTxSend("),
     extract_fn(iwx_src, "static void\niwx_handle_m4_tx_done("),
+    extract_fn(iwx_src, "void ItlIwx::\niwx_queue_port_auth(") if "void ItlIwx::\niwx_queue_port_auth(" in iwx_src else "void ItlIwx::iwx_queue_port_auth(iwx_softc *, uint32_t, uint32_t) {}",
+    extract_fn(iwx_src, "void ItlIwx::\niwx_port_auth_task(") if "void ItlIwx::\niwx_port_auth_task(" in iwx_src else "void ItlIwx::iwx_port_auth_task(void *) {}",
+    extract_fn(iwx_src, "void ItlIwx::\niwx_try_promote_port_on_run("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_newstate_task("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_newstate("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_stop("),
@@ -185,6 +188,7 @@ enum {
     EDCA_AC_BE = 0,
     LINK_STATE_UP = 1,
     IEEE80211_EVT_PORT_AUTHORIZED = 10,
+    IEEE80211_C_TX_M4_ACK_WAIT = 0x00400000,
     IFF_UP = 0x1,
     IFF_RUNNING = 0x40,
 };
@@ -342,6 +346,7 @@ struct ieee80211com {
     enum ieee80211_state ic_state = IEEE80211_S_INIT;
     int ic_opmode = IEEE80211_M_STA;
     uint32_t ic_flags = 0;
+    uint32_t ic_caps = 0;
     enum ieee80211_cipher ic_rsngroupcipher = IEEE80211_CIPHER_NONE;
     uint8_t ic_myaddr[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
     ieee80211_key ic_nw_keys[IEEE80211_GROUP_NKID] = {};
@@ -374,7 +379,8 @@ struct iwx_diag_stats { uint32_t m4_acked_count = 0; };
 struct iwx_softc {
     ieee80211com sc_ic;
     int (*sc_newstate)(ieee80211com *, ieee80211_state, int) = nullptr;
-    task init_task, newstate_task, ba_task, mac_ctxt_task, chan_ctxt_task, setkey_task, awdl_start_task;
+    task init_task, newstate_task, ba_task, mac_ctxt_task, chan_ctxt_task, setkey_task, awdl_start_task, port_auth_task;
+    uint32_t port_auth_gen = 0, port_auth_assoc_gen = 0, port_auth_m4_gen = 0;
     ieee80211_state ns_nstate = IEEE80211_S_INIT;
     int ns_arg = 0;
     struct { uint32_t start_tidmask = 0, stop_tidmask = 0; uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; } ba_rx, ba_tx;
@@ -824,6 +830,9 @@ public:
     void awdlCoexRetarget(iwx_softc *);
     int awdlCoexListener(iwx_softc *, bool);
     void awdlCoexScheduleStart(iwx_softc *);
+    static void iwx_port_auth_task(void *);
+    void iwx_queue_port_auth(iwx_softc *, uint32_t, uint32_t);
+    void iwx_try_promote_port_on_run(iwx_softc *);
     static void awdlCoexCycleTask(void *);
     static void awdlCoexStartTask(void *);
     static void awdlCoexTxTask(void *);
@@ -859,6 +868,8 @@ static void reset_env(ItlIwx &drv, iwx_node &bss) {
     sc.sc_ic.ic_state = IEEE80211_S_RUN;
     sc.ns_nstate = IEEE80211_S_RUN;
     sc.sc_generation = 1;
+    sc.sc_assoc_gen = 1;
+    sc.sc_ic.ic_caps = IEEE80211_C_TX_M4_ACK_WAIT;
     sc.sc_phyctxt[0].id = 0;
     sc.sc_phyctxt[1].id = 1;
     sc.sc_phyctxt[2].id = 2;
@@ -872,6 +883,7 @@ static void reset_env(ItlIwx &drv, iwx_node &bss) {
     sc.sc_ic.ic_bss = &bss.in_ni;
     sc.sc_newstate = [](ieee80211com *ic, ieee80211_state st, int) -> int { ic->ic_state = st; return 0; };
     task_set(&sc.awdl_start_task, ItlIwx::awdlCoexStartTask, &sc, "awdl_start_task");
+    task_set(&sc.port_auth_task, ItlIwx::iwx_port_auth_task, &sc, "iwx_port_auth_task");
 
     awdlCoexMulti = true;
     awdlCoexMultiActive = false;
@@ -1294,6 +1306,12 @@ int main() {
     iwx_handle_m4_tx_done(&sc, &m4txd, IWX_TX_STATUS_SUCCESS, false);
     g_in_notif_intr = false;
     assert(!g_sync_listener_called_in_intr);
+    assert(bss.in_ni.ni_m4_acked == 1 && !bss.in_ni.ni_port_valid);
+    assert(!awdlCoexAdded); // still NOT added synchronously inside intr
+    assert(g_scheduled_tasks.size() == 1 && g_scheduled_tasks[0] == &sc.port_auth_task);
+    g_scheduled_tasks.clear();
+    // Run the deferred port-auth task asynchronously under the gate
+    ItlIwx::iwx_port_auth_task(&sc);
     assert(bss.in_ni.ni_port_valid == 1);
     assert(!awdlCoexAdded); // still NOT added synchronously inside intr
     assert(g_scheduled_tasks.size() == 1 && g_scheduled_tasks[0] == &sc.awdl_start_task);

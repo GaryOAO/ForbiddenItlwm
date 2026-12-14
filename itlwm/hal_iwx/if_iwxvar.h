@@ -660,6 +660,11 @@ struct iwx_softc {
     struct task        chan_ctxt_task;
     struct task        setkey_task;
     struct task        awdl_start_task;
+    /* Port authorization deferred off the RX interrupt workloop thread. */
+    struct task        port_auth_task;
+    uint32_t           port_auth_gen;
+    uint32_t           port_auth_assoc_gen;
+    uint32_t           port_auth_m4_gen;
     TAILQ_HEAD(, iwx_setkey_item) sc_setkey_q;
     uint16_t           sc_tid_disable_tx;
     uint16_t           sc_tid_disable_tx_desired;

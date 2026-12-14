@@ -723,7 +723,8 @@ fallback:
     
     if ((ic->ic_flags & IEEE80211_F_WEPON) ||
         ((ic->ic_flags & IEEE80211_F_RSNON) &&
-         (ni->ni_flags & IEEE80211_NODE_TXPROT)))
+         (ni->ni_flags & IEEE80211_NODE_TXPROT) &&
+         (eh.ether_type != htons(ETHERTYPE_PAE) || ni->ni_port_valid)))
         wh->i_fc[1] |= IEEE80211_FC1_PROTECTED;
     
 #ifndef IEEE80211_STA_ONLY

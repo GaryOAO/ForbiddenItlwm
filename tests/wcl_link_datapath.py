@@ -31,6 +31,7 @@ wcl_fns = "\n\n".join([
     extract_fn(wcl_src, "void AirportItlwmSkywalkInterface::notifyWCLPortAuthorized("),
     extract_fn(wcl_src, "void AirportItlwmSkywalkInterface::handleWCLLink("),
     extract_fn(wcl_src, "IOReturn AirportItlwmSkywalkInterface::setWCL_LINK_STATE_UPDATE("),
+    extract_fn(wcl_src, "IOReturn AirportItlwmSkywalkInterface::wclCountryUpdateGated("),
 ])
 
 deauth_start = wcl_src.index("case IEEE80211_EVT_STA_DEAUTH:")
@@ -60,10 +61,14 @@ struct apple80211_wcl_update_link_state { uint8_t bytes[32]; };
 
 constexpr IOReturn kIOReturnSuccess = 0;
 constexpr IOReturn kIOReturnBadArgument = -4;
+constexpr IOReturn kIOReturnNotReady = -5;
+constexpr IOReturn kIOReturnNotPermitted = -6;
+constexpr IOReturn kIOReturnUnsupported = -7;
+constexpr IOReturn kIOReturnAborted = -8;
 constexpr IOReturn kIOReturnOffline = -9;
 constexpr int kIO80211NetworkLinkDown = 0;
 constexpr int kIO80211NetworkLinkUp = 1;
-static const int kOSBooleanFalse = 0;
+static const int __attribute__((unused)) kOSBooleanFalse = 0;
 #define __MAC_15_2 150200
 #define __MAC_26_0 260000
 #define explicit_bzero(p, n) memset((p), 0, (n))
@@ -165,6 +170,28 @@ struct PostedEvent {
     std::vector<uint8_t> data;
 };
 
+using IO80211LinkState = int;
+using OSObject = void;
+using UInt32 = uint32_t;
+using thread_call_t = void *;
+#define OSDynamicCast(T, obj) static_cast<T *>(obj)
+enum {
+    APPLE80211_M_SSID_CHANGED = 2,
+    APPLE80211_M_BSSID_CHANGED,
+    APPLE80211_M_LINK_CHANGED,
+    APPLE80211_M_COUNTRY_CODE_CHANGED = 10,
+};
+struct IO80211WorkQueue {
+    bool gateHeld = false;
+    bool workloopThread = false;
+    bool inGate() const { return gateHeld; }
+    bool onThread() const { return workloopThread; }
+};
+struct IOCommandGate {};
+struct BSDMock {
+    int state = -1;
+    void setLinkState(int value) { state = value; }
+};
 class AirportItlwmSkywalkInterface {
 public:
     HalServiceMock *fHalService = nullptr;
@@ -188,6 +215,21 @@ public:
     int rsnDoneProp = 1;
     std::vector<PostedEvent> posted;
 
+    bool running = false;
+    unsigned legacyPosts = 0;
+    unsigned countryPosts = 0;
+    bool allowCountryPost = false;
+    void setRunningState(bool value) { running = value; }
+    void postMessage(unsigned id, void *, size_t, bool) {
+        // IO80211Glue::sendIOUCToWcl rejects synchronous queries on this thread.
+        assert(id != APPLE80211_M_SSID_CHANGED);
+        if (id == APPLE80211_M_COUNTRY_CODE_CHANGED) {
+            assert(allowCountryPost);
+            ++countryPosts;
+            return;
+        }
+        ++legacyPosts;
+    }
     void wclPost(uint32_t id, const void *buf, unsigned long len, bool) {
         PostedEvent e{id, {}};
         if (buf && len) {
@@ -207,6 +249,14 @@ public:
     void notifyWCLPortAuthorized(bool rekey);
     void handleWCLLink(bool up);
     IOReturn setWCL_LINK_STATE_UPDATE(apple80211_wcl_update_link_state *data);
+    struct CountryUpdate {
+        AirportItlwmSkywalkInterface *interface;
+        void *controller;
+        IOCommandGate *gate;
+        IO80211WorkQueue *queue;
+        thread_call_t call;
+    };
+    static IOReturn wclCountryUpdateGated(OSObject *, void *arg, void *, void *, void *);
     void handleDeauthEvent() {
         ieee80211com *ic = fHalService->get80211Controller();
         switch (IEEE80211_EVT_STA_DEAUTH) {
@@ -220,11 +270,33 @@ public:
 
 class AirportItlwm {
 public:
+    struct DeferredWorkloopTask {
+        enum Kind : uint8_t {
+            kPostMessage = 0,
+            kSetLinkState = 1,
+        };
+        AirportItlwm *controller;
+        IOCommandGate *gate;
+        IO80211WorkQueue *queue;
+        thread_call_t call;
+        Kind kind;
+        uint32_t linkGeneration;
+        uintptr_t arg0;
+        uintptr_t arg1;
+    };
+    volatile bool adapterStopping = false;
+    volatile uint32_t linkStateGeneration = 0;
     HalServiceMock *fHalService = nullptr;
     UInt64 resolveLinkSpeed() const;
+    BSDMock *bsdInterface = nullptr;
+    AirportItlwmSkywalkInterface *fNetIf = nullptr;
+    static IOReturn setLinkStateGated(OSObject *, void *, void *, void *, void *);
+    static IOReturn deferredWorkloopGated(OSObject *, void *, void *, void *, void *);
 };
 
 // RESOLVE_SPEED_FN
+// LINK_GATE_FN
+// DEFER_GATED_FN
 
 static struct AirportWCL::SupplicantEvent unpack4c(const PostedEvent &e) {
     assert(e.id == AirportWCL::SupplicantEvent);
@@ -235,6 +307,86 @@ static struct AirportWCL::SupplicantEvent unpack4c(const PostedEvent &e) {
 }
 
 int main() {
+    // Reproduce the interrupt-workloop gate entry after M4 TX completion.
+    {
+        AirportItlwm controller{};
+        AirportItlwmSkywalkInterface iface{};
+        ieee80211com ic{};
+        HalServiceMock hal{&ic};
+        BSDMock bsd;
+        iface.fHalService = &hal;
+        controller.fNetIf = &iface;
+        controller.bsdInterface = &bsd;
+        auto transition = [&](int state) {
+            assert(controller.setLinkStateGated(&controller, reinterpret_cast<void *>(uintptr_t(state)),
+                                                nullptr, nullptr, nullptr) == kIOReturnSuccess);
+            assert(!iface.legacyPosts);
+        };
+        iface.joinPending = iface.wclFirstBeaconHeld = true;
+        transition(kIO80211NetworkLinkUp);
+        assert(iface.running && bsd.state == kIO80211NetworkLinkUp && iface.portAuthorized);
+        assert(iface.posted.size() == 2 && iface.posted[0].id == AirportWCL::LinkStatus &&
+               iface.posted[1].id == AirportWCL::FirstBeacon);
+        transition(kIO80211NetworkLinkUp);
+        assert(iface.posted.size() == 2);
+        transition(kIO80211NetworkLinkDown);
+        assert(!iface.running && bsd.state == kIO80211NetworkLinkDown && !iface.portAuthorized);
+        assert(iface.posted.size() == 3 && iface.posted.back().id == AirportWCL::LinkStatus);
+        controller.fNetIf = nullptr;
+        controller.bsdInterface = nullptr;
+        transition(kIO80211NetworkLinkDown);
+    }
+    // Verify wclCountryUpdateGated and deferredWorkloopGated enforce inGate() && !onThread() + stopping/generation guards.
+    {
+        AirportItlwm controller{};
+        AirportItlwmSkywalkInterface iface{};
+        IO80211WorkQueue queue{};
+        IOCommandGate gate{};
+        controller.fNetIf = &iface;
+        iface.allowCountryPost = true;
+
+        AirportItlwmSkywalkInterface::CountryUpdate cu{&iface, &controller, &gate, &queue, nullptr};
+        queue.gateHeld = true;
+        queue.workloopThread = true;
+        assert(iface.wclCountryUpdateGated(nullptr, &cu, nullptr, nullptr, nullptr) == kIOReturnNotPermitted);
+        queue.gateHeld = false;
+        queue.workloopThread = false;
+        assert(iface.wclCountryUpdateGated(nullptr, &cu, nullptr, nullptr, nullptr) == kIOReturnNotPermitted);
+        queue.gateHeld = true;
+        iface.wclStopping = true;
+        assert(iface.wclCountryUpdateGated(nullptr, &cu, nullptr, nullptr, nullptr) == kIOReturnNotReady);
+        iface.wclStopping = false;
+        assert(iface.wclCountryUpdateGated(nullptr, &cu, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        assert(iface.countryPosts == 1 && iface.legacyPosts == 0);
+
+        AirportItlwm::DeferredWorkloopTask task{
+            &controller, &gate, &queue, nullptr,
+            AirportItlwm::DeferredWorkloopTask::kPostMessage, 0,
+            APPLE80211_M_COUNTRY_CODE_CHANGED, 0
+        };
+        queue.workloopThread = true;
+        assert(controller.deferredWorkloopGated(nullptr, &task, nullptr, nullptr, nullptr) == kIOReturnNotPermitted);
+        queue.workloopThread = false;
+        queue.gateHeld = false;
+        assert(controller.deferredWorkloopGated(nullptr, &task, nullptr, nullptr, nullptr) == kIOReturnNotPermitted);
+        queue.gateHeld = true;
+        controller.adapterStopping = true;
+        assert(controller.deferredWorkloopGated(nullptr, &task, nullptr, nullptr, nullptr) == kIOReturnNotReady);
+        controller.adapterStopping = false;
+        assert(controller.deferredWorkloopGated(nullptr, &task, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        assert(iface.countryPosts == 2);
+
+        controller.linkStateGeneration = 2;
+        AirportItlwm::DeferredWorkloopTask linkTask{
+            &controller, &gate, &queue, nullptr,
+            AirportItlwm::DeferredWorkloopTask::kSetLinkState, 1,
+            kIO80211NetworkLinkUp, 0
+        };
+        assert(controller.deferredWorkloopGated(nullptr, &linkTask, nullptr, nullptr, nullptr) == kIOReturnAborted);
+        linkTask.linkGeneration = 2;
+        assert(controller.deferredWorkloopGated(nullptr, &linkTask, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        assert(iface.running && iface.legacyPosts == 0);
+    }
     // 1. Initial vs rekey 0x4c dedup + open/stopping guards.
     {
         ieee80211com ic{};
@@ -380,6 +532,8 @@ program = (
     .replace("// WCL_FNS", wcl_fns)
     .replace("// DEAUTH_CASE", deauth_case)
     .replace("// RESOLVE_SPEED_FN", resolve_speed_fn)
+    .replace("// LINK_GATE_FN", extract_fn(v2_src, "IOReturn AirportItlwm::\nsetLinkStateGated("))
+    .replace("// DEFER_GATED_FN", extract_fn(v2_src, "IOReturn AirportItlwm::deferredWorkloopGated("))
 )
 
 with tempfile.TemporaryDirectory(prefix="wcl-link-datapath-") as d:
@@ -390,7 +544,7 @@ with tempfile.TemporaryDirectory(prefix="wcl-link-datapath-") as d:
         subprocess.run([
             "xcrun", "clang++", "-std=c++14",
             "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unused-function",
-            f"-D__IO80211_TARGET={macro}",
+            f"-D__IO80211_TARGET={macro}", "-DAIRPORT_WCL=1",
             "-I" + str(root / "include"),
             "-I" + str(root / "ForbiddenItlwm" / "WCL"),
             "-fsanitize=address,undefined",

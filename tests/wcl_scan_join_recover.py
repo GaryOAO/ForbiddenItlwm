@@ -356,6 +356,8 @@ struct iwx_softc {
     struct task chan_ctxt_task;
     struct task setkey_task;
     struct task awdl_start_task;
+    struct task port_auth_task;
+    uint32_t port_auth_gen = 0, port_auth_assoc_gen = 0, port_auth_m4_gen = 0;
     int sc_sf_state = IWX_SF_UNINIT;
     uint32_t sc_assoc_gen = 0;
     struct taskq *sc_nswq = nullptr;

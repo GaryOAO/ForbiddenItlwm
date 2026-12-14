@@ -96,6 +96,8 @@ bool itlWCLTraceText(char *out, size_t size, uint32_t *version)
 // Every message to WCL goes through here; scan results and link-quality updates are too frequent to trace.
 void AirportItlwmSkywalkInterface::wclPost(uint32_t id, void *data, unsigned long length, bool flag)
 {
+    if (wclStopping || !instance)
+        return;
     if (id != AirportWCL::ScanResult && id != AirportWCL::LqmUpdate) {
         uint32_t first = 0;
         if (data && length >= 4)
@@ -117,8 +119,10 @@ struct AirportItlwmSkywalkInterface::CountryUpdate {
 
 void AirportItlwmSkywalkInterface::deferWCLCountryUpdate()
 {
+    if (wclStopping || !instance || !_fCommandGate)
+        return;
     auto queue = instance->getWorkQueue();
-    if (wclStopping || !_fCommandGate || !queue)
+    if (!queue)
         return;
     auto update = static_cast<CountryUpdate *>(IOMalloc(sizeof(CountryUpdate)));
     if (!update)
@@ -1266,16 +1270,19 @@ void AirportItlwmSkywalkInterface::handleWCLLink(bool up)
 
 void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
 {
+    auto queue = instance ? instance->getWorkQueue() : nullptr;
     if (code != IEEE80211_EVT_BEACON && code != IEEE80211_EVT_SCAN_DONE)
-        itlWCLTrace('e', uint32_t(code), instance->getWorkQueue()->inGate() ? 1 : 0, wclStopping ? 1 : 0);
+        itlWCLTrace('e', uint32_t(code), (queue && queue->inGate()) ? 1 : 0, wclStopping ? 1 : 0);
     if (wclStopping)
         return;
     // Firmware initialization runs on systq, outside the native PostOffice gate.
     // Serialize only lifecycle notifications; never run synchronous WCL ioctls here.
     if ((code == IEEE80211_EVT_DRIVER_RESET_BEGIN || code == IEEE80211_EVT_DRIVER_READY ||
-         code == IEEE80211_EVT_DRIVER_STOPPED || code == IEEE80211_EVT_RFKILL_CHANGED) && !instance->getWorkQueue()->inGate()) {
-        _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(12),
-                                reinterpret_cast<void *>(uintptr_t(code)));
+         code == IEEE80211_EVT_DRIVER_STOPPED || code == IEEE80211_EVT_RFKILL_CHANGED) &&
+        (!queue || !queue->inGate())) {
+        if (canUseCommandGate())
+            _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(12),
+                                    reinterpret_cast<void *>(uintptr_t(code)));
         return;
     }
     ieee80211com *ic = fHalService->get80211Controller();
