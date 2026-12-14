@@ -1151,24 +1151,33 @@ extern "C" {
 SYSCTL_INT(_kern, OID_AUTO, itlwm_he, CTLFLAG_RW, &itlwmHeRuntime, 0,
     "ForbiddenItlwm Wi-Fi 6 (802.11ax): 1 on, 0 off (applied when Wi-Fi restarts)");
 }
-static bool itlwmHeSysctlRegistered;
+static SInt32 itlwmHeSysctlRefs;
+static uint32_t itlwmHeSysctlBusy;
 
 static void
-itlwmHeSysctlRegister(void)
+itlwmHeSysctlRegister(bool *held)
 {
-    if (!itlwmHeSysctlRegistered) {
-        sysctl_register_oid(&sysctl__kern_itlwm_he);
-        itlwmHeSysctlRegistered = true;
+    while (__atomic_exchange_n(&itlwmHeSysctlBusy, 1, __ATOMIC_ACQUIRE) != 0)
+        IOSleep(1);
+    if (!*held) {
+        *held = true;
+        if (itlwmHeSysctlRefs++ == 0)
+            sysctl_register_oid(&sysctl__kern_itlwm_he);
     }
+    __atomic_store_n(&itlwmHeSysctlBusy, 0, __ATOMIC_RELEASE);
 }
 
 static void
-itlwmHeSysctlUnregister(void)
+itlwmHeSysctlUnregister(bool *held)
 {
-    if (itlwmHeSysctlRegistered) {
-        sysctl_unregister_oid(&sysctl__kern_itlwm_he);
-        itlwmHeSysctlRegistered = false;
+    while (__atomic_exchange_n(&itlwmHeSysctlBusy, 1, __ATOMIC_ACQUIRE) != 0)
+        IOSleep(1);
+    if (*held) {
+        *held = false;
+        if (--itlwmHeSysctlRefs == 0)
+            sysctl_unregister_oid(&sysctl__kern_itlwm_he);
     }
+    __atomic_store_n(&itlwmHeSysctlBusy, 0, __ATOMIC_RELEASE);
 }
 
 int itlwmIwxApi68 = 0;
@@ -1177,25 +1186,32 @@ SYSCTL_INT(_kern, OID_AUTO, itlwm_iwx_api68, CTLFLAG_RW, &itlwmIwxApi68, 0,
     "ForbiddenItlwm force iwx API 68 firmware: 1 force -68.ucode, 0 default (-77.ucode)");
 }
 static SInt32 itlwmIwxApi68SysctlRefs;
+static uint32_t itlwmIwxApi68SysctlBusy;
 
 static void
 itlwmIwxApi68SysctlRegister(bool *held)
 {
-    if (*held)
-        return;
-    *held = true;
-    if (__atomic_fetch_add(&itlwmIwxApi68SysctlRefs, 1, __ATOMIC_ACQ_REL) == 0)
-        sysctl_register_oid(&sysctl__kern_itlwm_iwx_api68);
+    while (__atomic_exchange_n(&itlwmIwxApi68SysctlBusy, 1, __ATOMIC_ACQUIRE) != 0)
+        IOSleep(1);
+    if (!*held) {
+        *held = true;
+        if (itlwmIwxApi68SysctlRefs++ == 0)
+            sysctl_register_oid(&sysctl__kern_itlwm_iwx_api68);
+    }
+    __atomic_store_n(&itlwmIwxApi68SysctlBusy, 0, __ATOMIC_RELEASE);
 }
 
 static void
 itlwmIwxApi68SysctlUnregister(bool *held)
 {
-    if (!*held)
-        return;
-    *held = false;
-    if (__atomic_sub_fetch(&itlwmIwxApi68SysctlRefs, 1, __ATOMIC_ACQ_REL) == 0)
-        sysctl_unregister_oid(&sysctl__kern_itlwm_iwx_api68);
+    while (__atomic_exchange_n(&itlwmIwxApi68SysctlBusy, 1, __ATOMIC_ACQUIRE) != 0)
+        IOSleep(1);
+    if (*held) {
+        *held = false;
+        if (--itlwmIwxApi68SysctlRefs == 0)
+            sysctl_unregister_oid(&sysctl__kern_itlwm_iwx_api68);
+    }
+    __atomic_store_n(&itlwmIwxApi68SysctlBusy, 0, __ATOMIC_RELEASE);
 }
 
 #define IWX_DEBUG
@@ -1231,7 +1247,7 @@ bool ItlIwx::attach(IOPCIDevice *device)
     }
     if (itlwmHeRuntime < 0)
         itlwmHeRuntime = (com.sc_ic.ic_userflags & IEEE80211_F_HEON) ? 1 : 0;
-    itlwmHeSysctlRegister();
+    itlwmHeSysctlRegister(&heSysctlHeld);
     itlwmIwxApi68SysctlRegister(&api68SysctlHeld);
     return true;
 }
@@ -1240,7 +1256,7 @@ void ItlIwx::
 detach(IOPCIDevice *device)
 {
     itlwmIwxApi68SysctlUnregister(&api68SysctlHeld);
-    itlwmHeSysctlUnregister();
+    itlwmHeSysctlUnregister(&heSysctlHeld);
     // The AWDL timers and their tasks are global and take the softc: stop them before anything goes. The
     // flag and all three frees run as one gated action, so no gated task sees the flag clear and then a
     // freed timer (audit P-H02; each timer call was already gated and a freed timer can't be re-armed).
@@ -1302,6 +1318,9 @@ detach(IOPCIDevice *device)
     
     for (int txq_i = 0; txq_i < nitems(sc->txq); txq_i++)
         iwx_free_tx_ring(sc, &sc->txq[txq_i]);
+    for (int oi = 0; oi < sc->sc_orphan_quarantined_count && oi < int(nitems(sc->sc_orphan_quarantined_rings)); oi++)
+        iwx_free_tx_ring(sc, &sc->sc_orphan_quarantined_rings[oi]);
+    sc->sc_orphan_quarantined_count = 0;
     iwx_free_rx_ring(sc, &sc->rxq);
     iwx_dma_contig_free(&sc->ict_dma);
     iwx_dma_contig_free(&com.ctxt_info_dma);
@@ -2587,11 +2606,6 @@ iwx_pnvm_free(struct iwx_fw_info *fw)
         fw->pnvm_rawdata = NULL;
         fw->pnvm_rawsize = 0;
     }
-    if (fw->pnvm) {
-        ::free(fw->pnvm);
-        fw->pnvm = NULL;
-        fw->pnvm_len = 0;
-    }
 }
 
 void ItlIwx::
@@ -3509,7 +3523,9 @@ iwx_load_pnvm(struct iwx_softc *sc)
         if (fw->pnvm != NULL && fw->pnvm_len > 0) {
             err = iwx_pnvm_parse(sc, fw->pnvm, fw->pnvm_len);
             if (err && err != ENOENT) {
-                iwx_pnvm_free(fw);
+                ::free(fw->pnvm);
+                fw->pnvm = NULL;
+                fw->pnvm_len = 0;
                 return err;
             }
         } else {
@@ -4965,6 +4981,9 @@ iwx_stop_device(struct iwx_softc *sc)
     iwx_dma_contig_free(&sc->prph_scratch_dma);
     iwx_dma_contig_free(&sc->iml_dma);
     iwx_pnvm_free_dma(sc);
+    for (int oi = 0; oi < sc->sc_orphan_quarantined_count && oi < int(nitems(sc->sc_orphan_quarantined_rings)); oi++)
+        iwx_free_tx_ring(sc, &sc->sc_orphan_quarantined_rings[oi]);
+    sc->sc_orphan_quarantined_count = 0;
 #ifdef AIRPORT_VTD
     sc->sc_dmat->reclaim();
 #endif
@@ -5225,7 +5244,7 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     bool spareBaSlot = false;
     bool fwQueueEnabled = false;
     const int enableGen = sc->sc_generation;
-    int fwqid;
+    int fwqid = -1;
     uint32_t wr_idx;
     size_t resp_len;
     struct iwx_tx_queue_cfg_cmd cmd_v0 = {};
@@ -5543,17 +5562,24 @@ fail:
                          !(rbPkt->hdr.group_id & IWX_CMD_FAILED_MSK));
             if (rbPkt != NULL)
                 iwx_free_resp(sc, &disableHcmd);
-            if (!disableOk && fwqid >= 0 && fwqid < int(nitems(sc->txq)) &&
-                sc->txq[fwqid].qid == IWX_INVALID_QUEUE && sc->txq[fwqid].ring_count == 0) {
+            if (!disableOk) {
+                sc->sc_diag.txq_quarantine++;
+                iwx_reset_tx_ring(sc, ring);
                 ring->qid = fwqid;
                 ring->tid = tid;
-                iwx_reset_tx_ring(sc, ring);
-                memcpy(&sc->txq[fwqid], ring, sizeof(*ring));
-                if (fwqid < int(nitems(sc->sc_tvqm_q_state))) {
-                    sc->sc_tvqm_q_state[fwqid] = IWX_TXQ_QUARANTINED;
-                    sc->sc_tvqm_q_tid[fwqid] =
-                        (tid >= 0 && tid < IWX_MAX_TID_COUNT) ? int8_t(tid) : -1;
-                    sc->sc_tvqm_q_gen[fwqid] = enableGen;
+                if (fwqid >= 0 && fwqid < int(nitems(sc->txq)) &&
+                    sc->txq[fwqid].qid == IWX_INVALID_QUEUE && sc->txq[fwqid].ring_count == 0) {
+                    memcpy(&sc->txq[fwqid], ring, sizeof(*ring));
+                    if (fwqid < int(nitems(sc->sc_tvqm_q_state))) {
+                        sc->sc_tvqm_q_state[fwqid] = IWX_TXQ_QUARANTINED;
+                        sc->sc_tvqm_q_tid[fwqid] =
+                            (tid >= 0 && tid < IWX_MAX_TID_COUNT) ? int8_t(tid) : -1;
+                        sc->sc_tvqm_q_gen[fwqid] = enableGen;
+                    }
+                } else if (sc->sc_orphan_quarantined_count < int(nitems(sc->sc_orphan_quarantined_rings))) {
+                    sc->sc_orphan_quarantined_rings[sc->sc_orphan_quarantined_count++] = *ring;
+                } else {
+                    sc->sc_flags |= IWX_FLAG_HW_ERR;
                 }
 #ifdef AIRPORT_VTD
                 delete ring;
@@ -5901,6 +5927,8 @@ iwx_cancel_session_protection(struct iwx_softc *sc, struct iwx_node *in)
     err = iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_SESSION_PROTECTION_CMD, IWX_MAC_CONF_GROUP, 0), 0, sizeof(cmd), &cmd);
     if (err)
         XYLog("Couldn't send the Cancel SESSION_PROTECTION_CMD %d\n", err);
+    else
+        sc->sc_flags &= ~IWX_FLAG_TE_ACTIVE;
     return err;
 }
 
@@ -11636,7 +11664,7 @@ awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
         if (awdlCoexAdded)
             (void)awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_MODIFY);
     }
-    return flushErr ? flushErr : rmErr;
+    return flushErr ? flushErr : (disErr ? disErr : rmErr);
 }
 
 // Every slot's station, slot 0 first (each slot without one only drops its waiting requests). Returns the first

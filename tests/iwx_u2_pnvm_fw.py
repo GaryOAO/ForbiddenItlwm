@@ -641,7 +641,7 @@ int main() {
         g_dma_alloc_count = 0; g_dma_alloc_fail_at = -1;
         assert(drv.iwx_dma_contig_alloc(nullptr, &drv.com.prph_scratch_dma, sizeof(struct iwx_prph_scratch), 0) == 0);
 
-        // Embedded fw->pnvm preferred over external .pnvm
+        // Embedded fw->pnvm preferred over external .pnvm AND preserved across re-init (P2-A)
         auto emb = make_pnvm_blob(0x99, 0x44, 0x10d, 3);
         drv.com.sc_fw.pnvm = static_cast<uint8_t *>(malloc(emb.size(), 0, 0));
         memcpy(drv.com.sc_fw.pnvm, emb.data(), emb.size());
@@ -652,6 +652,12 @@ int main() {
         g_prph.clear();
         assert(drv.iwx_load_pnvm(&drv.com) == 0);
         assert(g_fw_lookups.empty()); // external .pnvm NOT queried!
+        assert(drv.com.sc_fw.pnvm != nullptr && drv.com.sc_fw.pnvm_len == emb.size());
+        // Simulate stop/re-init: pnvm DMA cleared, second iwx_load_pnvm() still finds embedded fw->pnvm
+        drv.iwx_pnvm_free_dma(&drv.com);
+        assert(drv.iwx_load_pnvm(&drv.com) == 0);
+        assert(g_fw_lookups.empty());
+        assert(drv.com.pnvm_segs == 3 && drv.com.pnvm_size == 12);
         assert(drv.com.pnvm_segs == 3 && drv.com.pnvm_size == 12);
         assert(g_prph[IWX_UREG_DOORBELL_TO_ISR6] == IWX_UREG_DOORBELL_TO_ISR6_PNVM);
         auto *dram = reinterpret_cast<struct iwx_pnvm_info_dram *>(drv.com.pnvm_dma.vaddr);

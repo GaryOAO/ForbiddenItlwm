@@ -120,7 +120,7 @@ enum {
     IWX_TFD_QUEUE_SIZE_MAX_GEN3 = 65536,
     IWX_DEFAULT_QUEUE_SIZE = 256,
     IWX_MIN_256_BA_QUEUE_SIZE_GEN3 = 256,
-    IWX_TX_QUEUE_CFG_ENABLE_QUEUE = 1 << 1,
+    IWX_TX_QUEUE_CFG_ENABLE_QUEUE = 1 << 0,
     IWX_DQA_CMD_QUEUE = 0,
     IWX_DQA_AUX_QUEUE = 1,
     IWX_QID_MGMT = 2,
@@ -337,6 +337,7 @@ struct iwx_tx_ring {
 };
 struct iwx_diag_stats {
     uint16_t sta_tid_ba_mask = 0;
+    uint32_t txq_quarantine = 0;
 };
 struct iwx_tid_data {
     uint16_t seq_number = 0;
@@ -439,6 +440,8 @@ struct iwx_softc {
     struct iwx_tid_data sc_tid_data[IWX_MAX_TID_COUNT + 1];
     struct iwx_tx_ring txq[IWX_MAX_TVQM_QUEUES];
     struct iwx_tx_ring sc_tvqm_ring;
+    struct iwx_tx_ring sc_orphan_quarantined_rings[8];
+    int sc_orphan_quarantined_count = 0;
     bus_dma_tag_t sc_dmat = nullptr;
     int first_data_qid = 1;
     QFull qfullmsk;

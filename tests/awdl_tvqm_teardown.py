@@ -73,7 +73,7 @@ enum {
     IWX_SCD_QUEUE_REMOVE = 1,
     IWX_ADD_STA = 0x18,
     IWX_REMOVE_STA = 0x19,
-    IWX_FW_CMD_VER_UNKNOWN = 255,
+    IWX_FW_CMD_VER_UNKNOWN = 99,
     IWX_FLAG_SHUTDOWN = 1 << 0,
     IWX_FLAG_HW_ERR = 1 << 1,
     IWX_MGMT_TID = 15,
@@ -188,6 +188,9 @@ struct iwx_softc {
     int sc_device_family = IWX_DEVICE_FAMILY_AX210;
     int first_data_qid = 1;
     iwx_tx_ring txq[8];
+    iwx_tx_ring sc_orphan_quarantined_rings[8];
+    int sc_orphan_quarantined_count = 0;
+    struct { uint32_t txq_quarantine = 0; } sc_diag;
     uint8_t sc_tvqm_q_state[8] = {};
     int8_t sc_tvqm_q_tid[8] = {};
     int sc_tvqm_q_gen[8] = {};

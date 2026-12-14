@@ -660,6 +660,7 @@ public:
     IOInterruptEventSource* fInterrupt;
     struct pci_attach_args pci;
     struct iwx_softc com;
+    bool heSysctlHeld = false;
     bool api68SysctlHeld = false;
 };
 

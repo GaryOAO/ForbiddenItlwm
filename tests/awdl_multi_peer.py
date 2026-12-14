@@ -194,9 +194,11 @@ public:
         commands.push_back(Command{id, c->sta_id, 0, 0, {}, 0});
         return 0;
     }
+    int g_scd_ver = IWX_FW_CMD_VER_UNKNOWN;
+    int g_disable_txq_err = 0;
     int iwx_flush_sta_tids(iwx_softc *, int, int) { return 0; }
-    uint8_t iwx_lookup_cmd_ver(iwx_softc *, uint8_t, uint8_t) { return IWX_FW_CMD_VER_UNKNOWN; }
-    int iwx_disable_txq(iwx_softc *, int, int, uint8_t) { return 0; }
+    uint8_t iwx_lookup_cmd_ver(iwx_softc *, uint8_t, uint8_t) { return uint8_t(g_scd_ver); }
+    int iwx_disable_txq(iwx_softc *, int, int, uint8_t) { return g_disable_txq_err; }
     void iwx_reset_tx_ring(iwx_softc *, iwx_tx_ring *) {}
     int awdlCoexMacSend(iwx_softc *, uint32_t) { return 0; }
     bool awdlCoexSendMgmt(iwx_softc *, const uint8_t *frame, size_t length, uint8_t) {
@@ -652,6 +654,19 @@ int main() {
         ItlAWDL::CacheStations early;                                     // a want stamped at uptime 0 isn't
         early.cached(nullptr, 0, quiet, 0);                                // expired by a pass at uptime 0
         assert(early.next(nullptr, 0, 0) && early.wanting() == 1);
+    }
+    // P2-B: awdlCoexBaRemovePeer() propagates non-zero iwx_disable_txq() error under SCD v3
+    {
+        ItlAWDL::PeerSlot p{};
+        p.added = true;
+        p.station = 4;
+        p.txQueue = 2;
+        driver.g_scd_ver = 3;
+        driver.g_disable_txq_err = EIO;
+        assert(driver.awdlCoexBaRemovePeer(&hardware, p) == EIO);
+        assert(p.failedGen == hardware.sc_generation);
+        driver.g_scd_ver = IWX_FW_CMD_VER_UNKNOWN;
+        driver.g_disable_txq_err = 0;
     }
     ++cases;
     printf("PASS %u multi-peer receive and send Block Ack scenarios on the real task steps (host mocks only)\n", cases);

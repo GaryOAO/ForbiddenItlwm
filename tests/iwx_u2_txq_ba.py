@@ -31,6 +31,8 @@ for fn_sig in (
     fn_body = extract_fn(iwx_src, fn_sig)
     assert "iwx_disable_txq(" in fn_body, f"missing iwx_disable_txq in {fn_sig}"
     assert fn_body.index("iwx_disable_txq(") < fn_body.index("IWX_REMOVE_STA"), f"iwx_disable_txq must run before IWX_REMOVE_STA in {fn_sig}"
+    if "awdlCoexBaRemovePeer" in fn_sig:
+        assert "return flushErr ? flushErr : (disErr ? disErr : rmErr);" in fn_body
 
 
 rx_pkt_src = extract_fn(iwx_src, "void ItlIwx::\niwx_rx_pkt(")
@@ -54,6 +56,7 @@ iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "int ItlIwx::\niwx_rm_sta("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_schedule_protect_session("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_schedule_session_protection("),
+    extract_fn(iwx_src, "int ItlIwx::\niwx_cancel_session_protection("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_sta_rx_agg_baid_cfg_cmd("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_sta_rx_agg_sta_cmd("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_sta_rx_agg("),
@@ -208,7 +211,7 @@ enum {
     IWX_FLAG_HW_ERR = 0x80,
     IWX_FLAG_SHUTDOWN = 0x100,
 
-    IWX_UCODE_TLV_CAPA_CDB_SUPPORT = 44,
+    IWX_UCODE_TLV_CAPA_CDB_SUPPORT = 40,
     IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT = 63,
     IWX_NUM_UCODE_TLV_CAPA = 128,
 
@@ -402,6 +405,9 @@ struct iwx_softc {
     bus_dma_tag_t sc_dmat = nullptr;
     struct iwx_tx_ring txq[IWX_MAX_TVQM_QUEUES] = {};
     struct iwx_tx_ring sc_tvqm_ring = {};
+    struct iwx_tx_ring sc_orphan_quarantined_rings[8] = {};
+    int sc_orphan_quarantined_count = 0;
+    struct { uint32_t txq_quarantine = 0; } sc_diag;
     struct iwx_rxba_data sc_rxba_data[IWX_MAX_BAID] = {};
     struct { uint16_t qid = IWX_INVALID_QUEUE; } sc_tid_data[16] = {};
     struct { uint16_t start_tidmask = 0, stop_tidmask = 0; uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; } ba_rx, ba_tx;
@@ -532,6 +538,7 @@ struct ItlIwx {
     int iwx_rm_sta(struct iwx_softc *, struct iwx_node *);
     int iwx_schedule_protect_session(struct iwx_softc *, struct iwx_node *, uint32_t);
     int iwx_schedule_session_protection(struct iwx_softc *, struct iwx_node *, uint32_t);
+    int iwx_cancel_session_protection(struct iwx_softc *, struct iwx_node *);
     int iwx_sta_rx_agg_baid_cfg_cmd(struct iwx_softc *, struct ieee80211_node *, uint8_t, uint16_t, uint16_t, int, int, uint8_t *, uint8_t = IWX_STATION_ID);
     int iwx_sta_rx_agg_sta_cmd(struct iwx_softc *, struct ieee80211_node *, uint8_t, uint16_t, uint16_t, int, int, uint8_t *, uint8_t = IWX_STATION_ID);
     int iwx_sta_rx_agg(struct iwx_softc *, struct ieee80211_node *, uint8_t, uint16_t, uint16_t, int, int);
@@ -669,7 +676,8 @@ static void test_binding_session_and_ba_wrappers() {
 
     assert(drv.iwx_schedule_protect_session(&sc, &in, 900) == 0);
     assert(sc.sc_flags & IWX_FLAG_TE_ACTIVE);
-    sc.sc_flags &= ~IWX_FLAG_TE_ACTIVE;
+    assert(drv.iwx_cancel_session_protection(&sc, &in) == 0);
+    assert((sc.sc_flags & IWX_FLAG_TE_ACTIVE) == 0);
     assert(drv.iwx_schedule_session_protection(&sc, &in, 900) == 0);
     assert(sc.sc_flags & IWX_FLAG_TE_ACTIVE);
 
@@ -761,8 +769,8 @@ static void test_p1_rx_baid_copy_tvqm_rollback_and_rm_sta() {
         drv.iwx_free_tx_ring(&sc, &sc.txq[8]);
     }
 
-    // P1-2 rollback-failure quarantine check: stale owner fails validation with valid fwqid=9,
-    // v3 REMOVE fails -> quarantines WITHOUT freeing DMA
+    // P1-2 rollback-failure quarantine checks:
+    // (iv) stale owner fails validation with valid free fwqid=9 + v3 REMOVE fails -> quarantines WITHOUT freeing DMA and preserves tid
     {
         ItlIwx drv;
         struct iwx_softc sc{};
@@ -779,8 +787,62 @@ static void test_p1_rx_baid_copy_tvqm_rollback_and_rm_sta() {
         assert(drv.iwx_tvqm_enable_txq(&sc, 1, 0, 256, IWX_STATION_ID, &staleOwner) < 0);
         g_owner_current = true;
         assert(drv.free_calls == frees_before); // DMA NOT freed while firmware still owns queue!
-        assert(sc.sc_tvqm_q_state[9] == IWX_TXQ_QUARANTINED && sc.txq[9].qid == 9);
+        assert(sc.sc_tvqm_q_state[9] == IWX_TXQ_QUARANTINED && sc.txq[9].qid == 9 && sc.txq[9].tid == 1);
+        assert(sc.sc_diag.txq_quarantine == 1);
         drv.iwx_free_tx_ring(&sc, &sc.txq[9]);
+    }
+
+    // (i) short resp_len + rollback failure (fwqid == -1) -> orphan quarantine, NEVER freed while FW active, freed on stop/detach
+    // (ii) out-of-range fwqid >= nitems(sc->txq) + rollback failure -> orphan quarantine, NEVER freed while FW active
+    // (iii) occupied sc->txq[fwqid] (queue-not-free) + rollback failure -> preserves occupied slot + orphan quarantines ring
+    {
+        ItlIwx drv;
+        struct iwx_softc sc{};
+        for (int i = 0; i < IWX_MAX_TVQM_QUEUES; ++i)
+            sc.txq[i].qid = IWX_INVALID_QUEUE;
+        drv.cmd_vers[((uint32_t)IWX_DATA_PATH_GROUP << 8) | IWX_SCD_QUEUE_CONFIG_CMD] = 3;
+        drv.fail_remove_resp = true;
+        int frees_before = drv.free_calls;
+
+        // (i) short ADD response (resp_len = 2, fwqid == -1) + rollback fails
+        drv.assign_qid = 6;
+        drv.override_payload_len = true;
+        drv.next_payload_len = 2;
+        assert(drv.iwx_tvqm_enable_txq(&sc, 3, 0, 256, IWX_STATION_ID) < 0);
+        drv.override_payload_len = false;
+        assert(drv.free_calls == frees_before);
+        assert(sc.sc_orphan_quarantined_count == 1);
+        assert(sc.sc_orphan_quarantined_rings[0].qid == -1);
+        assert(sc.sc_orphan_quarantined_rings[0].tid == 3);
+        assert(sc.sc_diag.txq_quarantine == 1);
+
+        // (ii) out-of-range fwqid=99 + rollback fails
+        drv.assign_qid = 99;
+        assert(drv.iwx_tvqm_enable_txq(&sc, 4, 0, 256, IWX_STATION_ID) < 0);
+        assert(drv.free_calls == frees_before);
+        assert(sc.sc_orphan_quarantined_count == 2);
+        assert(sc.sc_orphan_quarantined_rings[1].qid == 99);
+        assert(sc.sc_orphan_quarantined_rings[1].tid == 4);
+        assert(sc.sc_diag.txq_quarantine == 2);
+
+        // (iii) occupied sc->txq[5] + rollback fails -> slot 5 intact, ring moved to orphan quarantine
+        sc.txq[5].qid = 5;
+        sc.txq[5].tid = 2;
+        sc.txq[5].ring_count = 256;
+        sc.sc_tvqm_q_state[5] = IWX_TXQ_ACTIVE;
+        drv.assign_qid = 5;
+        assert(drv.iwx_tvqm_enable_txq(&sc, 6, 0, 256, IWX_STATION_ID) < 0);
+        assert(drv.free_calls == frees_before);
+        assert(sc.txq[5].qid == 5 && sc.txq[5].tid == 2 && sc.txq[5].ring_count == 256);
+        assert(sc.sc_orphan_quarantined_count == 3);
+        assert(sc.sc_orphan_quarantined_rings[2].qid == 5 && sc.sc_orphan_quarantined_rings[2].tid == 6);
+        assert(sc.sc_diag.txq_quarantine == 3);
+
+        // Stop/detach cleanup frees all orphan-quarantined DMA rings cleanly
+        for (int oi = 0; oi < sc.sc_orphan_quarantined_count; ++oi)
+            drv.iwx_free_tx_ring(&sc, &sc.sc_orphan_quarantined_rings[oi]);
+        sc.sc_orphan_quarantined_count = 0;
+        assert(drv.free_calls == frees_before + 3);
     }
 
     // P1-3: iwx_rm_sta under SCD v3 calls iwx_disable_mgmt_queue + iwx_disable_txq BEFORE IWX_REMOVE_STA

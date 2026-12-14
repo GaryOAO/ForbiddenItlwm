@@ -640,6 +640,7 @@ struct iwx_diag_stats {
     uint32_t key_timeout;
     uint32_t m4_acked_count;
     uint32_t rekey_count;
+    uint32_t txq_quarantine;
 };
 
 struct iwx_softc {
@@ -706,6 +707,8 @@ struct iwx_softc {
 	struct iwx_rx_ring rxq;
 	ItlQueueMask<IWX_MAX_TVQM_QUEUES> qfullmsk;
     struct iwx_tx_ring sc_tvqm_ring;
+    struct iwx_tx_ring sc_orphan_quarantined_rings[8];
+    int sc_orphan_quarantined_count;
     int first_data_qid;
 
 	int sc_sf_state;
