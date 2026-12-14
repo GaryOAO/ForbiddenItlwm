@@ -65,6 +65,9 @@ public:
         return kIOReturnSuccess;
     }
 #endif
+    IOReturn setPowerSaveMode(bool enabled) override;
+    void setBluetoothCoexActive(bool active, uint32_t profileMask) override;
+    void setDhcpGraceActive(bool active) override;
     
     static bool intrFilter(OSObject *object, IOFilterInterruptEventSource *src);
     static IOReturn _iwm_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3);
@@ -217,6 +220,7 @@ public:
     void    iwm_setup_vht_rates(struct iwm_softc *);
     static void    iwm_mac_ctxt_task(void *);
     static void    iwm_chan_ctxt_task(void *);
+    static void    iwm_power_task(void *);
     static void    iwm_updateprot(struct ieee80211com *);
     static void    iwm_updateslot(struct ieee80211com *);
     static void    iwm_updateedca(struct ieee80211com *);

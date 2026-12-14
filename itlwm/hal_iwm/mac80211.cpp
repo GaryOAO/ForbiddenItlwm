@@ -123,6 +123,7 @@
 #include <net/ethernet.h>
 #include <IOKit/IOCommandGate.h>
 #include <net80211/ieee80211_priv.h>
+#include <pexpert/pexpert.h>
 #include "rs.h"
 
 #ifdef IWM_DEBUG
@@ -3190,6 +3191,7 @@ iwm_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
         that->iwm_del_task(sc, systq, &sc->ba_task);
         that->iwm_del_task(sc, systq, &sc->mac_ctxt_task);
         that->iwm_del_task(sc, systq, &sc->chan_ctxt_task);
+        that->iwm_del_task(sc, systq, &sc->power_task);
     }
     
     sc->ns_nstate = nstate;
@@ -3724,6 +3726,7 @@ iwm_stop(struct _ifnet *ifp)
     iwm_del_task(sc, systq, &sc->ba_task);
     iwm_del_task(sc, systq, &sc->mac_ctxt_task);
     iwm_del_task(sc, systq, &sc->chan_ctxt_task);
+    iwm_del_task(sc, systq, &sc->power_task);
     //    KASSERT(sc->task_refs.refs >= 1, "sc->task_refs.refs >= 1");
     //    refcnt_finalize(&sc->task_refs, "iwmstop");
     
@@ -4151,12 +4154,20 @@ iwm_notif_intr(struct iwm_softc *sc)
     
     hw = le16toh(sc->rxq.stat->closed_rb_num) & 0xfff;
     hw &= (count - 1);
+    const bool wasPortValid = (sc->sc_ic.ic_bss != NULL && sc->sc_ic.ic_bss->ni_port_valid != 0);
     while (sc->rxq.cur != hw) {
         struct iwm_rx_data *data = &sc->rxq.data[sc->rxq.cur];
         iwm_rx_pkt(sc, data, &ml);
         ADVANCE_RXQ(sc);
     }
     if_input(&sc->sc_ic.ic_if, &ml);
+    if (!wasPortValid &&
+        sc->sc_ic.ic_bss != NULL && sc->sc_ic.ic_bss->ni_port_valid &&
+        sc->sc_ic.ic_state == IEEE80211_S_RUN &&
+        (sc->sc_flags & IWM_FLAG_MAC_ACTIVE) &&
+        !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+        iwm_add_task(sc, systq, &sc->power_task);
+    }
     /*
      * Tell the firmware what we have processed.
      * Seems like the hardware gets upset unless we align the write by 8??
@@ -4568,6 +4579,17 @@ iwm_attach(struct iwm_softc *sc, struct pci_attach_args *pa)
     sc->sc_pct = pa->pa_pc;
     sc->sc_pcitag = pa->pa_tag;
     sc->sc_dmat = pa->pa_dmat;
+
+    {
+        int dummy = 0;
+        int ps_val = 1;
+        sc->sc_ps_requested = true;
+        sc->sc_dhcp_grace_active = false;
+        sc->sc_bt_coex_active = false;
+        sc->sc_ps_boot_off = PE_parse_boot_argn("-itlwmpsoff", &dummy, sizeof(dummy)) ||
+            (PE_parse_boot_argn("itlwm_ps", &ps_val, sizeof(ps_val)) && ps_val == 0);
+        sc->sc_bt_coex_boot_off = PE_parse_boot_argn("-itlwmbtcoexoff", &dummy, sizeof(dummy));
+    }
     
     //    rw_init(&sc->ioctl_rwl, "iwmioctl");
     
@@ -4962,6 +4984,7 @@ iwm_attach(struct iwm_softc *sc, struct pci_attach_args *pa)
     task_set(&sc->ba_task, iwm_ba_task, sc, "ba_task");
     task_set(&sc->mac_ctxt_task, iwm_mac_ctxt_task, sc, "mac_ctxt_task");
     task_set(&sc->chan_ctxt_task, iwm_chan_ctxt_task, sc, "chan_ctxt_task");
+    task_set(&sc->power_task, iwm_power_task, sc, "power_task");
     
     ic->ic_node_alloc = iwm_node_alloc;
     ic->ic_bgscan_start = iwm_bgscan;

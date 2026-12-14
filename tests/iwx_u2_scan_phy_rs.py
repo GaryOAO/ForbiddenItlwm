@@ -574,7 +574,7 @@ struct iwx_host_cmd { uint32_t id; uint16_t len[2]; const void *data[2]; uint32_
 #ifdef AIRPORT_WCL
 namespace AirportWCL {
 struct Timing { uint32_t maxOutTU, suspendTU; bool fragmented; };
-static Timing scanTiming(uint32_t awayMs, int bgscan, bool fragCap, uint32_t capOut) {
+static Timing scanTiming(uint32_t awayMs, int bgscan, bool fragCap, uint32_t capOut, bool = false) {
     if (bgscan) return {120, 120, fragCap};
     if (awayMs) return {awayMs, awayMs, false};
     return {capOut, capOut, false};
@@ -652,6 +652,7 @@ struct ItlIwx {
     int awdlCoexBaRemoveAllPeers(struct iwx_softc *) { return 0; }
     int awdlSchedSpCancel(struct iwx_softc *) { return 0; }
     int awdlCoexListener(struct iwx_softc *, bool) { return 0; }
+    bool iwx_scan_bt_coex_2g(struct iwx_softc *, int) { return false; }
     int iwx_run_stop(struct iwx_softc *) { return 0; }
     int iwx_flush_sta(struct iwx_softc *, struct iwx_node *) { return 0; }
     int iwx_rm_sta(struct iwx_softc *, struct iwx_node *) { return 0; }

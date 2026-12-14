@@ -231,6 +231,7 @@ public:
 
     bool createMediumTables(const IONetworkMedium **primary);
     UInt64 resolveLinkSpeed() const;
+    bool hasConfiguredIpv4() const;
     void releaseAll();
     void watchdogAction(IOTimerEventSource *timer);
     void publishRxErrors();

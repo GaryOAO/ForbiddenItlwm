@@ -669,6 +669,9 @@ public:
     int iwx_rm_sta_cmd(struct iwx_softc *, struct iwx_node *);
     int iwx_rm_sta(struct iwx_softc *, struct iwx_node *);
     int iwx_deauth(struct iwx_softc *);
+    int iwx_set_pslevel(struct iwx_softc *, int, int, int) { return 0; }
+    int iwx_effective_pslevel(struct iwx_softc *) { return 0; }
+    static bool awdlCoexDemandAllowed() { return true; }
     void awdlCoexScheduleStart(struct iwx_softc *) { ++g_awdl_start_calls; }
     void iwx_try_promote_port_on_run(struct iwx_softc *) {}
     static void iwx_newstate_task(void *);

@@ -240,6 +240,9 @@ public:
     }
     void updateWCLLinkQuality(bool) {}
     void clearWCLPMKSA() {}
+    bool inDhcpGraceWindow() { return false; }
+    void startDhcpGraceWindow() {}
+    void clearDhcpGraceWindow() {}
     void finishWCLJoin(uint16_t, uint16_t, IOReturn) { joinPending = false; }
     void setCurrentApAddress(ether_addr *addr) { apAddrSet = (addr != nullptr); }
     void setLinkState(int s, int, bool, uint32_t) { currentLinkState = s; }

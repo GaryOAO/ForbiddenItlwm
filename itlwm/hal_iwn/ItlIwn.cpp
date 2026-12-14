@@ -50,6 +50,7 @@
 
 #include <sys/_task.h>
 #include <sys/pcireg.h>
+#include <pexpert/pexpert.h>
 
 #define super ItlHalService
 OSDefineMetaClassAndStructors(ItlIwn, ItlHalService)
@@ -386,6 +387,15 @@ iwn_attach(struct iwn_softc *sc, struct pci_attach_args *pa)
     sc->sc_pct = pa->pa_pc;
     sc->sc_pcitag = pa->pa_tag;
     sc->sc_dmat = pa->pa_dmat;
+
+    {
+        int dummy = 0;
+        int ps_val = 1;
+        psRequested = false;
+        dhcpGraceActive = false;
+        psBootOff = PE_parse_boot_argn("-itlwmpsoff", &dummy, sizeof(dummy)) ||
+            (PE_parse_boot_argn("itlwm_ps", &ps_val, sizeof(ps_val)) && ps_val == 0);
+    }
 
     /*
      * Get the offset of the PCI Express Capability Structure in PCI
@@ -4014,6 +4024,9 @@ iwn_ioctl(struct _ifnet *ifp, u_long cmd, caddr_t data)
         error = ieee80211_ioctl(ifp, cmd, data);
         if (error != ENETRESET)
             break;
+        that->psRequested = (ic->ic_flags & IEEE80211_F_PMGTON) != 0;
+        if (that->dhcpGraceActive || that->psBootOff)
+            ic->ic_flags &= ~IEEE80211_F_PMGTON;
         if (ic->ic_state == IEEE80211_S_RUN &&
             sc->calib.state == IWN_CALIB_STATE_RUN) {
             if (ic->ic_flags & IEEE80211_F_PMGTON)
@@ -5215,6 +5228,63 @@ iwn_set_pslevel(struct iwn_softc *sc, int dtim, int level, int async)
 
     DPRINTF(("setting power saving level to %d\n", level));
     return iwn_cmd(sc, IWN_CMD_SET_POWER_MODE, &cmd, sizeof cmd, async);
+}
+
+void ItlIwn::
+iwn_apply_power_state()
+{
+    if (!getMainWorkLoop()->inGate()) {
+        getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                static_cast<ItlIwn *>(arg0)->iwn_apply_power_state();
+                return kIOReturnSuccess;
+            }, this);
+        return;
+    }
+    struct iwn_softc *sc = &com;
+    struct ieee80211com *ic = &sc->sc_ic;
+    const bool psAllowed = psRequested && !dhcpGraceActive && !psBootOff;
+    if (psAllowed)
+        ic->ic_flags |= IEEE80211_F_PMGTON;
+    else
+        ic->ic_flags &= ~IEEE80211_F_PMGTON;
+    if (!dmaDetaching &&
+        (ic->ic_if.if_flags & IFF_RUNNING) &&
+        ic->ic_state == IEEE80211_S_RUN &&
+        sc->calib.state == IWN_CALIB_STATE_RUN) {
+        (void)iwn_set_pslevel(sc, 0, psAllowed ? 3 : 0, 1);
+    }
+}
+
+IOReturn ItlIwn::
+setPowerSaveMode(bool enabled)
+{
+    if (!getMainWorkLoop()->inGate()) {
+        return getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                return static_cast<ItlIwn *>(arg0)->setPowerSaveMode(arg1 != nullptr);
+            }, this, reinterpret_cast<void *>(static_cast<uintptr_t>(enabled ? 1 : 0)));
+    }
+    psRequested = enabled;
+    iwn_apply_power_state();
+    return kIOReturnSuccess;
+}
+
+void ItlIwn::
+setDhcpGraceActive(bool active)
+{
+    if (!getMainWorkLoop()->inGate()) {
+        getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                static_cast<ItlIwn *>(arg0)->setDhcpGraceActive(arg1 != nullptr);
+                return kIOReturnSuccess;
+            }, this, reinterpret_cast<void *>(static_cast<uintptr_t>(active ? 1 : 0)));
+        return;
+    }
+    if (dhcpGraceActive == active)
+        return;
+    dhcpGraceActive = active;
+    iwn_apply_power_state();
 }
 
 int ItlIwn::

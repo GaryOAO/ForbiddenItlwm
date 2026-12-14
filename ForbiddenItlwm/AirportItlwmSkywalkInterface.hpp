@@ -23,6 +23,7 @@ bool itlWCLTraceText(char *out, size_t size, uint32_t *version);
 
 #include <Airport/Apple80211.h>
 #include <ItlVentura.hpp>
+#include <IOKit/IOCommandGate.h>
 
 // The WCL builds and Ventura reach the station ioctls another way (WCL, apple80211SkywalkRequest).
 #if defined(AIRPORT_WCL) || defined(ITL_VENTURA)
@@ -236,12 +237,12 @@ public:
 #else
     virtual IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *data) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
 #endif
-    virtual IOReturn getBTCOEX_PROFILE(apple80211_btcoex_profile *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
-    virtual IOReturn getBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+    virtual IOReturn getBTCOEX_PROFILE(apple80211_btcoex_profile *) AIRPORT_SKYWALK_OVERRIDE;
+    virtual IOReturn getBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *) AIRPORT_SKYWALK_OVERRIDE;
     virtual IOReturn getTRAP_INFO(apple80211_trap_info_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn getTHERMAL_INDEX(apple80211_thermal_index_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn getMAX_NSS_FOR_AP(apple80211_btcoex_max_nss_for_ap_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
-    virtual IOReturn getBTCOEX_2G_CHAIN_DISABLE(apple80211_btcoex_2g_chain_disable *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+    virtual IOReturn getBTCOEX_2G_CHAIN_DISABLE(apple80211_btcoex_2g_chain_disable *) AIRPORT_SKYWALK_OVERRIDE;
     virtual IOReturn getPOWER_BUDGET(apple80211_power_budget_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn getOFFLOAD_TCPKA_ENABLE(apple80211_offload_tcpka_enable_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn getRANGING_CAPS(apple80211_ranging_capabilities_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
@@ -328,7 +329,7 @@ public:
     virtual IOReturn setAUTH_TYPE(apple80211_authtype_data *) AIRPORT_SKYWALK_OVERRIDE;
     virtual IOReturn setCIPHER_KEY(apple80211_key *) AIRPORT_SKYWALK_OVERRIDE;
     virtual IOReturn setCHANNEL(apple80211_channel_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
-    virtual IOReturn setPOWERSAVE(apple80211_powersave_data *) AIRPORT_SKYWALK_WCL_ONLY;
+    virtual IOReturn setPOWERSAVE(apple80211_powersave_data *) AIRPORT_SKYWALK_OVERRIDE;
     virtual IOReturn setTXPOWER(apple80211_txpower_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setRATE(apple80211_rate_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setSCAN_REQ(apple80211_scan_data *) AIRPORT_SKYWALK_OVERRIDE;
@@ -375,10 +376,10 @@ public:
     virtual IOReturn setRANGING_START(apple80211_ranging_start_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setRANGING_AUTHENTICATE(apple80211_ranging_authenticate_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setTKO_PARAMS(apple80211_tko_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
-    virtual IOReturn setBTCOEX_PROFILE(apple80211_btcoex_profile *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
-    virtual IOReturn setBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+    virtual IOReturn setBTCOEX_PROFILE(apple80211_btcoex_profile *) AIRPORT_SKYWALK_OVERRIDE;
+    virtual IOReturn setBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *) AIRPORT_SKYWALK_OVERRIDE;
     virtual IOReturn setTHERMAL_INDEX(apple80211_thermal_index_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
-    virtual IOReturn setBTCOEX_2G_CHAIN_DISABLE(apple80211_btcoex_2g_chain_disable *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+    virtual IOReturn setBTCOEX_2G_CHAIN_DISABLE(apple80211_btcoex_2g_chain_disable *) AIRPORT_SKYWALK_OVERRIDE;
     virtual IOReturn setPOWER_BUDGET(apple80211_power_budget_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setOFFLOAD_TCPKA_ENABLE(apple80211_offload_tcpka_enable_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setSUPPRESS_SCANS(apple80211_suppress_scans_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
@@ -387,15 +388,15 @@ public:
     virtual IOReturn setSOFTAP_PARAMS(apple80211_softap_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setSOFTAP_TRIGGER_CSA(apple80211_softap_csa_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setSOFTAP_WIFI_NETWORK_INFO_IE(apple80211_softap_wifi_network_info *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
-    virtual IOReturn setBTCOEX_DISABLE_ULOFDMA(uint *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
-    virtual IOReturn setSCAN_CONTROL(apple80211_scan_control_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+    virtual IOReturn setBTCOEX_DISABLE_ULOFDMA(uint *) AIRPORT_SKYWALK_OVERRIDE;
+    virtual IOReturn setSCAN_CONTROL(apple80211_scan_control_params *) AIRPORT_SKYWALK_OVERRIDE;
     virtual IOReturn setUSB_HOST_NOTIFICATION(apple80211_usb_host_notification_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setSET_MAC_ADDRESS(apple80211_set_mac_address *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setHP2P_CTRL(apple80211_hp2p_ctrl *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setABORT_SCAN(apple80211_abort_scan *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setSET_PROPERTY(apple80211_set_property_unserialized_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setROAM_CACHE_UPDATE(apple80211_roam_cache_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
-    virtual IOReturn setPM_MODE(apple80211_pm_mode *) AIRPORT_SKYWALK_WCL_ONLY;
+    virtual IOReturn setPM_MODE(apple80211_pm_mode *) AIRPORT_SKYWALK_OVERRIDE;
     virtual IOReturn setSET_WIFI_ASSERTION_STATE(apple80211_wifi_assertion_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setREASSOCIATE_WITH_CORECAPTURE(apple80211_capture_debug_info_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setLINKDOWN_DEBOUNCE_STATUS(apple80211_linkdown_debounce_status *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
@@ -566,15 +567,44 @@ private:
     uint8_t wclHiddenSsidLength = 0;
     uint8_t wclHiddenBssid[6] = {};
     bool wclHasHiddenSsid = false;
-    // The power mode the framework asked for with APPLE80211_IOC_PM_MODE.
-    uint32_t pmMode = 0;
-    uint32_t pmModeFlags = 0;
-    // The power save level the framework asked for with APPLE80211_IOC_POWERSAVE.
-    // Disabled until the framework sets a level: the driver does no power saving of its own.
-    uint32_t wclPowersaveLevel = APPLE80211_POWERSAVE_MODE_DISABLED;
     uint8_t wclPermanentMAC[6] = {};
     bool wclStopping;
 #endif
+public:
+    void applyPowerSaveState();
+    void startDhcpGraceWindow();
+    void clearDhcpGraceWindow();
+    void pollDhcpGraceWindow();
+    bool inDhcpGraceWindow();
+private:
+    static constexpr uint64_t kDhcpGraceWindowNs = 7000000000ULL;
+    bool refreshDhcpGraceWindow();
+    void applyBluetoothCoexState();
+    bool runInGate(IOCommandGate::Action action, void *arg0 = nullptr, void *arg1 = nullptr);
+    static IOReturn applyPowersaveGated(OSObject *, void *arg0, void *arg1, void *, void *);
+    static IOReturn applyPmModeGated(OSObject *, void *arg0, void *arg1, void *, void *);
+    static IOReturn applyBtProfileGated(OSObject *, void *arg0, void *arg1, void *, void *);
+    static IOReturn applyBtActiveGated(OSObject *, void *arg0, void *arg1, void *, void *);
+    static IOReturn applyBt2gChainGated(OSObject *, void *arg0, void *arg1, void *, void *);
+    static IOReturn applyBtUlOfdmaGated(OSObject *, void *arg0, void *arg1, void *, void *);
+    static IOReturn applyAwdlActiveGated(OSObject *, void *arg0, void *arg1, void *, void *);
+    // The power mode the framework asked for with APPLE80211_IOC_PM_MODE.
+    uint32_t pmMode = 1;
+    uint32_t pmModeFlags = 0;
+    bool pmModeUnset = true;
+    bool realTimeModeActive = false;
+    // The power save level the framework asked for with APPLE80211_IOC_POWERSAVE.
+    // Disabled until the framework sets a level: the driver does no power saving of its own.
+    uint32_t wclPowersaveLevel = APPLE80211_POWERSAVE_MODE_DISABLED;
+    uint64_t dhcpGraceStartNs = 0;
+    bool dhcpGraceActive = false;
+    bool scanControlEnabled = true;
+    uint8_t btProfileBlob[56] = {};
+    uint32_t btProfileWord = 0;
+    bool btProfileActive = false;
+    bool bt2gChainDisable = false;
+    uint32_t bt2gChainDisableFlags = 0;
+    bool btDisableUlOfdma = false;
 #ifndef AIRPORT_WCL
 public:
     // Sonoma (no WCL): called from the controller's 1 s watchdog. Sets en0's link quality metric from

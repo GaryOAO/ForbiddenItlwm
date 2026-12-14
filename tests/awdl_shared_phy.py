@@ -302,6 +302,7 @@ static void task_set(task *t, void (*fn)(void *), void *arg, const char *n) { t-
 static void task_add(taskq *, task *t) { g_scheduled_tasks.push_back(t); }
 static void task_del(taskq *, task *t) { g_deleted_tasks.push_back(t); }
 struct CTimeout {};
+static void timeout_del(CTimeout **) {}
 static void timeout_add_msec(CTimeout **, int) {}
 static void timeout_add_sec(CTimeout **, int) {}
 static void clock_interval_to_deadline(int, int, uint64_t *d) { *d = 1; }
@@ -407,6 +408,8 @@ struct iwx_softc {
     iwx_rxba_data sc_rxba_data[IWX_MAX_BAID];
     int sc_tx_timer[IWX_MAX_TVQM_QUEUES] = {};
     iwx_phy_ctxt sc_phyctxt[3];
+    bool sc_bt_coex_active = false;
+    uint32_t sc_bt_coex_profile_mask = 0;
 };
 
 struct iwx_binding_cmd { uint32_t id_and_color, action, phy, macs[IWX_MAX_MACS_IN_BINDING], lmac_id; };
@@ -507,6 +510,7 @@ static CTimeout *awdlCoexTimer = nullptr;
 static int awdlCoexCycleSecs = 10;
 static uint32_t awdlCoexCycleFlips = 0;
 static uint32_t awdlCoexCountryAnswered = 0, awdlCoexCountrySourceAnswered = 0;
+static bool itlBtCoexOff = false;
 static char awdlCoexFaultSnapshot[160] = {};
 static ItlAWDL::PeerSchedule awdlCoexPeerSchedule;
 static ItlAWDL::PeerHandoff awdlCoexPeerHandoff;
@@ -832,6 +836,9 @@ public:
     void awdlCoexRetarget(iwx_softc *);
     int awdlCoexListener(iwx_softc *, bool);
     void awdlCoexScheduleStart(iwx_softc *);
+    static bool awdlCoexDemandAllowed() { return true; }
+    int iwx_set_pslevel(iwx_softc *, int, int, int) { return 0; }
+    int iwx_effective_pslevel(iwx_softc *) { return 0; }
     static void iwx_port_auth_task(void *);
     void iwx_queue_port_auth(iwx_softc *, uint32_t, uint32_t);
     void iwx_try_promote_port_on_run(iwx_softc *);

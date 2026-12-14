@@ -204,6 +204,10 @@ public:
     virtual void clearScanningFlags() override;
     
     virtual IOReturn setMulticastList(IOEthernetAddress *addr, int count) override;
+    IOReturn setPowerSaveMode(bool enabled) override;
+    void setAWDLInterfaceActive(bool active) override;
+    void setBluetoothCoexActive(bool active, uint32_t profileMask) override;
+    void setDhcpGraceActive(bool active) override;
     
     void releaseAll();
     void joinSSID(const char *ssid, const char *pwd);
@@ -466,6 +470,10 @@ public:
             struct iwx_beacon_filter_cmd *);
     int    iwx_update_beacon_abort(struct iwx_softc *, struct iwx_node *, int);
     int    iwx_set_pslevel(struct iwx_softc *, int, int, int);
+    int    iwx_effective_pslevel(struct iwx_softc *);
+#ifdef AIRPORT_WCL
+    bool   iwx_scan_bt_coex_2g(struct iwx_softc *, int);
+#endif
     int    iwx_enable_beacon_filter(struct iwx_softc *, struct iwx_node *);
     int    iwx_disable_beacon_filter(struct iwx_softc *);
     int    iwx_add_sta_cmd(struct iwx_softc *, struct iwx_node *, int);
@@ -534,6 +542,7 @@ public:
     int    awdlCoexListener(struct iwx_softc *, bool add);
     static void    awdlCoexStartTask(void *);
     static void    iwx_port_authorized(struct ieee80211com *);
+    static bool awdlCoexDemandAllowed();
     void   awdlCoexScheduleStart(struct iwx_softc *);
     int    awdlCoexMacSend(struct iwx_softc *, uint32_t action);
     int    awdlCoexTxSetup(struct iwx_softc *);

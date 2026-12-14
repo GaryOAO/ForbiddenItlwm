@@ -488,6 +488,7 @@ public:
     }
     int awdlSchedSpCancel(struct iwx_softc *) { return 0; }
     int awdlCoexListener(struct iwx_softc *, bool) { return 0; }
+    static bool awdlCoexDemandAllowed() { return true; }
     void awdlCoexScheduleStart(struct iwx_softc *) {}
     int iwx_run_stop(struct iwx_softc *) { return 0; }
     int iwx_deauth(struct iwx_softc *) { return 0; }
@@ -641,6 +642,9 @@ public:
     void updateWCLLinkQuality(bool) {}
     void clearWCLScanResults() {}
     void clearWCLPMKSA() {}
+    bool inDhcpGraceWindow() { return false; }
+    void startDhcpGraceWindow() {}
+    void clearDhcpGraceWindow() {}
 
     IOReturn startWCLScan(apple80211ScanRequest *);
     void finishWCLScan(IOReturn);

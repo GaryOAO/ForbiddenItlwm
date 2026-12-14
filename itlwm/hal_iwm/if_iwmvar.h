@@ -534,6 +534,13 @@ struct iwm_softc {
     /* Task for ERP/HT prot/slot-time/EDCA updates. */
     struct task		mac_ctxt_task;
     struct task     chan_ctxt_task;
+    struct task     power_task;
+
+    bool            sc_ps_requested;
+    bool            sc_dhcp_grace_active;
+    bool            sc_bt_coex_active;
+    bool            sc_ps_boot_off;
+    bool            sc_bt_coex_boot_off;
 
 	bus_space_tag_t sc_st;
 	bus_space_handle_t sc_sh;

@@ -127,6 +127,33 @@
 extern uint32_t itlScanMaxOutTU;
 #endif
 
+static bool
+iwm_scan_bt_coex_2g(struct iwm_softc *sc)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+
+    if (!sc->sc_bt_coex_active)
+        return false;
+    if (ic->ic_bss != NULL && ic->ic_bss->ni_chan != NULL &&
+        ic->ic_bss->ni_chan != IEEE80211_CHAN_ANYC &&
+        IEEE80211_IS_CHAN_2GHZ(ic->ic_bss->ni_chan))
+        return true;
+    for (struct ieee80211_channel *c = &ic->ic_channels[1];
+         c <= &ic->ic_channels[IEEE80211_CHAN_MAX]; c++) {
+        if (c->ic_flags == 0)
+            continue;
+#ifdef AIRPORT_WCL
+        if (!AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,
+                ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted,
+                ieee80211_chan2ieee(ic, c)))
+            continue;
+#endif
+        if (IEEE80211_IS_CHAN_2GHZ(c))
+            return true;
+    }
+    return false;
+}
+
 uint16_t ItlIwm::
 iwm_scan_rx_chain(struct iwm_softc *sc)
 {
@@ -389,7 +416,8 @@ iwm_lmac_scan(struct iwm_softc *sc, int bgscan)
     int err, async = bgscan;
 #ifdef AIRPORT_WCL
     const auto timing = AirportWCL::scanTiming(ic->ic_wcl_scan_away_time_ms, bgscan,
-        isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_FRAGMENTED_SCAN), itlScanMaxOutTU);
+        isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_FRAGMENTED_SCAN), itlScanMaxOutTU,
+        iwm_scan_bt_coex_2g(sc));
 #endif
     
     req_len = sizeof(struct iwm_scan_req_lmac) +
@@ -412,7 +440,7 @@ iwm_lmac_scan(struct iwm_softc *sc, int bgscan)
     req->fragmented_dwell = 44;
     req->extended_dwell = 90;
     if (bgscan) {
-        req->max_out_time = htole32(120);
+        req->max_out_time = htole32(iwm_scan_bt_coex_2g(sc) ? 60 : 120);
         req->suspend_time = htole32(120);
     } else {
         req->max_out_time = htole32(0);
@@ -664,7 +692,8 @@ iwm_umac_scan(struct iwm_softc *sc, int bgscan)
     int err, async = bgscan;
 #ifdef AIRPORT_WCL
     const auto timing = AirportWCL::scanTiming(ic->ic_wcl_scan_away_time_ms, bgscan,
-        isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_FRAGMENTED_SCAN), itlScanMaxOutTU);
+        isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_FRAGMENTED_SCAN), itlScanMaxOutTU,
+        iwm_scan_bt_coex_2g(sc));
 #endif
     
     req_len = iwm_umac_scan_size(sc);
@@ -723,7 +752,7 @@ iwm_umac_scan(struct iwm_softc *sc, int bgscan)
         const uint32_t maxOut = htole32(timing.maxOutTU);
 #else
         const uint32_t timeout = htole32(120);
-        const uint32_t maxOut = timeout;
+        const uint32_t maxOut = htole32(iwm_scan_bt_coex_2g(sc) ? 60 : 120);
 #endif
         if (isset(sc->sc_ucode_api,
                   IWM_UCODE_TLV_API_ADAPTIVE_DWELL_V2)) {

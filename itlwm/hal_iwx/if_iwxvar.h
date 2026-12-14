@@ -841,6 +841,10 @@ struct iwx_softc {
     int sc_low_latency_xtal;
     
     int sc_uhb_supported;
+    bool sc_ps_requested;
+    bool sc_dhcp_grace_active;
+    bool sc_bt_coex_active;
+    uint32_t sc_bt_coex_profile_mask;
 
 #if NBPFILTER > 0
 	caddr_t			sc_drvbpf;

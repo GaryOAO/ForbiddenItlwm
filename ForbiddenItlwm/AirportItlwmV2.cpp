@@ -294,6 +294,8 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender);
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <AWDLObservation.hpp>
 #include <sys/_netstat.h>
+#include <net/kpi_interface.h>
+#include <netinet/in.h>
 #include <crypto/sha1.h>
 #include <net80211/ieee80211_priv.h>
 #include <net80211/ieee80211_var.h>
@@ -329,6 +331,7 @@ OSDefineMetaClassAndStructors(ItlAWDLInterface, IO80211AWDLProtocol)
 
 IO80211WorkQueue *_fWorkloop;
 IOCommandGate *_fCommandGate;
+bool itlDisableFragScan = false;
 
 #if defined(ITL_AWDL_NATIVE)
 IOReturn ItlAWDLInterface::getAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *data)
@@ -2335,6 +2338,18 @@ IOReturn itlAWDLBuildSyncProbe(IOEthernetController *owner, mbuf_t *packet, uint
 
 void AirportItlwm::teardownAWDLInterface()
 {
+    if (fHalService) {
+        if (_fWorkloop && !_fWorkloop->inGate()) {
+            _fWorkloop->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                auto *controller = static_cast<AirportItlwm *>(owner);
+                if (controller && controller->fHalService)
+                    controller->fHalService->setAWDLInterfaceActive(false);
+                return kIOReturnSuccess;
+            }, this, nullptr, nullptr, nullptr, nullptr);
+        } else {
+            fHalService->setAWDLInterfaceActive(false);
+        }
+    }
     if (fAWDLInterface) {
         // terminate() needs the live native controller context and invokes our
         // stop() while dismantling the published service. Do not stop it first.
@@ -2492,6 +2507,7 @@ void AirportItlwm::releaseAll()
     // After detach (stop, failStart): drop the HAL's references to this controller, its work loop and
     // gate, which otherwise kept the controller alive through the wrapper's HAL (audit P-R02).
     if (fHalService) {
+        fHalService->setAWDLInterfaceActive(false);
         fHalService->shutdown();
         fHalService->release();
         fHalService = NULL;
@@ -2535,7 +2551,12 @@ eventHandler(struct ieee80211com *ic, int msgCode, void *data)
         case IEEE80211_EVT_STA_ASSOC_DONE:
             interface->postMessage(APPLE80211_M_ASSOC_DONE, NULL, 0, 0);
             break;
+        case IEEE80211_EVT_PORT_AUTHORIZED:
+            if (ic->ic_state == IEEE80211_S_RUN)
+                static_cast<AirportItlwmSkywalkInterface *>(interface)->startDhcpGraceWindow();
+            break;
         case IEEE80211_EVT_STA_DEAUTH:
+            static_cast<AirportItlwmSkywalkInterface *>(interface)->clearDhcpGraceWindow();
             interface->postMessage(APPLE80211_M_DEAUTH_RECEIVED, NULL, 0, 0);
             break;
         default:
@@ -2891,13 +2912,14 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
             setProperty("ItlwmWCLTrace", traceText);
     }
 #endif
+    if (fNetIf) {
+        static_cast<AirportItlwmSkywalkInterface *>(fNetIf)->pollDhcpGraceWindow();
 #ifdef AIRPORT_WCL
-    if (fNetIf)
         static_cast<AirportItlwmSkywalkInterface *>(fNetIf)->wclPostLinkQuality();
 #else
-    if (fNetIf)
         static_cast<AirportItlwmSkywalkInterface *>(fNetIf)->postLinkQuality();
 #endif
+    }
 
     watchdogTimer->setTimeoutMS(kWatchDogTimerPeriod);
 }
@@ -2951,6 +2973,8 @@ bool AirportItlwm::init(OSDictionary *properties)
     power_state = 0;
     adapterStopping = false;
     linkStateGeneration = 0;
+    btcMode = 0;
+    btcOptions = 0;
     memset(geo_location_cc, 0, sizeof(geo_location_cc));
     return ret;
 }
@@ -3247,12 +3271,18 @@ bool AirportItlwm::startDriver(IOService *provider)
         XYLog("start: HAL init fail\n");
         return failStart(provider, progress);
     }
+    fHalService->setAWDLInterfaceActive(false);
     fHalService->get80211Controller()->ic_event_handler = eventHandler;
 
     if (PE_parse_boot_argn("-novht", &boot_value, sizeof(boot_value)))
         fHalService->get80211Controller()->ic_userflags |= IEEE80211_F_NOVHT;
     if (PE_parse_boot_argn("-noht40", &boot_value, sizeof(boot_value)))
         fHalService->get80211Controller()->ic_userflags |= IEEE80211_F_NOHT40;
+    {
+        int noDefrag = 0;
+        itlDisableFragScan = PE_parse_boot_argn("-itlwmnoscandefrag", &noDefrag, sizeof(noDefrag)) != 0;
+        setProperty("ItlwmScanFragDisabled", itlDisableFragScan);
+    }
 
 #ifdef AIRPORT_WCL
     itlMccProbeReadBios(pciNub);
@@ -3607,6 +3637,32 @@ IOReturn AirportItlwm::selectMedium(const IONetworkMedium *medium) {
     return kIOReturnSuccess;
 }
 
+bool AirportItlwm::hasConfiguredIpv4() const
+{
+    if (!bsdInterface)
+        return false;
+    ifnet_t ifp = bsdInterface->getIfnet();
+    if (!ifp)
+        return false;
+    ifaddr_t *addrs = nullptr;
+    if (ifnet_get_address_list_family(ifp, &addrs, AF_INET) != 0 || !addrs)
+        return false;
+    bool configured = false;
+    for (size_t i = 0; addrs[i] != nullptr; ++i) {
+        struct sockaddr_in sin = {};
+        if (ifaddr_address(addrs[i], reinterpret_cast<struct sockaddr *>(&sin), sizeof(sin)) == 0 &&
+            sin.sin_family == AF_INET) {
+            const uint32_t addr = ntohl(sin.sin_addr.s_addr);
+            if (addr != INADDR_ANY && (addr & 0xffff0000U) != 0xa9fe0000U) {
+                configured = true;
+                break;
+            }
+        }
+    }
+    ifnet_free_address_list(addrs);
+    return configured;
+}
+
 UInt64 AirportItlwm::resolveLinkSpeed() const
 {
     if (!fHalService)
@@ -3766,8 +3822,10 @@ setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *ar
     that->fNetIf->postMessage(APPLE80211_M_SSID_CHANGED, NULL, 0, false);
     if ((IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp) {
         that->fNetIf->reportLinkStatus(3, 0x80);
+        static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->startDhcpGraceWindow();
     } else {
         that->fNetIf->reportLinkStatus(1, 0);
+        static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->clearDhcpGraceWindow();
     }
     if (that->bsdInterface)
         that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);

@@ -155,6 +155,19 @@ iwm_update_beacon_abort(struct iwm_softc *sc, struct iwm_node *in, int enable)
     return iwm_beacon_filter_send_cmd(sc, &cmd);
 }
 
+static bool
+iwm_ps_allowed(struct iwm_softc *sc)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+
+    if (!sc->sc_ps_requested || sc->sc_dhcp_grace_active || sc->sc_ps_boot_off)
+        return false;
+    if ((ic->ic_flags & IEEE80211_F_RSNON) &&
+        (ic->ic_bss == NULL || !ic->ic_bss->ni_port_valid))
+        return false;
+    return true;
+}
+
 void ItlIwm::
 iwm_power_build_cmd(struct iwm_softc *sc, struct iwm_node *in,
                     struct iwm_mac_power_cmd *cmd)
@@ -181,8 +194,14 @@ iwm_power_build_cmd(struct iwm_softc *sc, struct iwm_node *in,
     keep_alive = roundup(keep_alive, 1000) / 1000;
     cmd->keep_alive_seconds = htole16(keep_alive);
     
-    if (ic->ic_opmode != IEEE80211_M_MONITOR)
-        cmd->flags = htole16(IWM_POWER_FLAGS_POWER_SAVE_ENA_MSK);
+    if (ic->ic_opmode != IEEE80211_M_MONITOR && iwm_ps_allowed(sc)) {
+        cmd->flags = htole16(IWM_POWER_FLAGS_POWER_SAVE_ENA_MSK |
+                             IWM_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK);
+        cmd->rx_data_timeout = htole32(50 * 1024);
+        cmd->tx_data_timeout = htole32(100 * 1024);
+    } else {
+        cmd->flags = 0;
+    }
 }
 
 int ItlIwm::
@@ -213,11 +232,99 @@ iwm_power_update_device(struct iwm_softc *sc)
     struct iwm_device_power_cmd cmd = { };
     struct ieee80211com *ic = &sc->sc_ic;
     
-    if (ic->ic_opmode != IEEE80211_M_MONITOR)
+    if (ic->ic_opmode != IEEE80211_M_MONITOR && iwm_ps_allowed(sc))
         cmd.flags = htole16(IWM_DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK);
     
     return iwm_send_cmd_pdu(sc,
                             IWM_POWER_TABLE_CMD, 0, sizeof(cmd), &cmd);
+}
+
+void ItlIwm::
+iwm_power_task(void *arg)
+{
+    struct iwm_softc *sc = (struct iwm_softc *)arg;
+    ItlIwm *that = container_of(sc, ItlIwm, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                ItlIwm::iwm_power_task(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    if (that->dmaDetaching ||
+        (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR)) ||
+        !(sc->sc_flags & IWM_FLAG_MAC_ACTIVE) ||
+        sc->sc_ic.ic_state != IEEE80211_S_RUN ||
+        sc->sc_ic.ic_bss == NULL)
+        return;
+    that->iwm_power_update_device(sc);
+    that->iwm_power_mac_update_mode(sc, (struct iwm_node *)sc->sc_ic.ic_bss);
+}
+
+IOReturn ItlIwm::
+setPowerSaveMode(bool enabled)
+{
+    if (!getMainWorkLoop()->inGate()) {
+        return getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                return static_cast<ItlIwm *>(arg0)->setPowerSaveMode(arg1 != nullptr);
+            }, this, reinterpret_cast<void *>(static_cast<uintptr_t>(enabled ? 1 : 0)));
+    }
+    com.sc_ps_requested = enabled;
+    if (!dmaDetaching &&
+        !(com.sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR)) &&
+        (com.sc_flags & IWM_FLAG_MAC_ACTIVE) &&
+        com.sc_ic.ic_state == IEEE80211_S_RUN &&
+        com.sc_ic.ic_bss != NULL) {
+        iwm_power_update_device(&com);
+        iwm_power_mac_update_mode(&com, (struct iwm_node *)com.sc_ic.ic_bss);
+    }
+    return kIOReturnSuccess;
+}
+
+void ItlIwm::
+setDhcpGraceActive(bool active)
+{
+    if (!getMainWorkLoop()->inGate()) {
+        getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                static_cast<ItlIwm *>(arg0)->setDhcpGraceActive(arg1 != nullptr);
+                return kIOReturnSuccess;
+            }, this, reinterpret_cast<void *>(static_cast<uintptr_t>(active ? 1 : 0)));
+        return;
+    }
+    if (com.sc_dhcp_grace_active == active)
+        return;
+    com.sc_dhcp_grace_active = active;
+    if (!dmaDetaching &&
+        !(com.sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR)) &&
+        (com.sc_flags & IWM_FLAG_MAC_ACTIVE) &&
+        com.sc_ic.ic_state == IEEE80211_S_RUN &&
+        com.sc_ic.ic_bss != NULL) {
+        iwm_power_update_device(&com);
+        iwm_power_mac_update_mode(&com, (struct iwm_node *)com.sc_ic.ic_bss);
+    }
+}
+
+void ItlIwm::
+setBluetoothCoexActive(bool active, uint32_t profileMask)
+{
+    if (!getMainWorkLoop()->inGate()) {
+        getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *arg2, void *) -> IOReturn {
+                static_cast<ItlIwm *>(arg0)->setBluetoothCoexActive(
+                    arg1 != nullptr,
+                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg2)));
+                return kIOReturnSuccess;
+            },
+            this,
+            reinterpret_cast<void *>(static_cast<uintptr_t>(active ? 1 : 0)),
+            reinterpret_cast<void *>(static_cast<uintptr_t>(profileMask)));
+        return;
+    }
+    (void)profileMask;
+    com.sc_bt_coex_active = active && !com.sc_bt_coex_boot_off;
 }
 
 int ItlIwm::

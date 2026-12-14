@@ -196,6 +196,9 @@ public:
     }
     void updateWCLLinkQuality(bool) {}
     void clearWCLPMKSA() { ++pmksaCleared; }
+    bool inDhcpGraceWindow() { return false; }
+    void startDhcpGraceWindow() {}
+    void clearDhcpGraceWindow() {}
     void finishWCLJoin(uint16_t status, uint16_t, IOReturn) {
         if (!joinPending) return;
         joinPending = false;

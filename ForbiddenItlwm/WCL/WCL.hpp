@@ -382,15 +382,36 @@ struct ScanTiming {
 // maxOutOverrideTU (boot flag itlwm_scanout=120..480) lengthens each visit so
 // several passive dwells fit before returning home; the 120 TU home time stays.
 // For Macs whose Wi-Fi carries little traffic. 0 keeps the 120 TU default.
+#ifdef KERNEL
+extern bool itlDisableFragScan;
+#endif
 inline ScanTiming scanTiming(uint32_t awayMilliseconds, bool associated,
-                             bool supportsFragmentation, uint32_t maxOutOverrideTU = 0)
+                             bool supportsFragmentation, uint32_t maxOutOverrideTU = 0,
+                             bool btCoex2GActive = false, bool disableFragScan = false)
 {
     if (!associated)
         return {0, false, 0};
-    uint64_t requested = uint64_t(awayMilliseconds) * 1000 / 1024;
-    if (awayMilliseconds && requested < 100 && supportsFragmentation)
-        return {requested < 44 ? 44 : uint32_t(requested), true, 95};
-    return {maxOutOverrideTU > 120 ? maxOutOverrideTU : 120, false, 120};
+    if (maxOutOverrideTU > 120)
+        return {maxOutOverrideTU, false, 120};
+#ifdef KERNEL
+    const bool fragDisabled = disableFragScan || itlDisableFragScan;
+#else
+    const bool fragDisabled = disableFragScan;
+#endif
+    if (supportsFragmentation && !fragDisabled) {
+        uint32_t maxOutTU = btCoex2GActive ? 44U : 50U;
+        if (awayMilliseconds > 0) {
+            const uint64_t requested = uint64_t(awayMilliseconds) * 1000ULL / 1024ULL;
+            if (requested < 100ULL) {
+                maxOutTU = requested < 44ULL ? 44U : (requested > 60ULL ? 60U : uint32_t(requested));
+                if (btCoex2GActive && maxOutTU > 44U)
+                    maxOutTU = 44U;
+            }
+        }
+        const uint32_t suspendTU = btCoex2GActive ? 120U : 110U;
+        return {maxOutTU, true, suspendTU};
+    }
+    return {btCoex2GActive ? 60U : 120U, false, 120};
 }
 
 inline uint16_t read16(const uint8_t *p) {

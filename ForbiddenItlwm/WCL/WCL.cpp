@@ -226,6 +226,7 @@ IOReturn AirportItlwmSkywalkInterface::stopWCLGated(
     self->portAuthorized = false;
     self->wclPortAuthorizedNotified = false;
     self->updateWCLLinkQuality(true);
+    self->clearDhcpGraceWindow();
     self->wclStopping = true;
     return kIOReturnSuccess;
 }
@@ -460,6 +461,11 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(apple80211ScanRequest *reque
     }
     if (ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC) {
         ++wclScanStats.busyAuth;
+        return kIOReturnBusy;
+    }
+    if (ic->ic_state == IEEE80211_S_RUN && !joinPending && inDhcpGraceWindow() &&
+        scan.ssidLength == 0 && (!scan.channelCount || scan.channelCount > 1)) {
+        ++wclScanStats.busyBgscan;
         return kIOReturnBusy;
     }
     if (scan.channelCount) {
@@ -1062,6 +1068,7 @@ void AirportItlwmSkywalkInterface::wclJoinTimeout(OSObject *owner, IOTimerEventS
 
 IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
 {
+    clearDhcpGraceWindow();
     ieee80211com *ic = fHalService->get80211Controller();
     portAuthorized = false;
     wclPortAuthorizedNotified = false;
@@ -1190,6 +1197,7 @@ void AirportItlwmSkywalkInterface::wclPostLinkQuality()
 
 void AirportItlwmSkywalkInterface::resetWCLAssociation()
 {
+    clearDhcpGraceWindow();
     ieee80211com *ic = fHalService->get80211Controller();
     portAuthorized = false;
     wclPortAuthorizedNotified = false;
@@ -1230,6 +1238,10 @@ void AirportItlwmSkywalkInterface::handleWCLLink(bool up)
     if (wclStopping)
         return;
     portAuthorized = up;
+    if (up)
+        startDhcpGraceWindow();
+    else
+        clearDhcpGraceWindow();
     // The link status that was held back until the four way handshake was
     // done is reported now. The first beacon is reported as well, because
     // the beacon branch skipped it while the notification was held back.
@@ -1529,24 +1541,6 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
     }
 }
 
-IOReturn AirportItlwmSkywalkInterface::setPM_MODE(apple80211_pm_mode *data)
-{
-    if (!data)
-        return kIOReturnBadArgument;
-    // The framework sends 0x188 (392) bytes with APPLE80211_IOC_PM_MODE, but
-    // the layout of the structure has never been published: only the first
-    // two words are known to carry the request, the rest of the payload is
-    // whatever the framework had in its buffer. The values are therefore only
-    // recorded, they are not acted upon.
-    //
-    // The driver has no power mode of its own to switch, so accepting the
-    // request only keeps the framework from reporting a failure on every join.
-    pmMode = data->mode;
-    pmModeFlags = data->flags;
-    itlWCLTrace('P', pmMode, pmModeFlags, 0);
-    return kIOReturnSuccess;
-}
-
 IOReturn AirportItlwmSkywalkInterface::getWCL_FW_HOT_CHANNELS(apple80211_fw_hot_channels *data)
 {
     if (!data)
@@ -1560,20 +1554,6 @@ IOReturn AirportItlwmSkywalkInterface::getWCL_FW_HOT_CHANNELS(apple80211_fw_hot_
     memset(data, 0, sizeof(*data));
     data->count = 0;
     itlWCLTrace('W', data->count, 0, 0);
-    return kIOReturnSuccess;
-}
-
-IOReturn AirportItlwmSkywalkInterface::setPOWERSAVE(apple80211_powersave_data *data)
-{
-    if (!data)
-        return kIOReturnBadArgument;
-    // The framework tells the driver which power save level the radio should
-    // use. The level is remembered here: with the power saving turned off
-    // the link must not report itself as idle any more, otherwise the
-    // framework keeps the radio busy although the user asked for the
-    // opposite.
-    wclPowersaveLevel = data->powersave_level;
-    itlWCLTrace('S', wclPowersaveLevel, 0, 0);
     return kIOReturnSuccess;
 }
 

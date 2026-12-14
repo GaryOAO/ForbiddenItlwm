@@ -1491,6 +1491,9 @@ public:
     void awdlAfterCompletion(struct iwx_softc *) {}
     void *getController() { return getController_stub; }
     void awdlCoexScheduleStart(struct iwx_softc *) { ++awdlCoexStartCalls; }
+    static bool awdlCoexDemandAllowed() { return true; }
+    int iwx_set_pslevel(struct iwx_softc *, int, int, int) { return 0; }
+    int iwx_effective_pslevel(struct iwx_softc *) { return 0; }
     void iwx_toggle_tx_ant(struct iwx_softc *, uint8_t *ant) { *ant = (*ant + 1) & 1; }
     void iwx_nic_error(struct iwx_softc *) {}
     void iwx_dump_driver_status(struct iwx_softc *) {}

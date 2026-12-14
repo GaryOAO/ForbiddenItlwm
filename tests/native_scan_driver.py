@@ -113,7 +113,8 @@ call = re.search(r'ItlNativeScan::decode\(sd, [^\n]+?, scan\)', callback).group(
 # Regression: an unrecognised request, or one that arrives during a directed
 # scan, must keep the old cache path instead of failing macOS's scan.
 req_body = callback[callback.index('setSCAN_REQ(struct apple80211_scan_data'):callback.index('void AirportItlwmSkywalkInterface::completeNativeScan')]
-assert 'kIOReturnBusy' not in req_body, 'setSCAN_REQ must not refuse a scan during a directed scan'
+req_body_no_grace = re.sub(r'#ifndef AIRPORT_WCL\s+if \([^)]*inDhcpGraceWindow\(\)[\s\S]*?#endif\s*', '', req_body)
+assert 'kIOReturnBusy' not in req_body_no_grace, 'setSCAN_REQ must not refuse a scan during a directed scan'
 assert re.search(r'decode\([^\n]*\)\)\n\s*scan = \{\};', req_body), 'decode failure must fall back to the cache path'
 callback_fixture = r'''
 struct LegacyScanPrefix { uint8_t bytes[0x648]; };

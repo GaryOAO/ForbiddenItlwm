@@ -467,6 +467,8 @@ struct iwx_softc {
     iwx_tx_ring txq[8] = {};
     task mac_ctxt_task;
     task newstate_task;
+    bool sc_ps_requested = true;
+    bool sc_dhcp_grace_active = false;
 };
 
 static const int iwx_ac_to_tx_fifo[4] = {3, 2, 1, 0};
@@ -593,6 +595,7 @@ public:
     static void iwx_updateedca(ieee80211com *);
     static void iwx_updatedtim(ieee80211com *);
     int iwx_set_pslevel(iwx_softc *, int, int, int);
+    int iwx_effective_pslevel(iwx_softc *sc) { return (sc->sc_ic.ic_flags & IEEE80211_F_PMGTON) && sc->sc_ps_requested ? 3 : 0; }
     int iwx_fill_probe_req(iwx_softc *, iwx_scan_probe_req *);
     void iwx_mac_ctxt_cmd_common(iwx_softc *, iwx_node *, iwx_mac_ctx_cmd *, uint32_t);
     void iwx_mac_ctxt_cmd_fill_sta(iwx_softc *, iwx_node *, iwx_mac_data_sta *, int);

@@ -82,6 +82,8 @@ public:
     IOReturn enable(IONetworkInterface *netif) override;
     IOReturn disable(IONetworkInterface *netif) override;
     virtual struct ieee80211com *get80211Controller() override;
+    IOReturn setPowerSaveMode(bool enabled) override;
+    void setDhcpGraceActive(bool active) override;
     
     static bool intrFilter(OSObject *object, IOFilterInterruptEventSource *src);
     static IOReturn _iwn_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3);
@@ -242,6 +244,7 @@ public:
                 const struct iwn_rx_stats *);
     int        iwn_send_sensitivity(struct iwn_softc *);
     int        iwn_set_pslevel(struct iwn_softc *, int, int, int);
+    void       iwn_apply_power_state();
     int        iwn_send_temperature_offset(struct iwn_softc *);
     int        iwn_send_btcoex(struct iwn_softc *);
     int        iwn_send_advanced_btcoex(struct iwn_softc *);
@@ -319,6 +322,9 @@ public:
     IOInterruptEventSource* fInterrupt;
     struct pci_attach_args pci;
     struct iwn_softc com;
+    bool psRequested;
+    bool dhcpGraceActive;
+    bool psBootOff;
 };
 
 #endif

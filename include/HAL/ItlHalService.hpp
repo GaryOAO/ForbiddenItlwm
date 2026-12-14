@@ -52,6 +52,19 @@ public:
     // When connected, tells the network the Mac is leaving (a deauthentication) before the firmware stops or the
     // system shuts down, as Linux and Apple's driver do (#130). Nothing when not connected.
     virtual void leaveNetwork() {}
+
+    // Power management control from macOS IOCTLs / DHCP grace window.
+    // enabled == false requests CAM (no DTIM sleep); enabled == true permits configured PS level.
+    virtual IOReturn setPowerSaveMode(bool enabled) { return kIOReturnUnsupported; }
+
+    // Native AWDL interface demand lifecycle (true once fAWDLInterface exists/active, false otherwise).
+    virtual void setAWDLInterfaceActive(bool active) {}
+
+    // Bluetooth coexistence state from macOS BTCOEX IOCTLs.
+    virtual void setBluetoothCoexActive(bool active, uint32_t profileMask) {}
+
+    // Post-link DHCP/IPv4 grace hint for HAL-level bgscan/PS gating.
+    virtual void setDhcpGraceActive(bool active) {}
 #ifndef AIRPORT_WCL
     virtual IOReturn startNativeScan(const ItlNativeScan::Request &) { return kIOReturnUnsupported; }
     virtual IOReturn pollNativeScan(bool) { return kIOReturnUnsupported; }

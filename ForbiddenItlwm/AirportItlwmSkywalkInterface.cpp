@@ -12,6 +12,7 @@
 #include "AirportAWDLInterface.hpp"
 #endif
 #include <sys/CTimeout.hpp>
+#include <kern/clock.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <crypto/sha1.h>
 #include <net80211/ieee80211_node.h>
@@ -407,6 +408,8 @@ setVIRTUAL_IF_CREATE(apple80211_virt_if_create_data *data)
         }
     }
 #endif
+    if (result == kIOReturnSuccess && instance->fAWDLInterface && instance->fHalService)
+        runInGate(applyAwdlActiveGated);
     publish(instance, "ItlwmAWDLCreateResult", result);
     return result;
 }
@@ -975,15 +978,329 @@ getPOWERSAVE(struct apple80211_powersave_data *pd)
         return kIOReturnBadArgument;
     pd->version = APPLE80211_VERSION;
     // The link may only report itself as idle when the framework has not
-    // asked for the power saving to be turned off. The level is only kept by
-    // the WCL builds, the others have no power saving of their own.
-#ifdef AIRPORT_WCL
+    // asked for the power saving to be turned off.
     pd->powersave_level = (wclPowersaveLevel != APPLE80211_POWERSAVE_MODE_DISABLED)
-                               ? APPLE80211_POWERSAVE_MODE_80211
-                               : APPLE80211_POWERSAVE_MODE_DISABLED;
-#else
-    pd->powersave_level = APPLE80211_POWERSAVE_MODE_DISABLED;
+                              ? APPLE80211_POWERSAVE_MODE_80211
+                              : APPLE80211_POWERSAVE_MODE_DISABLED;
+    return kIOReturnSuccess;
+}
+
+namespace {
+struct PmModeArgs {
+    uint32_t mode;
+    uint32_t flags;
+};
+
+static uint64_t skywalkUptimeNs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+static bool dhcpGraceDisabled()
+{
+    static int state = -1;
+    if (state < 0) {
+        int dummy = 0;
+        state = PE_parse_boot_argn("-itlwmnodhcpgrace", &dummy, sizeof(dummy)) ? 1 : 0;
+    }
+    return state == 1;
+}
+
+static bool btCoexDisabled()
+{
+    static int state = -1;
+    if (state < 0) {
+        int dummy = 0;
+        state = PE_parse_boot_argn("-itlwmbtcoexoff", &dummy, sizeof(dummy)) ? 1 : 0;
+    }
+    return state == 1;
+}
+} // namespace
+
+bool AirportItlwmSkywalkInterface::runInGate(IOCommandGate::Action action, void *arg0, void *arg1)
+{
+    if (!instance || __atomic_load_n(&instance->adapterStopping, __ATOMIC_ACQUIRE))
+        return false;
+#ifdef AIRPORT_WCL
+    if (wclStopping)
+        return false;
 #endif
+    IO80211WorkQueue *queue = instance->getWorkQueue();
+    if (!queue)
+        return false;
+    if (queue->inGate()) {
+        action(nullptr, this, arg0, arg1, nullptr);
+        return true;
+    }
+    IOCommandGate *gate = instance->getCommandGate();
+    if (!gate)
+        return false;
+    return gate->runAction(action, this, arg0, arg1) == kIOReturnSuccess;
+}
+
+bool AirportItlwmSkywalkInterface::refreshDhcpGraceWindow()
+{
+    if (!dhcpGraceActive)
+        return false;
+    struct ieee80211com *ic = fHalService ? fHalService->get80211Controller() : nullptr;
+    const uint64_t nowNs = skywalkUptimeNs();
+    const bool expired = (nowNs - dhcpGraceStartNs) >= kDhcpGraceWindowNs;
+    if (dhcpGraceDisabled() || !instance || !ic || ic->ic_state != IEEE80211_S_RUN ||
+        instance->hasConfiguredIpv4() || expired) {
+        dhcpGraceActive = false;
+        dhcpGraceStartNs = 0;
+        if (fHalService)
+            fHalService->setDhcpGraceActive(false);
+        return false;
+    }
+    return true;
+}
+
+bool AirportItlwmSkywalkInterface::inDhcpGraceWindow()
+{
+    const bool wasActive = dhcpGraceActive;
+    const bool stillActive = refreshDhcpGraceWindow();
+    if (wasActive && !stillActive)
+        applyPowerSaveState();
+    return stillActive;
+}
+
+void AirportItlwmSkywalkInterface::startDhcpGraceWindow()
+{
+    if (dhcpGraceDisabled() || !instance || !fHalService)
+        return;
+    if (instance->hasConfiguredIpv4()) {
+        clearDhcpGraceWindow();
+        return;
+    }
+    if (!dhcpGraceActive) {
+        dhcpGraceStartNs = skywalkUptimeNs();
+        dhcpGraceActive = true;
+        fHalService->setDhcpGraceActive(true);
+        applyPowerSaveState();
+    }
+}
+
+void AirportItlwmSkywalkInterface::clearDhcpGraceWindow()
+{
+    if (!dhcpGraceActive)
+        return;
+    dhcpGraceActive = false;
+    dhcpGraceStartNs = 0;
+    if (fHalService)
+        fHalService->setDhcpGraceActive(false);
+    applyPowerSaveState();
+}
+
+void AirportItlwmSkywalkInterface::pollDhcpGraceWindow()
+{
+    (void)inDhcpGraceWindow();
+}
+
+void AirportItlwmSkywalkInterface::applyPowerSaveState()
+{
+    if (!fHalService)
+        return;
+    const bool graceActive = refreshDhcpGraceWindow();
+    const bool psAllowed =
+        (wclPowersaveLevel != APPLE80211_POWERSAVE_MODE_DISABLED) &&
+        (pmMode != 0 || pmModeUnset) &&
+        !realTimeModeActive &&
+        !graceActive;
+    fHalService->setPowerSaveMode(psAllowed);
+}
+
+void AirportItlwmSkywalkInterface::applyBluetoothCoexState()
+{
+    if (!fHalService)
+        return;
+    const uint32_t legacyMode = instance ? instance->btcMode : 0;
+    const bool btActive = !btCoexDisabled() && (btProfileActive || legacyMode != 0);
+    fHalService->setBluetoothCoexActive(btActive, btProfileWord ? btProfileWord : legacyMode);
+}
+
+IOReturn AirportItlwmSkywalkInterface::applyPowersaveGated(OSObject *, void *arg0, void *arg1, void *, void *)
+{
+    auto *self = static_cast<AirportItlwmSkywalkInterface *>(arg0);
+    if (!self)
+        return kIOReturnBadArgument;
+    self->wclPowersaveLevel = static_cast<uint32_t>(uintptr_t(arg1));
+#ifdef AIRPORT_WCL
+    itlWCLTrace('S', self->wclPowersaveLevel, 0, 0);
+#endif
+    self->applyPowerSaveState();
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::applyPmModeGated(OSObject *, void *arg0, void *arg1, void *, void *)
+{
+    auto *self = static_cast<AirportItlwmSkywalkInterface *>(arg0);
+    const auto *args = static_cast<const PmModeArgs *>(arg1);
+    if (!self || !args)
+        return kIOReturnBadArgument;
+    self->pmMode = args->mode;
+    self->pmModeFlags = args->flags;
+    self->pmModeUnset = false;
+#ifdef AIRPORT_WCL
+    itlWCLTrace('P', self->pmMode, self->pmModeFlags, 0);
+#endif
+    self->applyPowerSaveState();
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::applyBtProfileGated(OSObject *, void *arg0, void *arg1, void *, void *)
+{
+    auto *self = static_cast<AirportItlwmSkywalkInterface *>(arg0);
+    if (!self || !arg1)
+        return kIOReturnBadArgument;
+    memcpy(self->btProfileBlob, arg1, sizeof(self->btProfileBlob));
+    memcpy(&self->btProfileWord, self->btProfileBlob, sizeof(self->btProfileWord));
+    self->applyBluetoothCoexState();
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::applyBtActiveGated(OSObject *, void *arg0, void *arg1, void *, void *)
+{
+    auto *self = static_cast<AirportItlwmSkywalkInterface *>(arg0);
+    if (!self || !arg1)
+        return kIOReturnBadArgument;
+    struct {
+        uint32_t version;
+        uint32_t active;
+    } hdr = {};
+    memcpy(&hdr, arg1, sizeof(hdr));
+    self->btProfileActive = (hdr.active != 0);
+    self->applyBluetoothCoexState();
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::applyBt2gChainGated(OSObject *, void *arg0, void *arg1, void *, void *)
+{
+    auto *self = static_cast<AirportItlwmSkywalkInterface *>(arg0);
+    if (!self || !arg1)
+        return kIOReturnBadArgument;
+    struct {
+        uint32_t version;
+        uint32_t disable;
+    } hdr = {};
+    memcpy(&hdr, arg1, sizeof(hdr));
+    self->bt2gChainDisable = (hdr.disable != 0);
+    self->bt2gChainDisableFlags = hdr.disable;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::applyBtUlOfdmaGated(OSObject *, void *arg0, void *arg1, void *, void *)
+{
+    auto *self = static_cast<AirportItlwmSkywalkInterface *>(arg0);
+    if (!self)
+        return kIOReturnBadArgument;
+    const uint32_t val = static_cast<uint32_t>(uintptr_t(arg1));
+    self->btDisableUlOfdma = (val != 0);
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::applyAwdlActiveGated(OSObject *, void *arg0, void *, void *, void *)
+{
+    auto *self = static_cast<AirportItlwmSkywalkInterface *>(arg0);
+    if (self && self->fHalService)
+        self->fHalService->setAWDLInterfaceActive(true);
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::setPOWERSAVE(apple80211_powersave_data *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    if (!runInGate(applyPowersaveGated, reinterpret_cast<void *>(uintptr_t(data->powersave_level))))
+        return kIOReturnNotReady;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::setPM_MODE(apple80211_pm_mode *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    PmModeArgs args{data->mode, data->flags};
+    if (!runInGate(applyPmModeGated, &args))
+        return kIOReturnNotReady;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::setSCAN_CONTROL(apple80211_scan_control_params *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    scanControlEnabled = true;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::getBTCOEX_PROFILE(apple80211_btcoex_profile *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    memcpy(data, btProfileBlob, sizeof(btProfileBlob));
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::setBTCOEX_PROFILE(apple80211_btcoex_profile *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    if (!runInGate(applyBtProfileGated, data))
+        return kIOReturnNotReady;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::getBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    struct {
+        uint32_t version;
+        uint32_t active;
+    } hdr = {APPLE80211_VERSION, btProfileActive ? 1U : 0U};
+    memcpy(data, &hdr, sizeof(hdr));
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::setBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    if (!runInGate(applyBtActiveGated, data))
+        return kIOReturnNotReady;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::getBTCOEX_2G_CHAIN_DISABLE(apple80211_btcoex_2g_chain_disable *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    struct {
+        uint32_t version;
+        uint32_t disable;
+    } hdr = {APPLE80211_VERSION, bt2gChainDisableFlags};
+    memcpy(data, &hdr, sizeof(hdr));
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::setBTCOEX_2G_CHAIN_DISABLE(apple80211_btcoex_2g_chain_disable *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    if (!runInGate(applyBt2gChainGated, data))
+        return kIOReturnNotReady;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::setBTCOEX_DISABLE_ULOFDMA(uint *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    if (!runInGate(applyBtUlOfdmaGated, reinterpret_cast<void *>(uintptr_t(*data))))
+        return kIOReturnNotReady;
     return kIOReturnSuccess;
 }
 
@@ -1266,6 +1583,13 @@ setSCAN_REQ(struct apple80211_scan_data *sd)
         staScanPublish(instance);
         return 22;
     }
+#ifndef AIRPORT_WCL
+    if (ic->ic_state == IEEE80211_S_RUN && inDhcpGraceWindow() &&
+        (!scan.active || (scan.count == 0 && !scan.restricted))) {
+        staScanPublish(instance);
+        return kIOReturnBusy;
+    }
+#endif
 #ifndef AIRPORT_WCL
     if (scan.active) {
         if (!scanSource)
