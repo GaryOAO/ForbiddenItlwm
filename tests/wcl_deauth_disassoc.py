@@ -63,8 +63,9 @@ enum {
     IEEE80211_F_STAYAUTH = 1 << 2,
     IEEE80211_F_PSK = 1 << 3,
     IEEE80211_F_DESBSSID = 1 << 4,
-    IEEE80211_FC0_SUBTYPE_DEAUTH = 0xc0,
     IEEE80211_FC0_SUBTYPE_DISASSOC = 0xa0,
+    IEEE80211_FC0_SUBTYPE_AUTH = 0xb0,
+    IEEE80211_FC0_SUBTYPE_DEAUTH = 0xc0,
     IEEE80211_EVT_STA_DEAUTH = 2,
 };
 
@@ -86,6 +87,7 @@ struct ieee80211_frame {
 
 struct ieee80211_node {
     uint8_t ni_bssid[6] = {};
+    int ni_fails = 0;
 };
 
 struct ieee80211_stats {
@@ -367,6 +369,108 @@ int main() {
         assert(wcl.linkDownPosted == 1 && !ic.ic_wcl_join_requested);
         assert((ic.ic_flags & (IEEE80211_F_PSK | IEEE80211_F_DESBSSID)) == 0);
         assert(ic.ic_psk[0] == 0 && ic.ic_des_esslen == 0);
+    }
+
+    // 5. [P2-5] Wake-from-sleep stale-session Deauth/Disassoc in S_AUTH / S_ASSOC retries boundedly
+    //    without aborting the WCL join, and fails cleanly to S_SCAN once retries are exhausted.
+    {
+        for (int initialState : {int(IEEE80211_S_AUTH), int(IEEE80211_S_ASSOC)}) {
+            bss = ieee80211_node{};
+            memcpy(bss.ni_bssid, ourBssid, 6);
+            ic = ieee80211com{};
+            ic.ic_bss = &bss;
+            ic.ic_state = initialState;
+            ic.ic_event_handler = onWclEvent;
+            ic.ic_wcl_join_requested = true;
+            ic.ic_flags = IEEE80211_F_PSK | IEEE80211_F_DESBSSID;
+            ic.ic_psk[0] = 0x99;
+            ic.ic_des_esslen = 4;
+            memcpy(ic.ic_des_essid, "wake", 4);
+
+            HalService hal{&ic};
+            AirportItlwmSkywalkInterface wcl{};
+            wcl.fHalService = &hal;
+            memcpy(wcl.joinBSSID, ourBssid, 6);
+            wcl.joinPending = true;
+            gWcl = &wcl;
+
+            buildMgmt(raw, IEEE80211_FC0_SUBTYPE_DEAUTH, ic.ic_myaddr, ourBssid, ourBssid, 7);
+            for (int attempt = 1; attempt <= 3; ++attempt) {
+                ic.ic_state = initialState;
+                ieee80211_recv_deauth(&ic, &m, &bss);
+                assert(bss.ni_fails == attempt);
+                assert(ic.ic_state == IEEE80211_S_AUTH);
+                assert(ic.transitions.back().first == IEEE80211_S_AUTH);
+                assert(ic.transitions.back().second == IEEE80211_FC0_SUBTYPE_AUTH);
+                assert(wcl.joinPending && ic.ic_wcl_join_requested);
+                assert(wcl.joinFinished == 0 && wcl.deauthPosted == 0);
+                assert(ic.ic_psk[0] == 0x99 && ic.ic_des_esslen == 4);
+            }
+
+            // 4th deauth exhausts retries -> emits EVT_STA_DEAUTH -> S_SCAN, finishes join, resets association.
+            ic.ic_state = initialState;
+            ieee80211_recv_deauth(&ic, &m, &bss);
+            assert(ic.ic_state == IEEE80211_S_SCAN);
+            assert(ic.transitions.back().first == IEEE80211_S_SCAN);
+            assert(!wcl.joinPending && wcl.joinFinished == 1 && !ic.ic_wcl_join_requested);
+            assert(wcl.deauthPosted == 0);
+            assert(ic.ic_psk[0] == 0 && ic.ic_des_esslen == 0);
+            gWcl = nullptr;
+        }
+
+        // Disassoc in S_ASSOC also retries via S_AUTH up to 3 times before aborting to S_SCAN.
+        bss = ieee80211_node{};
+        memcpy(bss.ni_bssid, ourBssid, 6);
+        ic = ieee80211com{};
+        ic.ic_bss = &bss;
+        ic.ic_state = IEEE80211_S_ASSOC;
+        ic.ic_event_handler = onWclEvent;
+        ic.ic_wcl_join_requested = true;
+        ic.ic_flags = IEEE80211_F_PSK | IEEE80211_F_DESBSSID;
+        ic.ic_psk[0] = 0xaa;
+        ic.ic_des_esslen = 4;
+        memcpy(ic.ic_des_essid, "wake", 4);
+
+        HalService hal{&ic};
+        AirportItlwmSkywalkInterface wcl{};
+        wcl.fHalService = &hal;
+        memcpy(wcl.joinBSSID, ourBssid, 6);
+        wcl.joinPending = true;
+        gWcl = &wcl;
+
+        buildMgmt(raw, IEEE80211_FC0_SUBTYPE_DISASSOC, ic.ic_myaddr, ourBssid, ourBssid, 8);
+        for (int attempt = 1; attempt <= 3; ++attempt) {
+            ic.ic_state = IEEE80211_S_ASSOC;
+            ieee80211_recv_disassoc(&ic, &m, &bss);
+            assert(bss.ni_fails == attempt);
+            assert(ic.ic_state == IEEE80211_S_AUTH);
+            assert(ic.transitions.back().first == IEEE80211_S_AUTH);
+            assert(ic.transitions.back().second == IEEE80211_FC0_SUBTYPE_AUTH);
+            assert(wcl.joinPending && ic.ic_wcl_join_requested && wcl.joinFinished == 0);
+        }
+        ic.ic_state = IEEE80211_S_ASSOC;
+        ieee80211_recv_disassoc(&ic, &m, &bss);
+        assert(ic.ic_state == IEEE80211_S_SCAN);
+        assert(!wcl.joinPending && wcl.joinFinished == 1 && !ic.ic_wcl_join_requested);
+        assert(wcl.deauthPosted == 0 && ic.ic_psk[0] == 0 && ic.ic_des_esslen == 0);
+        gWcl = nullptr;
+
+        // Deauth in S_AUTH after leaveWCLNetwork cleared ic_wcl_join_requested must not retry.
+        bss = ieee80211_node{};
+        memcpy(bss.ni_bssid, ourBssid, 6);
+        ic = ieee80211com{};
+        ic.ic_bss = &bss;
+        ic.ic_state = IEEE80211_S_AUTH;
+        ic.ic_event_handler = onWclEvent;
+        ic.ic_wcl_join_requested = false;
+        wcl = AirportItlwmSkywalkInterface{};
+        wcl.fHalService = &hal;
+        gWcl = &wcl;
+        buildMgmt(raw, IEEE80211_FC0_SUBTYPE_DEAUTH, ic.ic_myaddr, ourBssid, ourBssid, 3);
+        ieee80211_recv_deauth(&ic, &m, &bss);
+        assert(ic.ic_state == IEEE80211_S_SCAN);
+        assert(bss.ni_fails == 0);
+        gWcl = nullptr;
     }
 #else
     // Non-WCL builds keep OpenBSD's S_AUTH / S_ASSOC transitions on valid frames from our BSS.

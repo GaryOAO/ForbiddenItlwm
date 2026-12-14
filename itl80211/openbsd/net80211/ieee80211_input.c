@@ -3129,11 +3129,22 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
                              ic->ic_state >= IEEE80211_S_AUTH);
             if (!(roamscan || stay_auth)) {
                 ic->ic_deauth_reason = reason;
+#ifdef AIRPORT_WCL
+                if ((ic->ic_state == IEEE80211_S_AUTH ||
+                     ic->ic_state == IEEE80211_S_ASSOC) &&
+                    ic->ic_wcl_join_requested &&
+                    ic->ic_bss->ni_fails < 3) {
+                    ic->ic_bss->ni_fails++;
+                    ieee80211_new_state(ic, IEEE80211_S_AUTH,
+                                        IEEE80211_FC0_SUBTYPE_AUTH);
+                } else {
+                    if (ic->ic_event_handler)
+                        (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_DEAUTH, NULL);
+                    ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+                }
+#else
                 if (ic->ic_event_handler)
                     (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_DEAUTH, NULL);
-#ifdef AIRPORT_WCL
-                ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
-#else
                 ieee80211_new_state(ic, IEEE80211_S_AUTH,
                                     IEEE80211_FC0_SUBTYPE_DEAUTH);
 #endif
@@ -3216,9 +3227,17 @@ ieee80211_recv_disassoc(struct ieee80211com *ic, mbuf_t m,
             if (!roamscan) { /* ignore disassoc during bgscan */
 #ifdef AIRPORT_WCL
                 ic->ic_deauth_reason = reason;
-                if (ic->ic_event_handler)
-                    (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_DEAUTH, NULL);
-                ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+                if (ic->ic_state == IEEE80211_S_ASSOC &&
+                    ic->ic_wcl_join_requested &&
+                    ic->ic_bss->ni_fails < 3) {
+                    ic->ic_bss->ni_fails++;
+                    ieee80211_new_state(ic, IEEE80211_S_AUTH,
+                                        IEEE80211_FC0_SUBTYPE_AUTH);
+                } else {
+                    if (ic->ic_event_handler)
+                        (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_DEAUTH, NULL);
+                    ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+                }
 #else
                 ieee80211_new_state(ic, IEEE80211_S_ASSOC,
                                     IEEE80211_FC0_SUBTYPE_DISASSOC);

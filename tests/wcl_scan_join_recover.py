@@ -128,6 +128,7 @@ enum {
     IEEE80211_F_PSK = 1 << 3,
     IEEE80211_F_DESBSSID = 1 << 4,
     IEEE80211_F_RSNON = 1 << 21,
+    IEEE80211_C_SCAN_PREEMPT = 0x00800000,
     IEEE80211_WPA_PROTO_WPA1 = 1 << 0,
     IEEE80211_WPA_PROTO_WPA2 = 1 << 1,
     IEEE80211_WPA_AKM_PSK = 1 << 0,
@@ -243,6 +244,7 @@ struct ieee80211com {
     void *ic_softc = nullptr;
     enum ieee80211_state ic_state = IEEE80211_S_INIT;
     uint32_t ic_flags = 0;
+    uint32_t ic_caps = 0;
     bool ic_wpa3 = false;
     bool ic_sae_pt_valid = false;
     uint8_t ic_sae_pt[32] = {};
@@ -413,6 +415,7 @@ static int g_endscan_calls = 0;
 static int g_next_scan_calls = 0;
 static int g_scan_abort_cmd_calls = 0;
 static int g_scan_calls = 0;
+static int g_driver_newstate_calls = 0;
 static int g_newstate_fail = 0;
 static bool g_inject_endscan_in_abort = false;
 static bool g_cancel_during_abort = false;
@@ -526,6 +529,7 @@ static void ieee80211_end_scan(struct _ifnet *ifp);
 static int mock_driver_ic_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg) {
     if (g_newstate_fail)
         return g_newstate_fail;
+    ++g_driver_newstate_calls;
     auto *sc = static_cast<struct iwx_softc *>(ic->ic_softc);
     sc->ns_nstate = nstate;
     sc->ns_arg = arg;
@@ -692,6 +696,7 @@ static void init_driver(ItlIwx &drv, iwx_node &bss) {
     ic->ic_if.if_softc = sc;
     ic->ic_if.if_flags = IFF_UP | IFF_RUNNING;
     ic->ic_bss = &bss.in_ni;
+    ic->ic_caps = IEEE80211_C_SCAN_PREEMPT;
     ic->ic_newstate = mock_driver_ic_newstate;
     populate_channels(ic);
     g_driver = &drv;
@@ -699,6 +704,7 @@ static void init_driver(ItlIwx &drv, iwx_node &bss) {
     g_next_scan_calls = 0;
     g_scan_abort_cmd_calls = 0;
     g_scan_calls = 0;
+    g_driver_newstate_calls = 0;
     g_init_task_calls = 0;
     g_newstate_fail = 0;
     g_inject_endscan_in_abort = false;
@@ -1134,6 +1140,197 @@ int main() {
         assert(!(sc->sc_flags & IWX_FLAG_SCANNING));
         assert(sc->sc_scan_uid == 0);
         assert(ic->ic_wcl_join_channel == 0);
+        g_wcl = nullptr;
+    }
+
+    // 8. [P1-2] leaveWCLNetwork -> idle S_SCAN -> startWCLScan(!preempt) must invoke ic_newstate(S_SCAN, -1).
+    {
+        ItlIwx drv;
+        iwx_node bss;
+        init_driver(drv, bss);
+        auto *sc = &drv.com;
+        auto *ic = &sc->sc_ic;
+        ic->ic_event_handler = on_wcl_event;
+
+        IOService iosvc;
+        TimerMock scanTimer, joinTimer;
+        HalServiceMock hal{ic};
+        AirportItlwmSkywalkInterface wcl{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+
+        ic->ic_state = IEEE80211_S_SCAN;
+        sc->sc_flags |= IWX_FLAG_SCANNING;
+        assert(wcl.leaveWCLNetwork() == kIOReturnSuccess);
+        assert(sc->ns_nstate == IEEE80211_S_SCAN && sc->ns_arg == 0);
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_abort_cmd_calls == 1);
+        assert(!(sc->sc_flags & IWX_FLAG_SCANNING));
+        assert(ic->ic_state == IEEE80211_S_SCAN);
+
+        g_driver_newstate_calls = 0;
+        g_scan_calls = 0;
+        auto scanReq = make_scan_req(nullptr, {});
+        assert(wcl.startWCLScan(&scanReq) == kIOReturnSuccess);
+        assert(wcl.scanPending);
+        assert(g_driver_newstate_calls == 1);
+        assert(sc->ns_nstate == IEEE80211_S_SCAN && sc->ns_arg == -1);
+        assert(ic->ic_wcl_scan_preempt == 0);
+
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_calls == 1);
+        assert((sc->sc_flags & IWX_FLAG_SCANNING) != 0);
+
+        drv.iwx_endscan(sc);
+        assert(wcl.scanCompleted);
+        wcl.finishWCLScan(kIOReturnSuccess);
+        assert(!wcl.scanPending);
+
+        // When firmware IS actively scanning and !preempt, ic_newstate(S_SCAN, -1) returns cleanly without aborting.
+        sc->sc_flags |= IWX_FLAG_SCANNING;
+        g_driver_newstate_calls = 0;
+        g_scan_abort_cmd_calls = 0;
+        g_scan_calls = 0;
+        assert(wcl.startWCLScan(&scanReq) == kIOReturnSuccess);
+        assert(g_driver_newstate_calls == 1);
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_abort_cmd_calls == 0);
+        assert(g_scan_calls == 0);
+        assert((sc->sc_flags & IWX_FLAG_SCANNING) != 0);
+        g_wcl = nullptr;
+    }
+
+    // 9. [P2-1] Cross-NIC scanSkipCompletion and ic_wcl_scan_preempt gated on IEEE80211_C_SCAN_PREEMPT.
+    {
+        // 9a. hal_iwm / hal_iwn (IEEE80211_C_SCAN_PREEMPT unset):
+        ItlIwx drv;
+        iwx_node bss;
+        init_driver(drv, bss);
+        auto *sc = &drv.com;
+        auto *ic = &sc->sc_ic;
+        ic->ic_caps &= ~IEEE80211_C_SCAN_PREEMPT;
+        ic->ic_event_handler = on_wcl_event;
+
+        IOService iosvc;
+        TimerMock scanTimer, joinTimer;
+        HalServiceMock hal{ic};
+        AirportItlwmSkywalkInterface wcl{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+
+        ic->ic_state = IEEE80211_S_SCAN;
+        auto scan1 = make_scan_req("Net1", {6});
+        assert(wcl.startWCLScan(&scan1) == kIOReturnSuccess);
+        assert(wcl.scanPending);
+        assert(ic->ic_wcl_scan_preempt == 0);
+
+        // Preempting directed Scan 1 with broadcast Scan 2 on non-preempt HAL must keep ic_wcl_scan_preempt == 0
+        // and set scanSkipCompletion = true so Scan 1's natural completion is skipped.
+        auto scan2 = make_scan_req(nullptr, {});
+        assert(wcl.startWCLScan(&scan2) == kIOReturnSuccess);
+        assert(wcl.scanPending);
+        assert(ic->ic_wcl_scan_preempt == 0);
+        assert(wcl.scanSkipCompletion);
+
+        // Scan 1's completion is skipped; Scan 2's completion completes Scan 2.
+        on_wcl_event(ic, IEEE80211_EVT_SCAN_DONE, nullptr);
+        assert(!wcl.scanSkipCompletion && !wcl.scanCompleted);
+        on_wcl_event(ic, IEEE80211_EVT_SCAN_DONE, nullptr);
+        assert(wcl.scanCompleted);
+        wcl.finishWCLScan(kIOReturnSuccess);
+
+        // startWCLJoin during S_SCAN on non-preempt HAL must keep ic_wcl_scan_preempt == 0.
+        auto join = make_join_req("JoinIwm", 0xd095);
+        assert(wcl.startWCLJoin(join) == kIOReturnSuccess);
+        assert(ic->ic_wcl_scan_preempt == 0);
+        wcl.leaveWCLNetwork();
+        g_wcl = nullptr;
+
+        // 9b. hal_iwx (IEEE80211_C_SCAN_PREEMPT set): preempt clears scanSkipCompletion and sets ic_wcl_scan_preempt.
+        init_driver(drv, bss);
+        sc = &drv.com;
+        ic = &sc->sc_ic;
+        ic->ic_event_handler = on_wcl_event;
+        hal.ic = ic;
+        wcl = AirportItlwmSkywalkInterface{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+
+        ic->ic_state = IEEE80211_S_SCAN;
+        assert(wcl.startWCLScan(&scan1) == kIOReturnSuccess);
+        auto scan3 = make_scan_req("Net3", {149});
+        assert(wcl.startWCLScan(&scan3) == kIOReturnSuccess);
+        assert(ic->ic_wcl_scan_preempt == 1);
+        assert(!wcl.scanSkipCompletion);
+        g_wcl = nullptr;
+    }
+
+    // 10. [P2-3] 20s scan timeout (kIOReturnTimeout) aborts stuck firmware scan cleanly on preempt-capable HAL.
+    {
+        ItlIwx drv;
+        iwx_node bss;
+        init_driver(drv, bss);
+        auto *sc = &drv.com;
+        auto *ic = &sc->sc_ic;
+        ic->ic_event_handler = on_wcl_event;
+
+        IOService iosvc;
+        TimerMock scanTimer, joinTimer;
+        HalServiceMock hal{ic};
+        AirportItlwmSkywalkInterface wcl{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+
+        auto scanReq = make_scan_req("TimeoutNet", {36});
+        assert(wcl.startWCLScan(&scanReq) == kIOReturnSuccess);
+        ItlIwx::iwx_newstate_task(sc);
+        assert((sc->sc_flags & IWX_FLAG_SCANNING) != 0);
+
+        g_driver_newstate_calls = 0;
+        g_scan_abort_cmd_calls = 0;
+        g_scan_calls = 0;
+        wcl.finishWCLScan(kIOReturnTimeout);
+        assert(!wcl.scanPending);
+        assert(!ic->ic_wcl_scan_requested && !ic->ic_wcl_scan_active && ic->ic_wcl_scan_preempt == 0);
+        assert(g_driver_newstate_calls == 1);
+        assert(sc->ns_nstate == IEEE80211_S_SCAN && sc->ns_arg == 0);
+        assert(!wcl.posted.empty() && wcl.posted.back().first == AirportWCL::ScanDone &&
+               wcl.posted.back().second == kIOReturnTimeout);
+
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_abort_cmd_calls == 1);
+        assert(!(sc->sc_flags & IWX_FLAG_SCANNING));
+        assert(g_scan_calls == 0);
+
+        // On non-preempt HAL, timeout cleans state without issuing S_SCAN abort newstate.
+        ic->ic_caps &= ~IEEE80211_C_SCAN_PREEMPT;
+        assert(wcl.startWCLScan(&scanReq) == kIOReturnSuccess);
+        g_driver_newstate_calls = 0;
+        wcl.finishWCLScan(kIOReturnTimeout);
+        assert(g_driver_newstate_calls == 0);
+        assert(!ic->ic_wcl_scan_requested && !ic->ic_wcl_scan_active && ic->ic_wcl_scan_preempt == 0);
+
+        // In S_RUN (bgscan timeout), timeout must not transition away from S_RUN even with IEEE80211_C_SCAN_PREEMPT.
+        ic->ic_caps |= IEEE80211_C_SCAN_PREEMPT;
+        ic->ic_state = IEEE80211_S_RUN;
+        wcl.scanPending = true;
+        ic->ic_wcl_scan_requested = true;
+        g_driver_newstate_calls = 0;
+        wcl.finishWCLScan(kIOReturnTimeout);
+        assert(g_driver_newstate_calls == 0);
+        assert(ic->ic_state == IEEE80211_S_RUN);
         g_wcl = nullptr;
     }
 #else

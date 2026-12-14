@@ -448,6 +448,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(apple80211ScanRequest *reque
     // ("Event scan is in progress, aborting...", "scan aborted by another scan"). Refusing it (tmpErr)
     // broke Instant Hotspot: airportd's directed scan for the phone's network was refused ten times in a
     // row while auto-join's 38-channel scan ran, and the join gave up (2026-11-13 10:36).
+    const bool halPreempts = (ic->ic_caps & IEEE80211_C_SCAN_PREEMPT) != 0;
     const bool preempt = scanPending && !joinPending && ic->ic_state == IEEE80211_S_SCAN;
     if (!preempt && (scanPending || joinPending || (ic->ic_flags & IEEE80211_F_BGSCAN))) {
         ++(scanPending ? wclScanStats.busyPending : joinPending ? wclScanStats.busyJoin : wclScanStats.busyBgscan);
@@ -468,6 +469,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(apple80211ScanRequest *reque
             return kIOReturnUnsupported;
         }
     }
+    const bool prevScanHadSsid = ic->ic_wcl_scan_ssid_length != 0;
     if (preempt) {
         finishWCLScan(kIOReturnAborted);
         instance->setProperty("ItlwmWCLScanPreempts", ++wclScanPreempts, 32);
@@ -476,11 +478,12 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(apple80211ScanRequest *reque
     scanCompleted = false;
     clearWCLScanResults();
     // The pass already under way may have gone past channels the new request needs: it completes on the next.
-    // When preempting an active scan, the in-flight scan is aborted immediately so its completion never arrives;
-    // keep scanSkipCompletion false so the newly started scan's completion is never swallowed.
-    scanSkipCompletion = !preempt && ic->ic_state == IEEE80211_S_SCAN &&
+    // When preempting an active scan on a HAL with IEEE80211_C_SCAN_PREEMPT, the in-flight scan is aborted
+    // immediately so its completion never arrives; keep scanSkipCompletion false so the newly started scan's
+    // completion is never swallowed.
+    scanSkipCompletion = !(preempt && halPreempts) && ic->ic_state == IEEE80211_S_SCAN &&
         ((scan.type != 2 && scan.ssidLength != 0) ||
-         ic->ic_wcl_scan_ssid_length != 0 || ic->ic_des_esslen != 0);
+         prevScanHadSsid || ic->ic_des_esslen != 0);
     ic->ic_wcl_scan_requested = true;
     ic->ic_wcl_scan_active = scan.type != 2;
     ic->ic_wcl_scan_ssid_length = scan.type == 2 ? 0 : scan.ssidLength;
@@ -499,9 +502,8 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(apple80211ScanRequest *reque
             ++wclScanStats.bgscanFailed;
             return kIOReturnBusy;
         }
-    } else if (preempt || ic->ic_state != IEEE80211_S_SCAN) {
-        if (preempt)
-            ic->ic_wcl_scan_preempt = 1;
+    } else {
+        ic->ic_wcl_scan_preempt = (preempt && halPreempts) ? 1 : 0;
         int error = ic->ic_newstate(ic, IEEE80211_S_SCAN, -1);
         if (error) {
             scanPending = false;
@@ -535,11 +537,16 @@ void AirportItlwmSkywalkInterface::finishWCLScan(IOReturn status)
         return;
     scanPending = false;
     scanCompleted = false;
+    scanSkipCompletion = false;
     scanSource->cancelTimeout();
     ieee80211com *ic = fHalService->get80211Controller();
     ic->ic_wcl_scan_requested = false;
     ic->ic_wcl_scan_active = false;
     ic->ic_wcl_scan_ssid_length = 0;
+    ic->ic_wcl_scan_preempt = 0;
+    if (status == kIOReturnTimeout && ic->ic_state == IEEE80211_S_SCAN &&
+        !joinPending && (ic->ic_caps & IEEE80211_C_SCAN_PREEMPT))
+        ieee80211_new_state(ic, IEEE80211_S_SCAN, 0);
     ++(status == kIOReturnSuccess ? wclScanStats.completedOk : wclScanStats.completedTimeout);
     char last[64];
     snprintf(last, sizeof(last), "scan done 0x%x after request #%u", status, wclScanStats.requests);
@@ -972,7 +979,8 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
     disassocIsVoluntary = false;
     joinTimer->setTimeoutMS(30000);
-    ic->ic_wcl_scan_preempt = (ic->ic_state == IEEE80211_S_SCAN) ? 1 : 0;
+    const bool halPreempts = (ic->ic_caps & IEEE80211_C_SCAN_PREEMPT) != 0;
+    ic->ic_wcl_scan_preempt = (halPreempts && ic->ic_state == IEEE80211_S_SCAN) ? 1 : 0;
     if (ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
         joinPending = false;
         joinTimer->cancelTimeout();
