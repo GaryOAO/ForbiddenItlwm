@@ -59,6 +59,8 @@ enum {
     IWX_DQA_AUX_QUEUE = 1,
     IWX_QID_MGMT = 1,
     IWX_STATION_ID = 0,
+    IWX_MAX_TID_COUNT = 8,
+    IWX_TXQ_FREE = 0,
     IWX_MONITOR_STA_ID = 12,
     IWX_MIN_256_BA_QUEUE_SIZE_GEN3 = 1024,
     kAwdlBaStationId = 3,
@@ -162,6 +164,7 @@ struct iwx_softc {
     int sc_device_family = IWX_DEVICE_FAMILY_AX210;
     int first_data_qid = 1;
     iwx_tx_ring txq[8];
+    uint8_t sc_tvqm_q_state[8] = {};
     TidData sc_tid_data[8];
 };
 

@@ -594,6 +594,8 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
             if ((ic->ic_flags & IEEE80211_F_WEPON) ||
                 ((ic->ic_flags & IEEE80211_F_RSNON) &&
                  (ni->ni_flags & IEEE80211_NODE_RXPROT))) {
+                int was_protected = (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) != 0;
+                int is_unicast = !IEEE80211_IS_MULTICAST(wh->i_addr1);
                 /* protection is on for Rx */
                 if (!(rxi->rxi_flags & IEEE80211_RXI_HWDEC)) {
                     if (!(wh->i_fc[1] & IEEE80211_FC1_PROTECTED)) {
@@ -613,6 +615,43 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
                         goto err;
                 }
                 wh = mtod(m, struct ieee80211_frame *);
+                if ((ic->ic_caps & IEEE80211_C_TX_M4_ACK_WAIT) &&
+                    ic->ic_opmode == IEEE80211_M_STA &&
+                    ic->ic_state >= IEEE80211_S_AUTH &&
+                    ni == ic->ic_bss &&
+                    !ni->ni_port_valid &&
+                    ni->ni_m4_gen != 0 &&
+                    !ni->ni_m4_acked &&
+                    ni->ni_tx_key_pending_mask == 0 &&
+                    (ni->ni_flags & IEEE80211_NODE_TXRXPROT) &&
+                    (was_protected || (rxi->rxi_flags & IEEE80211_RXI_HWDEC)) &&
+                    is_unicast &&
+                    ni->ni_rsncipher != IEEE80211_CIPHER_USEGROUP) {
+                    int group_ok = (ni->ni_rsnprotos != IEEE80211_PROTO_WPA) ||
+                        ni->ni_rsngroupcipher == IEEE80211_CIPHER_NONE ||
+                        ni->ni_rsngroupcipher == IEEE80211_CIPHER_USEGROUP;
+                    if (!group_ok) {
+                        int kidx;
+                        for (kidx = 0; kidx < IEEE80211_WEP_NKID; kidx++) {
+                            if (ic->ic_nw_keys[kidx].k_cipher != IEEE80211_CIPHER_NONE) {
+                                group_ok = 1;
+                                break;
+                            }
+                        }
+                    }
+                    ni->ni_m4_acked = 1;
+                    ni->ni_m4_wait_ticks = 0;
+                    if (ic->ic_state == IEEE80211_S_RUN && group_ok) {
+                        ni->ni_port_valid = 1;
+                        ni->ni_assoc_fail = 0;
+                        ic->ic_rsngroupcipher = ni->ni_rsngroupcipher;
+                        ieee80211_set_link_state(ic, LINK_STATE_UP);
+                        if (ic->ic_event_handler != NULL) {
+                            bool rekey = false;
+                            (*ic->ic_event_handler)(ic, IEEE80211_EVT_PORT_AUTHORIZED, &rekey);
+                        }
+                    }
+                }
             } else if ((wh->i_fc[1] & IEEE80211_FC1_PROTECTED) ||
                        (rxi->rxi_flags & IEEE80211_RXI_HWDEC)) {
                 /* frame encrypted but protection off for Rx */

@@ -1781,6 +1781,7 @@ ieee80211_node_cleanup(struct ieee80211com *ic, struct ieee80211_node *ni)
     ni->ni_assoc_gen = 0;
     ni->ni_m4_gen = 0;
     ni->ni_m4_acked = 0;
+    ni->ni_m4_wait_ticks = 0;
     ni->ni_group_msg2_pending = 0;
     ni->ni_tx_key_pending_mask = 0;
 }
@@ -1877,6 +1878,7 @@ ieee80211_setup_node(struct ieee80211com *ic,
     ni->ni_assoc_gen = 0;
     ni->ni_m4_gen = 0;
     ni->ni_m4_acked = 0;
+    ni->ni_m4_wait_ticks = 0;
     ni->ni_group_msg2_pending = 0;
     ni->ni_tx_key_pending_mask = 0;
     /* Initialize cached last sequence numbers with invalid values. */

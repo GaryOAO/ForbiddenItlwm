@@ -353,6 +353,7 @@ public:
             uint8_t);
     static void    iwx_ampdu_tx_stop(struct ieee80211com *, struct ieee80211_node *,
             uint8_t);
+    static void    iwx_ba_lock_retry_timeout(void *);
     static void    iwx_ba_task(void *);
 
     int    iwx_set_mac_addr_from_csr(struct iwx_softc *, struct iwx_nvm_data *);
@@ -390,7 +391,7 @@ public:
     void iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
                         size_t maxlen, struct mbuf_list *ml);
     void    iwx_rx_tx_cmd_single(struct iwx_softc *, struct iwx_rx_packet *,
-            struct iwx_tx_data *);
+            struct iwx_tx_data *, bool staFrame = true, bool m4StatusKnown = true);
     void iwx_txd_done(struct iwx_softc *sc, struct iwx_tx_data *txd);
     void iwx_clear_oactive(struct iwx_softc *sc, struct iwx_tx_ring *ring);
     void iwx_ampdu_txq_advance(struct iwx_softc *sc, struct iwx_tx_ring *ring, int idx);
@@ -551,6 +552,7 @@ public:
     uint8_t        iwx_alloc_gtk_slot(struct iwx_softc *, uint8_t, int8_t *);
     int    iwx_media_change(struct _ifnet *);
     static void    iwx_newstate_task(void *);
+    void           iwx_try_promote_port_on_run(struct iwx_softc *);
     static int    iwx_newstate(struct ieee80211com *, enum ieee80211_state, int);
     void    iwx_endscan(struct iwx_softc *);
     void    iwx_fill_sf_command(struct iwx_softc *, struct iwx_sf_cfg_cmd *,

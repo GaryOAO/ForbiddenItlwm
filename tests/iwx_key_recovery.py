@@ -140,6 +140,7 @@ enum ieee80211_cipher {
     IEEE80211_CIPHER_WEP40 = 2,
     IEEE80211_CIPHER_TKIP = 4,
     IEEE80211_CIPHER_CCMP = 8,
+    IEEE80211_CIPHER_BIP = 16,
 };
 
 enum {
@@ -283,6 +284,7 @@ struct ieee80211_node {
     uint32_t ni_assoc_gen = 0;
     uint32_t ni_m4_gen = 0;
     uint8_t ni_m4_acked = 0;
+    uint8_t ni_m4_wait_ticks = 0;
     uint8_t ni_group_msg2_pending = 0;
     uint16_t ni_tx_key_pending_mask = 0;
     struct ieee80211_tx_ba ni_tx_ba[IEEE80211_NUM_TID] = {};
@@ -430,8 +432,17 @@ struct iwx_softc {
 #endif
 };
 
+static int g_ieee80211_delete_key_calls = 0;
 static int ieee80211_set_key(struct ieee80211com *, struct ieee80211_node *, struct ieee80211_key *) { return 0; }
-static void ieee80211_delete_key(struct ieee80211com *, struct ieee80211_node *, struct ieee80211_key *) {}
+static void ieee80211_delete_key(struct ieee80211com *, struct ieee80211_node *, struct ieee80211_key *k) {
+    ++g_ieee80211_delete_key_calls;
+    if (k && k->k_priv) {
+        std::free(k->k_priv);
+        k->k_priv = nullptr;
+    }
+    if (k)
+        explicit_bzero(k, sizeof(*k));
+}
 static int ieee80211_cipher_keylen(enum ieee80211_cipher c) {
     if (c == IEEE80211_CIPHER_CCMP) return 16;
     if (c == IEEE80211_CIPHER_TKIP) return 32;
@@ -528,12 +539,18 @@ struct WorkLoop {
 struct CommandGate {
     WorkLoop *wl = nullptr;
     int run_action_calls = 0;
+    std::function<void()> pre_action_hook;
     IOReturn runAction(IOReturn (*fn)(OSObject *, void *, void *, void *, void *),
                        void *arg0 = nullptr, void *arg1 = nullptr,
                        void *arg2 = nullptr, void *arg3 = nullptr) {
         ++run_action_calls;
         bool prev = wl->in_gate;
         wl->in_gate = true;
+        if (pre_action_hook) {
+            auto h = pre_action_hook;
+            pre_action_hook = nullptr;
+            h();
+        }
         IOReturn r = fn(nullptr, arg0, arg1, arg2, arg3);
         wl->in_gate = prev;
         return r;
@@ -1168,7 +1185,98 @@ int main() {
         assert(g_link_state == LINK_STATE_UP);
     }
 
-    printf("Key recovery, gated setkey_task, bounded FW key slots, and 802.1X EBUSY handling: passed (ASan/UBSan)\n");
+    // -----------------------------------------------------------------------
+    // Test 7: Kill Mutant 3 & Mutant 4 (assoc_gen checks in install_key_sync & setkey_task)
+    // -----------------------------------------------------------------------
+    reset_driver(drv, bss);
+    {
+        // Mutant 3: matching sc_generation, mismatched assoc_gen -> iwx_install_key_sync returns ESTALE
+        struct iwx_setkey_item stale{};
+        stale.ni = &bss.in_ni;
+        stale.k = make_ccmp_key(0, false, 0x71);
+        stale.gen = sc->sc_generation;
+        stale.assoc_gen = sc->sc_assoc_gen - 1;
+        assert(drv.iwx_install_key_sync(sc, &stale) == ESTALE);
+        assert(g_key_cmds.empty());
+
+        // Mutant 4: stale queued item from old assoc_gen sharing k_id must NOT block clearing
+        // ni_tx_key_pending_mask when current assoc_gen's key completes
+        auto *old_item = static_cast<struct iwx_setkey_item *>(std::calloc(1, sizeof(struct iwx_setkey_item)));
+        old_item->ni = &bss.in_ni;
+        old_item->k = make_ccmp_key(0, false, 0x72);
+        old_item->gen = sc->sc_generation;
+        old_item->assoc_gen = sc->sc_assoc_gen; // assoc_gen = 1
+        TAILQ_INSERT_TAIL(&sc->sc_setkey_q, old_item, next);
+
+        sc->sc_assoc_gen++;
+        bss.in_ni.ni_assoc_gen = sc->sc_assoc_gen; // assoc_gen = 2
+        sc->sc_in_rx_intr = 1;
+        auto cur_ptk = make_ccmp_key(0, false, 0x73);
+        assert(ItlIwx::iwx_set_key(ic, &bss.in_ni, &cur_ptk) == EBUSY);
+        sc->sc_in_rx_intr = 0;
+        assert((bss.in_ni.ni_tx_key_pending_mask & (1U << 4)) != 0);
+
+        ItlIwx::iwx_setkey_task(sc);
+        assert(bss.in_ni.ni_tx_key_pending_mask == 0);
+        assert(g_key_cmds.size() == 1);
+        assert(g_key_cmds[0].cmd.common.key[0] == 0x73);
+        drv.iwx_drain_setkey_q(sc);
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 8: P1-4 off-gate iwx_set_key captures (snap_gen, snap_assoc_gen) & validates in gate
+    // -----------------------------------------------------------------------
+    reset_driver(drv, bss);
+    {
+        auto ptk = make_ccmp_key(0, false, 0x81);
+        drv.wl.in_gate = false;
+        drv.gate.pre_action_hook = [&]() { sc->sc_generation++; };
+        assert(ItlIwx::iwx_set_key(ic, &bss.in_ni, &ptk) == ENXIO);
+        assert(g_key_cmds.empty());
+
+        reset_driver(drv, bss);
+        drv.wl.in_gate = false;
+        drv.gate.pre_action_hook = [&]() { sc->sc_assoc_gen++; };
+        assert(ItlIwx::iwx_set_key(ic, &bss.in_ni, &ptk) == ENXIO);
+        assert(g_key_cmds.empty());
+
+        // Valid off-gate snapshot succeeds inside gate
+        reset_driver(drv, bss);
+        drv.wl.in_gate = false;
+        assert(ItlIwx::iwx_set_key(ic, &bss.in_ni, &ptk) == 0);
+        assert(g_key_cmds.size() == 1 && g_key_cmds[0].in_gate);
+        drv.wl.in_gate = true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 9: P2-8 iwx_clear_sta_keys frees k_priv (CCMP & BIP) & P2-9 clears group_msg2_pending
+    // -----------------------------------------------------------------------
+    reset_driver(drv, bss);
+    {
+        g_ieee80211_delete_key_calls = 0;
+        g_delete_key_calls = 0;
+        ic->ic_nw_keys[0] = make_ccmp_key(0, true, 0x91);
+        ic->ic_nw_keys[0].k_priv = std::calloc(1, 32);
+        ic->ic_nw_keys[2] = make_ccmp_key(2, true, 0x92);
+        ic->ic_nw_keys[2].k_cipher = IEEE80211_CIPHER_BIP;
+        ic->ic_nw_keys[2].k_priv = std::calloc(1, 32);
+        bss.in_ni.ni_pairwise_key = make_ccmp_key(0, false, 0x93);
+        bss.in_ni.ni_pairwise_key.k_priv = std::calloc(1, 32);
+
+        bss.in_ni.ni_group_msg2_pending = 2;
+        auto gtk0 = make_ccmp_key(0, true, 0x91);
+        ItlIwx::iwx_delete_key(ic, &bss.in_ni, &gtk0);
+        assert(bss.in_ni.ni_group_msg2_pending == 0);
+
+        drv.iwx_clear_sta_keys(sc, &bss);
+        assert(g_ieee80211_delete_key_calls == 3);
+        assert(g_delete_key_calls == 0);
+        assert(ic->ic_nw_keys[0].k_priv == nullptr);
+        assert(ic->ic_nw_keys[2].k_priv == nullptr);
+        assert(bss.in_ni.ni_pairwise_key.k_priv == nullptr);
+    }
+
+    printf("Key recovery, gated setkey_task, bounded FW key slots, 802.1X EBUSY, P1-4, P2-8/9, and mutant kills: passed (ASan/UBSan)\n");
     return 0;
 }
 """

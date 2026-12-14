@@ -433,6 +433,7 @@ struct ieee80211_node {
 	uint32_t		ni_assoc_gen;
 	uint32_t		ni_m4_gen;
 	uint8_t			ni_m4_acked;
+	uint8_t			ni_m4_wait_ticks;
 	uint8_t			ni_group_msg2_pending;
 	uint16_t		ni_tx_key_pending_mask;
 

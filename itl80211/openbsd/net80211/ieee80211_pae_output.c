@@ -543,22 +543,32 @@ ieee80211_send_4way_msg4(struct ieee80211com *ic, struct ieee80211_node *ni)
             tag_id != 0) {
             __atomic_store_n(&m4_tag_id, tag_id, __ATOMIC_RELEASE);
         }
-        if (++ni->ni_m4_gen == 0)
-            ni->ni_m4_gen = 1;
-        ni->ni_m4_acked = 0;
-        if (tag_id != 0 && (mbuf_flags(m) & MBUF_PKTHDR)) {
-            struct ieee80211_m4_tag *m4_tag = NULL;
-            if (mbuf_tag_allocate(m, tag_id, IEEE80211_M4_TAG_TYPE,
-                                  sizeof(*m4_tag), MBUF_DONTWAIT,
-                                  (void **)&m4_tag) == 0 &&
-                m4_tag != NULL) {
-                m4_tag->m4_gen = ni->ni_m4_gen;
-                m4_tag->assoc_gen = ni->ni_assoc_gen;
-            }
+        struct ieee80211_m4_tag *m4_tag = NULL;
+        if (tag_id != 0 && (mbuf_flags(m) & MBUF_PKTHDR) &&
+            mbuf_tag_allocate(m, tag_id, IEEE80211_M4_TAG_TYPE,
+                              sizeof(*m4_tag), MBUF_DONTWAIT,
+                              (void **)&m4_tag) == 0 &&
+            m4_tag != NULL) {
+            if (++ni->ni_m4_gen == 0)
+                ni->ni_m4_gen = 1;
+            ni->ni_m4_acked = 0;
+            ni->ni_m4_wait_ticks = 0;
+            m4_tag->m4_gen = ni->ni_m4_gen;
+            m4_tag->assoc_gen = ni->ni_assoc_gen;
+        } else {
+            ni->ni_m4_gen = 0;
+            ni->ni_m4_acked = 0;
+            ni->ni_m4_wait_ticks = 0;
         }
     }
 
-    return ieee80211_send_eapol_key(ic, m, ni, &ni->ni_ptk);
+    int err = ieee80211_send_eapol_key(ic, m, ni, &ni->ni_ptk);
+    if (err != 0 && (ic->ic_caps & IEEE80211_C_TX_M4_ACK_WAIT)) {
+        ni->ni_m4_gen = 0;
+        ni->ni_m4_acked = 0;
+        ni->ni_m4_wait_ticks = 0;
+    }
+    return err;
 }
 
 #ifndef IEEE80211_STA_ONLY

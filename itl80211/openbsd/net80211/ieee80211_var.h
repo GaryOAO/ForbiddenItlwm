@@ -709,6 +709,7 @@ struct ieee80211_ess {
 #define IEEE80211_C_TX_AMPDU_SETUP_IN_RS 0x00100000
 #define IEEE80211_C_HE 0x00200000 /* CAPABILITY: initialized HE support */
 #define IEEE80211_C_TX_M4_ACK_WAIT 0x00400000 /* CAPABILITY: wait for EAPOL M4 TX ACK */
+#define IEEE80211_C_SCAN_PREEMPT 0x00800000 /* CAPABILITY: scan preemption supported */
 
 /* flags for ieee80211_fix_rate() */
 #define	IEEE80211_F_DOSORT	0x00000001	/* sort rate list */

@@ -14,6 +14,8 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 pae_out_src = (root / "itl80211/openbsd/net80211/ieee80211_pae_output.c").read_text()
 pae_in_src = (root / "itl80211/openbsd/net80211/ieee80211_pae_input.c").read_text()
+input_c_src = (root / "itl80211/openbsd/net80211/ieee80211_input.c").read_text()
+awdl_hdr_src = (root / "include/AWDLBlockAck.hpp").read_text()
 iwx_src = (root / "itlwm/hal_iwx/ItlIwx.cpp").read_text()
 iwm_src = (root / "itlwm/hal_iwm/ItlIwm.cpp").read_text()
 iwn_src = (root / "itlwm/hal_iwn/ItlIwn.cpp").read_text()
@@ -32,9 +34,38 @@ def extract_fn(text: str, signature: str) -> str:
 
 # Source capability opt-in checks: ItlIwx only, never ItlIwm/ItlIwn.
 attach_fn = extract_fn(iwx_src, "bool ItlIwx::\niwx_attach(")
-assert "ic->ic_caps |= IEEE80211_C_TX_M4_ACK_WAIT;" in attach_fn, "iwx_attach must opt into IEEE80211_C_TX_M4_ACK_WAIT"
+assert "IEEE80211_C_TX_M4_ACK_WAIT" in attach_fn, "iwx_attach must opt into IEEE80211_C_TX_M4_ACK_WAIT"
+assert "IEEE80211_C_SCAN_PREEMPT" in attach_fn, "iwx_attach must opt into IEEE80211_C_SCAN_PREEMPT"
 assert "IEEE80211_C_TX_M4_ACK_WAIT" not in iwm_src, "ItlIwm must not opt into IEEE80211_C_TX_M4_ACK_WAIT"
 assert "IEEE80211_C_TX_M4_ACK_WAIT" not in iwn_src, "ItlIwn must not opt into IEEE80211_C_TX_M4_ACK_WAIT"
+
+reclaim_status_slot_fn = extract_fn(awdl_hdr_src, "inline int reclaimStatusSlot(")
+
+rx_decrypt_marker = """            if ((ic->ic_flags & IEEE80211_F_WEPON) ||
+                ((ic->ic_flags & IEEE80211_F_RSNON) &&
+                 (ni->ni_flags & IEEE80211_NODE_RXPROT))) {"""
+rx_start = input_c_src.index(rx_decrypt_marker)
+rx_brace = input_c_src.index("{", rx_start)
+rx_depth = 1
+rx_i = rx_brace + 1
+while rx_depth:
+    rx_depth += (input_c_src[rx_i] == "{") - (input_c_src[rx_i] == "}")
+    rx_i += 1
+rx_decrypt_block = input_c_src[rx_start:rx_i]
+
+input_rx_fn = f"""
+static int run_data_rx_decrypt_and_confirm(struct ieee80211com *ic, mbuf_t m,
+                                           struct ieee80211_node *ni,
+                                           struct ieee80211_rxinfo *rxi) {{
+    struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+    {rx_decrypt_block}
+    mbuf_freem(m);
+    return 0;
+err:
+    if (m) mbuf_freem(m);
+    return -1;
+}}
+"""
 
 m4_tag_hdr_start = pae_out_src.index("#define IEEE80211_M4_TAG_MODULE")
 m4_tag_hdr_end = pae_out_src.index("};", m4_tag_hdr_start) + 2
@@ -64,13 +95,16 @@ iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "int ItlIwx::\niwx_set_key("),
     extract_fn(iwx_src, "static bool\niwx_txq_reclaim_ok("),
     extract_fn(iwx_src, "static void\niwx_handle_m4_tx_done("),
+    extract_fn(iwx_src, "void ItlIwx::\niwx_try_promote_port_on_run("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_rx_tx_cmd_single("),
+    extract_fn(iwx_src, "void ItlIwx::\niwx_rx_tx_ba_notif("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_txd_done("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_ampdu_txq_advance("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_rx_tx_cmd("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_tx("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_reset_tx_ring("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_newstate(") if "void ItlIwx::\niwx_newstate(" in iwx_src else extract_fn(iwx_src, "int ItlIwx::\niwx_newstate("),
+    extract_fn(iwx_src, "void ItlIwx::\niwx_watchdog("),
 ])
 
 program = r"""
@@ -178,8 +212,12 @@ static int g_live_mbufs = 0;
 static int g_live_mbuf_tags = 0;
 static std::map<std::string, mbuf_tag_id_t> g_tag_registry;
 static mbuf_tag_id_t g_next_tag_id = 100;
+static bool g_fail_m4_tag_find = false;
+static bool g_fail_m4_tag_alloc = false;
 
 static errno_t mbuf_tag_id_find(const char *module_string, mbuf_tag_id_t *module_id) {
+    if (g_fail_m4_tag_find && std::string(module_string) == "com.retropineaple.ForbiddenItlwm.m4")
+        return ENOMEM;
     std::string key(module_string);
     auto it = g_tag_registry.find(key);
     if (it == g_tag_registry.end()) {
@@ -191,6 +229,8 @@ static errno_t mbuf_tag_id_find(const char *module_string, mbuf_tag_id_t *module
 
 static errno_t mbuf_tag_allocate(mbuf_t m, mbuf_tag_id_t id, mbuf_tag_type_t type,
                                  size_t length, mbuf_how_t, void **data_p) {
+    if (g_fail_m4_tag_alloc)
+        return ENOMEM;
     if (!m || !(m->flags & MBUF_PKTHDR))
         return EINVAL;
     void *p = calloc(1, length);
@@ -307,7 +347,9 @@ enum {
     IEEE80211_C_TX_M4_ACK_WAIT = 0x00400000,
     IEEE80211_F_RSNON = 1 << 21,
     IEEE80211_F_WEPON = 1 << 8,
+    IEEE80211_RXI_HWDEC = 1 << 1,
     IEEE80211_BA_AGREED = 2,
+    IEEE80211_ADDR_LEN = 6,
     IEEE80211_FC0_TYPE_MASK = 0x0c,
     IEEE80211_FC0_TYPE_MGT = 0x00,
     IEEE80211_FC0_TYPE_CTL = 0x04,
@@ -362,6 +404,7 @@ enum {
     IWX_INVALID_QUEUE = 0xffff,
     IWX_DQA_CMD_QUEUE = 0,
     IWX_STATION_ID = 0,
+    IWX_DEVICE_FAMILY_22000 = 1,
     IWX_DEVICE_FAMILY_AX210 = 2,
     IWX_TX_CMD = 0x1c,
     IWX_ADD_STA_KEY = 0x17,
@@ -415,6 +458,7 @@ struct task { const char *name = "t"; };
 struct taskq {};
 static taskq g_systq;
 static taskq *systq = &g_systq;
+static bool task_add(taskq *, task *) { return true; }
 
 struct ieee80211_eapol_key {
     uint8_t version;
@@ -500,6 +544,7 @@ struct ieee80211_node {
     uint32_t ni_assoc_gen = 0;
     uint32_t ni_m4_gen = 0;
     uint8_t ni_m4_acked = 0;
+    uint8_t ni_m4_wait_ticks = 0;
     uint8_t ni_group_msg2_pending = 0;
     uint16_t ni_tx_key_pending_mask = 0;
     struct ieee80211_tx_ba ni_tx_ba[IEEE80211_NUM_TID] = {};
@@ -527,6 +572,11 @@ struct _ifnet {
 struct ieee80211_stats {
     uint64_t is_rx_eapol_replay = 0;
     uint64_t is_rx_eapol_badmic = 0;
+    uint64_t is_rx_unencrypted = 0;
+    uint64_t is_rx_wepfail = 0;
+};
+struct ieee80211_rxinfo {
+    uint32_t rxi_flags = 0;
 };
 
 struct ieee80211com {
@@ -632,9 +682,35 @@ struct iwx_tx_resp {
     struct iwx_agg_tx_status status;
 } __attribute__((packed));
 
+struct iwx_compressed_ba_tfd {
+    uint16_t q_num;
+    uint16_t tfd_index;
+} __attribute__((packed));
+
+struct iwx_compressed_ba_notif {
+    uint32_t flags;
+    uint8_t sta_id;
+    uint8_t reduced_txp;
+    uint8_t tlc_rate_info;
+    uint8_t retry_cnt;
+    uint32_t query_frame_cnt;
+    uint32_t wireless_time;
+    uint32_t tx_rate;
+    uint16_t txed;
+    uint16_t done;
+    uint16_t tfd_cnt;
+    struct iwx_compressed_ba_tfd tfd[16];
+} __attribute__((packed));
+
+enum {
+    IWX_BA_RESP_TX_AGG = 1 << 0,
+    IWX_BA_RESP_TX_BAR = 1 << 1,
+};
+
 struct iwx_rx_packet {
     struct iwx_cmd_header_compat hdr;
-    uint8_t data[128];
+    uint8_t data[256];
+    size_t payload_len = sizeof(struct iwx_tx_resp) + sizeof(uint32_t);
 };
 
 struct iwx_tx_data {
@@ -720,6 +796,7 @@ struct iwx_phy_ctxt { struct ieee80211_channel *channel = nullptr; };
 struct iwx_softc {
     struct ieee80211com sc_ic;
     int (*sc_newstate)(struct ieee80211com *, enum ieee80211_state, int) = nullptr;
+    struct task init_task = {"init"};
     struct task newstate_task = {"newstate"};
     enum ieee80211_state ns_nstate = IEEE80211_S_INIT;
     int ns_arg = -1;
@@ -790,6 +867,25 @@ static mbuf_t ieee80211_encrypt(struct ieee80211com *, mbuf_t m0, struct ieee802
 static int ieee80211_set_key(struct ieee80211com *, struct ieee80211_node *, struct ieee80211_key *k) {
     k->k_flags |= IEEE80211_KEY_SWCRYPTO;
     return 0;
+}
+static void ieee80211_delete_key(struct ieee80211com *, struct ieee80211_node *, struct ieee80211_key *k) {
+    if (k) explicit_bzero(k, sizeof(*k));
+}
+static void ieee80211_watchdog(struct _ifnet *) {}
+static bool g_decrypt_fail = false;
+static mbuf_t ieee80211_decrypt(struct ieee80211com *, mbuf_t m, struct ieee80211_node *) {
+    if (g_decrypt_fail) {
+        mbuf_freem(m);
+        return nullptr;
+    }
+    return m;
+}
+static mbuf_t ieee80211_input_hwdecrypt(struct ieee80211com *, struct ieee80211_node *, mbuf_t m, struct ieee80211_rxinfo *) {
+    if (g_decrypt_fail) {
+        mbuf_freem(m);
+        return nullptr;
+    }
+    return m;
 }
 static int ieee80211_cipher_keylen(enum ieee80211_cipher c) {
     if (c == IEEE80211_CIPHER_CCMP) return 16;
@@ -886,6 +982,23 @@ static unsigned awdlMonitorSubmitted = 0, awdlTxKicks = 0, awdlReclaimRefused = 
 static unsigned awdlCoexBaTxResponses = 0, awdlCoexBaTxResponseFrames = 0, awdlCoexBaTxAggResponses = 0;
 static unsigned awdlCoexBaTxSinglesWithBacklog = 0, awdlCoexBaTxRespOK = 0, awdlCoexBaTxRespFailed = 0;
 static unsigned awdlCoexBaTxRespLastFailStatus = 0, awdlBaTxSingles = 0, awdlTxLastIndex = 0, awdlTxLastStatus = 0;
+static unsigned awdlBaTxNotifs = 0, awdlBaTxSentAir = 0, awdlBaTxAcked = 0;
+static unsigned awdlPeerBaTxSentAir = 0, awdlPeerBaTxAcked = 0;
+static unsigned awdlCoexBaTxSentAir = 0, awdlCoexBaTxAcked = 0, awdlCoexBaTxLastRate = 0;
+static unsigned awdlCoexBaTxPeakReportedFrames = 0, awdlCoexBaTxVht80TwoStreamNotifs = 0;
+static unsigned awdlCoexBaEmptyWithReady = 0, awdlCoexBaEmptyNoReady = 0;
+static unsigned awdlCoexBaRefillKicks = 0, awdlCoexBaRefillFrames = 0, awdlCoexBaRefillStillEmptyReady = 0;
+static unsigned awdlPeerBaRefillKicks = 0, awdlPeerBaRefillFrames = 0, awdlPeerTxAggFrames = 0, awdlCoexBaTxFrames = 0;
+static bool awdlCoexBaTraceEnabled = false, awdlCoexBaRefillEnabled = false, awdlCoexMovePending = false;
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+static bool awdlVht80TwoStream(unsigned) { return false; }
+static unsigned itlAWDLTransmitQueued(void *) { return 0; }
+static void *getController_stub = nullptr;
+static unsigned awdlCoexBaTxQueuedCap() { return 64; }
+static void awdlCoexDataPump(struct iwx_softc *, int) {}
+static void awdlAirtimeSample(struct iwx_softc *) {}
+static void itlFwNoteRestart(int) {}
+static int awdlCoexStartCalls = 0;
 static unsigned awdlSchedSecondTxRefused = 0, awdlSchedSecondSyncSent = 0, awdlSchedSecondTxSent = 0;
 static unsigned awdlTx80Completed = 0, awdlTx80Reported = 0, awdlTx80Acked = 0, awdlTx80ConsecutiveMisses = 0;
 static unsigned awdlFlightOK[8] = {}, awdlFlightFail[8] = {}, awdlDataOK[4] = {}, awdlDataFailed[4] = {};
@@ -940,6 +1053,10 @@ struct PeerSlot {
     bool accepted = false;
     int txState = 0;
     uint8_t txAmsduAgreed = 0;
+    uint64_t txLastNotifUS = 0;
+    uint64_t txLastAggUS = 0;
+    struct { bool bulk = false; } txBulk;
+    struct { bool paused = false; } pause;
 };
 static bool ackProbeIsPeer(AckProbe) { return false; }
 static void recordAck(int, int, unsigned, uint8_t) {}
@@ -951,11 +1068,16 @@ static bool isAddbaFrame(const uint8_t *, size_t) { return false; }
 static bool isDelbaFrame(const uint8_t *, size_t) { return false; }
 static bool sameAddress(const uint8_t *, const uint8_t *) { return false; }
 static unsigned flightBin(uint64_t) { return 0; }
-static int reclaimStatusSlot(int, int, int, uint16_t) { return -1; }
+// RECLAIM_STATUS_SLOT_FN
 struct ResendState { bool held = false; int attempts = 0; };
 static bool resendAfterFailure(ResendState &, uint64_t) { return false; }
 }
 static ItlAWDL::PeerSlot awdlPeers[8];
+struct { int txQueue = -1; uint64_t txLastNotifUS = 0; uint64_t txLastAggUS = 0; int txState = 0; struct { bool bulk = false; } txBulk; struct { bool paused = false; } pause; int epoch = 0; } awdlPeer;
+struct { uint64_t a; uint32_t b; uint32_t c; int d; int e; uint16_t f; uint16_t g; uint16_t h; } awdlCoexBaLastRefillSample;
+struct { void note(uint64_t, uint32_t, uint32_t, uint16_t, uint16_t, uint8_t, unsigned, unsigned, uint32_t) {} } awdlBaTrace, awdlCoexBaTrace;
+static bool awdlPeerTxReady(const ItlAWDL::PeerSlot &, struct iwx_softc *) { return false; }
+static unsigned awdlPeerTxCap(const ItlAWDL::PeerSlot &) { return 64; }
 static unsigned awdlTrainLimit() { return 0; }
 static void awdlCoexPublish() {}
 static void awdlPeerHoldFree(unsigned) {}
@@ -997,7 +1119,7 @@ static int bus_dmamap_packet(int, mbuf_t, IOPhysicalSegment *segs, int, bool) {
     return 1;
 }
 static void bus_dmamap_sync(int, int, int, int, int) {}
-static size_t iwx_rx_packet_payload_len(const struct iwx_rx_packet *) { return sizeof(struct iwx_tx_resp) + sizeof(uint32_t); }
+static size_t iwx_rx_packet_payload_len(const struct iwx_rx_packet *pkt) { return pkt ? pkt->payload_len : 0; }
 static void iwx_clear_tx_desc(struct iwx_softc *, struct iwx_tx_ring *, int) {}
 static void IWX_WRITE(struct iwx_softc *, uint32_t, uint32_t) {}
 #define IWX_HBUS_TARG_WRPTR 0
@@ -1059,8 +1181,10 @@ public:
     void iwx_tx_update_byte_tbl(struct iwx_softc *, struct iwx_tx_ring *, int, int, int) {}
     void iwx_clear_oactive(struct iwx_softc *, struct iwx_tx_ring *) {}
     void awdlAfterCompletion(struct iwx_softc *) {}
-    void awdlCoexScheduleStart(struct iwx_softc *) {}
+    void *getController() { return getController_stub; }
+    void awdlCoexScheduleStart(struct iwx_softc *) { ++awdlCoexStartCalls; }
     void iwx_toggle_tx_ant(struct iwx_softc *, uint8_t *) {}
+    void iwx_nic_error(struct iwx_softc *) {}
     int iwx_send_cmd_pdu_status(struct iwx_softc *sc, uint32_t id, uint16_t len, const void *data, uint32_t *status) {
         if (id == IWX_ADD_STA_KEY) {
             struct iwx_add_sta_key_cmd copy;
@@ -1084,17 +1208,21 @@ public:
     int iwx_install_key_sync(struct iwx_softc *sc, const struct iwx_setkey_item *item);
     static void iwx_setkey_task(void *arg);
     static int iwx_set_key(struct ieee80211com *ic, struct ieee80211_node *ni, struct ieee80211_key *k);
-    void iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_tx_data *txd);
+    void iwx_try_promote_port_on_run(struct iwx_softc *sc);
+    void iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_tx_data *txd, bool staFrame = true, bool m4StatusKnown = true);
+    void iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_rx_data *data);
     void iwx_txd_done(struct iwx_softc *sc, struct iwx_tx_data *txd);
     void iwx_ampdu_txq_advance(struct iwx_softc *sc, struct iwx_tx_ring *ring, int idx);
     void iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_rx_data *data);
     int iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int monitorQueue = -1);
     void iwx_reset_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring);
     static int iwx_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg);
+    static void iwx_watchdog(struct _ifnet *ifp);
 };
 
 // PAE_OUT_FNS
 // PAE_IN_FNS
+// INPUT_RX_FN
 // IWX_FNS
 
 static int mock_sc_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int) {
@@ -1169,8 +1297,14 @@ static EapolMsgBuf build_wpa_group_msg1(uint64_t replay, uint8_t kid, uint8_t gt
     return out;
 }
 
-static void deliver_tx_cmd(ItlIwx &drv, int qid, int ssn_idx, int status) {
+static void deliver_tx_cmd(ItlIwx &drv, int qid, int ssn_idx, int status, int hdr_idx = -1) {
     struct iwx_rx_packet pkt{};
+    pkt.payload_len = sizeof(struct iwx_tx_resp) + sizeof(uint32_t);
+    if (hdr_idx < 0 && drv.com.txq[qid].ring_count > 0) {
+        const auto &ring = drv.com.txq[qid];
+        hdr_idx = (ssn_idx + int(ring.ring_count) - 1) % int(ring.ring_count);
+    }
+    pkt.hdr.idx = uint8_t(hdr_idx >= 0 ? hdr_idx : 0);
     auto *resp = reinterpret_cast<struct iwx_tx_resp *>(pkt.data);
     resp->frame_count = 1;
     resp->tx_queue = uint16_t(qid);
@@ -1179,6 +1313,20 @@ static void deliver_tx_cmd(ItlIwx &drv, int qid, int ssn_idx, int status) {
     memcpy(&resp->status + 1, &ssn, sizeof(ssn));
     struct iwx_rx_data rxd{};
     drv.iwx_rx_tx_cmd(&drv.com, &pkt, &rxd);
+}
+
+static void deliver_ba_notif(ItlIwx &drv, int qid, int tfd_idx, uint16_t txed, uint16_t done, uint32_t flags = IWX_BA_RESP_TX_AGG) {
+    struct iwx_rx_packet pkt{};
+    pkt.payload_len = sizeof(struct iwx_compressed_ba_notif);
+    auto *ba = reinterpret_cast<struct iwx_compressed_ba_notif *>(pkt.data);
+    ba->flags = htole32(flags);
+    ba->txed = htole16(txed);
+    ba->done = htole16(done);
+    ba->tfd_cnt = htole16(1);
+    ba->tfd[0].q_num = htole16(uint16_t(qid));
+    ba->tfd[0].tfd_index = htole16(uint16_t(tfd_idx));
+    struct iwx_rx_data rxd{};
+    drv.iwx_rx_tx_ba_notif(&drv.com, &pkt, &rxd);
 }
 
 static void reset_env(ItlIwx &drv, struct iwx_node &bss, bool wait_m4_ack, bool is_wpa = false) {
@@ -1267,9 +1415,29 @@ int main() {
     struct iwx_node bss;
 
     // -------------------------------------------------------------------------
+    // Case 0 (F1 first-lookup): mbuf_tag_id_find failure falls back cleanly (ni_m4_gen = 0)
+    // -------------------------------------------------------------------------
+    reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
+    {
+        g_fail_m4_tag_find = true;
+        auto m3 = build_m3(false, 11, true, 1, 0x05);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3.key(), &bss.in_ni);
+        sc->sc_in_rx_intr = 0;
+        g_fail_m4_tag_find = false;
+        assert(bss.in_ni.ni_m4_gen == 0 && bss.in_ni.ni_m4_acked == 0);
+        ItlIwx::iwx_setkey_task(sc);
+        assert(bss.in_ni.ni_port_valid == 1 && g_link_state == LINK_STATE_UP);
+        deliver_tx_cmd(drv, 1, 1, IWX_TX_STATUS_SUCCESS);
+        assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
+    }
+
+    // -------------------------------------------------------------------------
     // Case 1: PTK/GTK finish before M4 ACK -> port waits until M4 ACK arrives
     // -------------------------------------------------------------------------
     reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
     {
         auto m3 = build_m3(false, 11, true, 1, 0x10);
         sc->sc_in_rx_intr = 1;
@@ -1303,6 +1471,7 @@ int main() {
     // Case 2: M4 ACK arrives BEFORE setkey_task finishes -> port waits for keys
     // -------------------------------------------------------------------------
     reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
     {
         auto m3 = build_m3(false, 11, true, 0, 0x20);
         sc->sc_in_rx_intr = 1;
@@ -1327,6 +1496,7 @@ int main() {
     // Case 3: Duplicate M3 (both set_key==EBUSY and set_key==0) + stale gen 1 ACK
     // -------------------------------------------------------------------------
     reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
     {
         // M3 #1 -> M4 gen 1 queued in slot 0
         auto m3_1 = build_m3(false, 11, true, 1, 0x30);
@@ -1365,6 +1535,7 @@ int main() {
     // Case 4: Multi-frame reclaim [ring->tail, idx) + field zeroing on reuse/reset + SW crypto
     // -------------------------------------------------------------------------
     reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
     {
         auto m3 = build_m3(false, 11, true, 1, 0x40);
         sc->sc_in_rx_intr = 1;
@@ -1386,8 +1557,28 @@ int main() {
         assert(sc->txq[1].data[0].is_eapol_m4 == 1);
         assert(sc->txq[1].data[1].is_eapol_m4 == 0);
 
-        // Single TX_CMD advances idx from tail=0 to 2 (iwx_rx_tx_cmd_single gets slot 1!)
-        deliver_tx_cmd(drv, 1, 2, IWX_TX_STATUS_SUCCESS);
+        // F3: Single TX_CMD advances idx from tail=0 to 2, but hdr.idx == 1 (extra frame's slot,
+        //     NOT M4's slot 0) MUST NOT falsely credit M4 in slot 0!
+        deliver_tx_cmd(drv, 1, 2, IWX_TX_STATUS_SUCCESS, 1);
+        assert(bss.in_ni.ni_m4_acked == 0);
+        assert(sc->sc_diag.m4_acked_count == 0);
+        assert(bss.in_ni.ni_port_valid == 0);
+        assert(sc->txq[1].queued == 0);
+
+        // Now send M4 again (slot 0) + extra frame (slot 1) with hdr.idx == 0 (M4's own slot) -> opens port!
+        reset_env(drv, bss, true);
+        auto m3_b = build_m3(false, 12, true, 1, 0x41);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3_b.key(), &bss.in_ni); // M4 into slot 0
+        sc->sc_in_rx_intr = 0;
+        ItlIwx::iwx_setkey_task(sc);
+        mbuf_t extra2 = mbuf_alloc_test(64);
+        extra2->len = 40; extra2->pkthdr_len = 40;
+        memset(mtod(extra2, uint8_t *), 0, 40);
+        mtod(extra2, struct ieee80211_frame *)->i_fc[0] = IEEE80211_FC0_TYPE_DATA;
+        ieee80211_ref_node(&bss.in_ni);
+        assert(drv.iwx_tx(sc, extra2, &bss.in_ni, EDCA_AC_BE) == 0);
+        deliver_tx_cmd(drv, 1, 2, IWX_TX_STATUS_SUCCESS, 0);
         assert(bss.in_ni.ni_m4_acked == 1);
         assert(sc->sc_diag.m4_acked_count == 1);
         assert(bss.in_ni.ni_port_valid == 1);
@@ -1438,9 +1629,26 @@ int main() {
         assert(g_sw_encrypt_called);
         const int sw_slot = (sc->txq[1].cur + sc->txq[1].ring_count - 1) % sc->txq[1].ring_count;
         assert(sc->txq[1].data[sw_slot].is_eapol_m4 == 1 && sc->txq[1].data[sw_slot].m4_gen == 5);
+        // F3: iwx_ampdu_txq_advance flush MUST NOT credit M4 ACK or open port!
         drv.iwx_ampdu_txq_advance(sc, &sc->txq[1], sc->txq[1].cur);
-        assert(bss.in_ni.ni_m4_acked == 1 && bss.in_ni.ni_port_valid == 1);
+        assert(bss.in_ni.ni_m4_acked == 0 && bss.in_ni.ni_port_valid == 0);
         assert(sc->txq[1].data[sw_slot].is_eapol_m4 == 0);
+        assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
+
+        // Now send SW crypto M4 again and verify genuine TX_CMD ACK opens port
+        mbuf_t sw_m4_2 = mbuf_alloc_test(64);
+        sw_m4_2->len = 40; sw_m4_2->pkthdr_len = 40;
+        memset(mtod(sw_m4_2, uint8_t *), 0, 40);
+        auto *swh2 = mtod(sw_m4_2, struct ieee80211_frame *);
+        swh2->i_fc[0] = IEEE80211_FC0_TYPE_DATA;
+        swh2->i_fc[1] = IEEE80211_FC1_PROTECTED;
+        struct { uint32_t m4_gen; uint32_t assoc_gen; } *m4t2 = nullptr;
+        assert(mbuf_tag_allocate(sw_m4_2, tid, 1, sizeof(*m4t2), MBUF_DONTWAIT, (void **)&m4t2) == 0);
+        m4t2->m4_gen = 5; m4t2->assoc_gen = bss.in_ni.ni_assoc_gen;
+        ieee80211_ref_node(&bss.in_ni);
+        assert(drv.iwx_tx(sc, sw_m4_2, &bss.in_ni, EDCA_AC_BE) == 0);
+        deliver_tx_cmd(drv, 1, sc->txq[1].cur, IWX_TX_STATUS_SUCCESS);
+        assert(bss.in_ni.ni_m4_acked == 1 && bss.in_ni.ni_port_valid == 1);
         assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
     }
 
@@ -1448,6 +1656,7 @@ int main() {
     // Case 5: M4 terminal TX failure -> port stays closed
     // -------------------------------------------------------------------------
     reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
     {
         auto m3 = build_m3(false, 11, true, 1, 0x50);
         sc->sc_in_rx_intr = 1;
@@ -1467,6 +1676,7 @@ int main() {
     // Case 6a: RSN Group Msg 1 EBUSY rekey deferral
     // -------------------------------------------------------------------------
     reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
     {
         bss.in_ni.ni_rsn_supp_state = RNSA_SUPP_PTKDONE;
         bss.in_ni.ni_flags |= IEEE80211_NODE_TXRXPROT;
@@ -1558,6 +1768,7 @@ int main() {
     // Case 6d: Disconnect during setkey_task suppresses deferred Group Msg 2
     // -------------------------------------------------------------------------
     reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
     {
         bss.in_ni.ni_rsn_supp_state = RNSA_SUPP_PTKDONE;
         bss.in_ni.ni_port_valid = 1;
@@ -1601,15 +1812,246 @@ int main() {
         assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
     }
 
-    std::puts("M4 ACK sync & RSN/WPA Group Msg 1 deferral: passed (ASan/UBSan)");
+    // -------------------------------------------------------------------------
+    // Case 8 (Mutant 1): M4 completion with assoc_gen != ni_assoc_gen (matching m4_gen)
+    //                    MUST NOT open port or increment m4_acked_count
+    // -------------------------------------------------------------------------
+    reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
+    {
+        auto m3 = build_m3(false, 11, true, 1, 0xc0);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3.key(), &bss.in_ni);
+        sc->sc_in_rx_intr = 0;
+        ItlIwx::iwx_setkey_task(sc);
+        assert(bss.in_ni.ni_m4_gen == 1 && bss.in_ni.ni_port_valid == 0);
+        sc->txq[1].data[0].assoc_gen = bss.in_ni.ni_assoc_gen + 1;
+        deliver_tx_cmd(drv, 1, 1, IWX_TX_STATUS_SUCCESS, 0);
+        assert(bss.in_ni.ni_m4_acked == 0);
+        assert(sc->sc_diag.m4_acked_count == 0);
+        assert(bss.in_ni.ni_port_valid == 0);
+        assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 9 (Mutant 2): iwx_rx_tx_ba_notif M4 ACK (done == txed > 0 opens; partial stays closed)
+    // -------------------------------------------------------------------------
+    reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
+    {
+        auto m3 = build_m3(false, 11, true, 1, 0xc1);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3.key(), &bss.in_ni);
+        sc->sc_in_rx_intr = 0;
+        ItlIwx::iwx_setkey_task(sc);
+        assert(bss.in_ni.ni_m4_gen == 1 && bss.in_ni.ni_port_valid == 0);
+        // Partial BA (0 < done < txed) must NOT credit M4 ACK
+        deliver_ba_notif(drv, 1, 1, 4, 2);
+        assert(bss.in_ni.ni_m4_acked == 0 && bss.in_ni.ni_port_valid == 0);
+
+        // Re-enqueue M4 and test done == 0 -> must NOT open port
+        reset_env(drv, bss, true);
+        auto m3_z = build_m3(false, 12, true, 1, 0xc2);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3_z.key(), &bss.in_ni);
+        sc->sc_in_rx_intr = 0;
+        ItlIwx::iwx_setkey_task(sc);
+        deliver_ba_notif(drv, 1, 1, 4, 0);
+        assert(bss.in_ni.ni_m4_acked == 0 && bss.in_ni.ni_port_valid == 0);
+
+        // Re-enqueue M4 and test done == txed > 0 -> MUST credit M4 ACK and open port!
+        reset_env(drv, bss, true);
+        auto m3_ok = build_m3(false, 13, true, 1, 0xc3);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3_ok.key(), &bss.in_ni);
+        sc->sc_in_rx_intr = 0;
+        ItlIwx::iwx_setkey_task(sc);
+        deliver_ba_notif(drv, 1, 1, 4, 4);
+        assert(bss.in_ni.ni_m4_acked == 1);
+        assert(sc->sc_diag.m4_acked_count == 1);
+        assert(bss.in_ni.ni_port_valid == 1 && g_link_state == LINK_STATE_UP);
+        assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 10 (F1): Tag allocation failure falls back cleanly (ni_m4_gen = 0) without wedging
+    // -------------------------------------------------------------------------
+    {
+        reset_env(drv, bss, true);
+        g_fail_m4_tag_alloc = true;
+        auto m3 = build_m3(false, 11, true, 1, 0xc4);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3.key(), &bss.in_ni);
+        sc->sc_in_rx_intr = 0;
+        g_fail_m4_tag_alloc = false;
+        assert(bss.in_ni.ni_m4_gen == 0 && bss.in_ni.ni_m4_acked == 0);
+        ItlIwx::iwx_setkey_task(sc);
+        assert(bss.in_ni.ni_port_valid == 1 && g_link_state == LINK_STATE_UP);
+        deliver_tx_cmd(drv, 1, 1, IWX_TX_STATUS_SUCCESS);
+        assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 11 (F2): M4 ACK in S_ASSOC records ni_m4_acked=1, defers port promote until S_RUN
+    // -------------------------------------------------------------------------
+    reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
+    {
+        ic->ic_state = IEEE80211_S_ASSOC;
+        sc->ns_nstate = IEEE80211_S_ASSOC;
+        auto m3 = build_m3(false, 11, true, 1, 0xc5);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3.key(), &bss.in_ni);
+        sc->sc_in_rx_intr = 0;
+        ItlIwx::iwx_setkey_task(sc);
+        assert((bss.in_ni.ni_flags & IEEE80211_NODE_TXRXPROT) != 0);
+        assert(bss.in_ni.ni_port_valid == 0); // Must NOT open in S_ASSOC!
+
+        deliver_tx_cmd(drv, 1, 1, IWX_TX_STATUS_SUCCESS);
+        assert(bss.in_ni.ni_m4_acked == 1);
+        assert(sc->sc_diag.m4_acked_count == 1);
+        assert(bss.in_ni.ni_port_valid == 0 && g_link_state == LINK_STATE_DOWN);
+
+        // Transition to S_RUN -> iwx_try_promote_port_on_run promotes cleanly!
+        awdlCoexStartCalls = 0;
+        ic->ic_state = IEEE80211_S_RUN;
+        sc->ns_nstate = IEEE80211_S_RUN;
+        drv.iwx_try_promote_port_on_run(sc);
+        assert(bss.in_ni.ni_port_valid == 1 && g_link_state == LINK_STATE_UP);
+        assert(awdlCoexStartCalls == 1);
+        assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 12: Implicit PTK-encrypted unicast RX confirm in ieee80211_input
+    // -------------------------------------------------------------------------
+    reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
+    {
+        auto m3 = build_m3(false, 11, true, 1, 0xc6);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3.key(), &bss.in_ni);
+        sc->sc_in_rx_intr = 0;
+        ItlIwx::iwx_setkey_task(sc);
+        assert(bss.in_ni.ni_m4_gen == 1 && !bss.in_ni.ni_m4_acked && !bss.in_ni.ni_port_valid);
+
+        // Multicast encrypted frame MUST NOT confirm M4
+        mbuf_t mcast = mbuf_alloc_test(64);
+        mcast->len = 40; mcast->pkthdr_len = 40;
+        auto *wh_mc = mtod(mcast, struct ieee80211_frame *);
+        memset(wh_mc, 0, sizeof(*wh_mc));
+        wh_mc->i_fc[0] = IEEE80211_FC0_TYPE_DATA;
+        wh_mc->i_fc[1] = IEEE80211_FC1_PROTECTED;
+        wh_mc->i_addr1[0] = 0x01; // multicast
+        struct ieee80211_rxinfo rxi{};
+        assert(run_data_rx_decrypt_and_confirm(ic, mcast, &bss.in_ni, &rxi) == 0);
+        assert(bss.in_ni.ni_m4_acked == 0 && bss.in_ni.ni_port_valid == 0);
+
+        // Failed decrypt MUST NOT confirm M4
+        mbuf_t ucast_bad = mbuf_alloc_test(64);
+        ucast_bad->len = 40; ucast_bad->pkthdr_len = 40;
+        auto *wh_bad = mtod(ucast_bad, struct ieee80211_frame *);
+        memset(wh_bad, 0, sizeof(*wh_bad));
+        wh_bad->i_fc[0] = IEEE80211_FC0_TYPE_DATA;
+        wh_bad->i_fc[1] = IEEE80211_FC1_PROTECTED;
+        wh_bad->i_addr1[0] = 0x10; // unicast
+        g_decrypt_fail = true;
+        assert(run_data_rx_decrypt_and_confirm(ic, ucast_bad, &bss.in_ni, &rxi) == -1);
+        g_decrypt_fail = false;
+        assert(bss.in_ni.ni_m4_acked == 0 && bss.in_ni.ni_port_valid == 0);
+
+        // Valid PTK-encrypted unicast data frame confirms M4 and promotes port!
+        mbuf_t ucast_ok = mbuf_alloc_test(64);
+        ucast_ok->len = 40; ucast_ok->pkthdr_len = 40;
+        auto *wh_ok = mtod(ucast_ok, struct ieee80211_frame *);
+        memset(wh_ok, 0, sizeof(*wh_ok));
+        wh_ok->i_fc[0] = IEEE80211_FC0_TYPE_DATA;
+        wh_ok->i_fc[1] = IEEE80211_FC1_PROTECTED;
+        wh_ok->i_addr1[0] = 0x10;
+        assert(run_data_rx_decrypt_and_confirm(ic, ucast_ok, &bss.in_ni, &rxi) == 0);
+        assert(bss.in_ni.ni_m4_acked == 1 && bss.in_ni.ni_port_valid == 1);
+        assert(g_link_state == LINK_STATE_UP);
+        deliver_tx_cmd(drv, 1, 1, IWX_TX_STATUS_FAIL_SHORT_LIMIT);
+        assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 13: Bounded 2s M4 watchdog fallback in S_RUN
+    // -------------------------------------------------------------------------
+    reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
+    {
+        auto m3 = build_m3(false, 11, true, 1, 0xc7);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3.key(), &bss.in_ni);
+        sc->sc_in_rx_intr = 0;
+        ItlIwx::iwx_setkey_task(sc);
+        deliver_tx_cmd(drv, 1, 1, IWX_TX_STATUS_FAIL_SHORT_LIMIT);
+        assert(!bss.in_ni.ni_m4_acked && !bss.in_ni.ni_port_valid);
+
+        awdlCoexStartCalls = 0;
+        ItlIwx::iwx_watchdog(&ic->ic_if);
+        assert(bss.in_ni.ni_m4_wait_ticks == 1);
+        assert(!bss.in_ni.ni_m4_acked && !bss.in_ni.ni_port_valid);
+
+        ItlIwx::iwx_watchdog(&ic->ic_if);
+        assert(bss.in_ni.ni_m4_acked == 1 && bss.in_ni.ni_port_valid == 1);
+        assert(g_link_state == LINK_STATE_UP && awdlCoexStartCalls == 1);
+        assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 14 (P2-10 & P2-11): Exclude awdlMonitorQueue from STA telemetry &
+    //                          keep outputErrors == tx_completed_fail
+    // -------------------------------------------------------------------------
+    reset_env(drv, bss, true);
+    ic->ic_if.netStat->outputErrors = 0;
+    {
+        awdlMonitorQueue = 5;
+        awdlMonitorGeneration = sc->sc_generation;
+        struct iwx_rx_packet mpkt{};
+        mpkt.payload_len = sizeof(struct iwx_tx_resp) + sizeof(uint32_t);
+        auto *mresp = reinterpret_cast<struct iwx_tx_resp *>(mpkt.data);
+        mresp->frame_count = 1;
+        mresp->tx_queue = 5;
+        mresp->status.status = htole16(IWX_TX_STATUS_FAIL_INTERNAL_CROSSED_RETRY);
+        struct iwx_tx_data mtxd{};
+        drv.iwx_rx_tx_cmd_single(sc, &mpkt, &mtxd, false, false);
+        assert(sc->sc_diag.tx_completed_fail == 0);
+        assert(sc->sc_diag.tx_unknown_status == 0);
+        assert(ic->ic_if.netStat->outputErrors == 0);
+        awdlMonitorQueue = -1;
+
+        struct iwx_rx_packet spkt{};
+        spkt.payload_len = sizeof(struct iwx_tx_resp) + sizeof(uint32_t);
+        auto *sresp = reinterpret_cast<struct iwx_tx_resp *>(spkt.data);
+        sresp->frame_count = 1;
+        sresp->tx_queue = 1;
+        struct iwx_tx_data stxd{};
+        sresp->status.status = htole16(IWX_TX_STATUS_POSTPONE_DELAY);
+        drv.iwx_rx_tx_cmd_single(sc, &spkt, &stxd, true, false);
+        sresp->status.status = htole16(0x10); // unknown
+        drv.iwx_rx_tx_cmd_single(sc, &spkt, &stxd, true, false);
+        assert(sc->sc_diag.tx_postponed == 1);
+        assert(sc->sc_diag.tx_unknown_status == 1);
+        assert(ic->ic_if.netStat->outputErrors == 0);
+        sresp->status.status = htole16(IWX_TX_STATUS_FAIL_INTERNAL_CROSSED_RETRY);
+        drv.iwx_rx_tx_cmd_single(sc, &spkt, &stxd, true, false);
+        assert(sc->sc_diag.tx_completed_fail == 1);
+        assert(ic->ic_if.netStat->outputErrors == 1);
+    }
+
+    std::puts("M4 ACK sync, F1/F2/F3, implicit RX & 2s fallback, P2-10/11, RSN/WPA Group Msg 1, and mutant kills: passed (ASan/UBSan)");
     return 0;
 }
 """
 
 program = (
     program
+    .replace("// RECLAIM_STATUS_SLOT_FN", reclaim_status_slot_fn)
     .replace("// PAE_OUT_FNS", pae_out_fns)
     .replace("// PAE_IN_FNS", pae_in_fns)
+    .replace("// INPUT_RX_FN", input_rx_fn)
     .replace("// IWX_FNS", iwx_fns)
 )
 
@@ -1621,6 +2063,7 @@ with tempfile.TemporaryDirectory(prefix="iwx-m4-group-sync-") as d:
         cmd = [
             "xcrun", "clang++", "-std=c++14",
             "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unused-function",
+            "-DIWX_TEST_M4_PORT_SYNC=1",
             "-fsanitize=address,undefined",
             f"-DAIRPORT_WCL={wcl}" if wcl else "-UAIRPORT_WCL",
         ]

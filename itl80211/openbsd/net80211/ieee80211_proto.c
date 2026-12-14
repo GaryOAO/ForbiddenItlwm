@@ -1592,6 +1592,11 @@ ieee80211_auth_open(struct ieee80211com *ic, const struct ieee80211_frame *wh,
 			/* XXX not here! */
 			ic->ic_bss->ni_flags &= ~IEEE80211_NODE_TXRXPROT;
 			ic->ic_bss->ni_port_valid = 0;
+			ic->ic_bss->ni_m4_gen = 0;
+			ic->ic_bss->ni_m4_acked = 0;
+			ic->ic_bss->ni_m4_wait_ticks = 0;
+			ic->ic_bss->ni_group_msg2_pending = 0;
+			ic->ic_bss->ni_tx_key_pending_mask = 0;
 			ic->ic_bss->ni_replaycnt_ok = 0;
 			(*ic->ic_delete_key)(ic, ic->ic_bss,
 			    &ic->ic_bss->ni_pairwise_key);
@@ -1797,6 +1802,12 @@ justcleanup:
 			break;
 		}
 		ni->ni_rsn_supp_state = RSNA_SUPP_INITIALIZE;
+		ni->ni_port_valid = 0;
+		ni->ni_m4_gen = 0;
+		ni->ni_m4_acked = 0;
+		ni->ni_m4_wait_ticks = 0;
+		ni->ni_group_msg2_pending = 0;
+		ni->ni_tx_key_pending_mask = 0;
 		ni->ni_assoc_fail = 0;
 		if (ic->ic_flags & IEEE80211_F_RSNON)
 			ieee80211_crypto_clear_groupkeys(ic);
@@ -1811,6 +1822,12 @@ justcleanup:
 		ni->ni_associd = 0;
 		ni->ni_rstamp = 0;
 		ni->ni_rsn_supp_state = RSNA_SUPP_INITIALIZE;
+		ni->ni_port_valid = 0;
+		ni->ni_m4_gen = 0;
+		ni->ni_m4_acked = 0;
+		ni->ni_m4_wait_ticks = 0;
+		ni->ni_group_msg2_pending = 0;
+		ni->ni_tx_key_pending_mask = 0;
 		if (ic->ic_flags & IEEE80211_F_RSNON)
 			ieee80211_crypto_clear_groupkeys(ic);
 		switch (ostate) {

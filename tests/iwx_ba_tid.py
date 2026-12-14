@@ -35,10 +35,13 @@ assert "wr_idx >= ring->ring_count" not in tvqm_enable_fn, "P0 guardrail violate
 assert "sc->txq[fwqid].qid != IWX_INVALID_QUEUE" in tvqm_enable_fn, "P0 guardrail violated: iwx_tvqm_enable_txq must refuse non-free queue"
 
 tvqm_alloc_fn = extract_fn("int ItlIwx::\niwx_tvqm_alloc_txq(")
+tvqm_enable_raw_fn = extract_fn("int ItlIwx::\niwx_tvqm_enable_txq(")
 disable_txq_fn = extract_fn("void ItlIwx::\niwx_tvqm_disable_txq(")
+ba_lock_retry_fn = extract_fn("void ItlIwx::\niwx_ba_lock_retry_timeout(")
 ba_task_fn = extract_fn("void ItlIwx::\niwx_ba_task(")
 ampdu_stop_fn = extract_fn("void ItlIwx::\niwx_ampdu_tx_stop(")
 add_sta_fn = extract_fn("int ItlIwx::\niwx_add_sta_cmd(")
+rm_sta_fn = extract_fn("int ItlIwx::\niwx_rm_sta(")
 flush_fn = extract_fn("int ItlIwx::\niwx_flush_sta_tids(")
 
 stop_fn = extract_fn("void ItlIwx::\niwx_stop(")
@@ -51,7 +54,7 @@ ssn_marker = "memcpy(&ssn, &tx_resp->status + tx_resp->frame_count, sizeof(ssn))
 ssn_start = rx_tx_fn.index(ssn_marker)
 ssn_end = rx_tx_fn.index("idx = IWX_AGG_SSN_TO_TXQ_IDX", ssn_start)
 ssn_block = rx_tx_fn[ssn_start:ssn_end]
-assert "IWX_DEVICE_FAMILY_AX210" in ssn_block and "0xffff" in ssn_block and "0xfff" in ssn_block
+assert "IWX_DEVICE_FAMILY_22000" in ssn_block and "0xffff" in ssn_block and "0xfff" in ssn_block
 
 program = r"""
 #include <algorithm>
@@ -74,9 +77,16 @@ constexpr IOReturn kIOReturnSuccess = 0;
 
 #define htole16(x) static_cast<uint16_t>(x)
 #define htole32(x) static_cast<uint32_t>(x)
+#define htole64(x) static_cast<uint64_t>(x)
 #define le16toh(x) static_cast<uint16_t>(x)
 #define le32toh(x) static_cast<uint32_t>(x)
 #define nitems(a) (sizeof(a) / sizeof((a)[0]))
+#define ARRAY_SIZE(a) nitems(a)
+#define IWX_FIRST_TB_SIZE_ALIGN 64
+#define MCLBYTES 2048
+#define IWX_TFH_NUM_TBS 20
+#define BUS_DMA_NOWAIT 1
+#define IWX_TFD_QUEUE_CB_SIZE(x) (x)
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define container_of(ptr, type, member) reinterpret_cast<type *>(reinterpret_cast<char *>(ptr) - offsetof(type, member))
 #define XYLog(...) ((void)0)
@@ -109,6 +119,15 @@ enum {
     IWX_DEVICE_FAMILY_AX210 = 2,
     IWX_TFD_QUEUE_SIZE_MAX_GEN3 = 65536,
     IWX_DEFAULT_QUEUE_SIZE = 256,
+    IWX_MIN_256_BA_QUEUE_SIZE_GEN3 = 256,
+    IWX_TX_QUEUE_CFG_ENABLE_QUEUE = 1 << 1,
+    IWX_DQA_CMD_QUEUE = 0,
+    IWX_DQA_AUX_QUEUE = 1,
+    IWX_QID_MGMT = 2,
+    IWX_FW_CMD_VER_UNKNOWN = 0xff,
+    IWX_LONG_GROUP = 1,
+    kAwdlCh6TxStaId = 9,
+    kAwdlBaStationId = 3,
     IWX_FLAG_STA_ACTIVE = 0x20,
     IWX_FLAG_HW_ERR = 0x80,
     IWX_FLAG_SHUTDOWN = 0x100,
@@ -172,6 +191,57 @@ enum iwx_txq_owner_state {
 static uint8_t etheranyaddr[6] = {};
 static int splnet() { return 0; }
 static void splx(int) {}
+using CTimeout = void;
+using bus_dma_tag_t = void *;
+using bus_addr_t = uint64_t;
+struct iwx_dma_info { void *vaddr = nullptr; bus_addr_t paddr = 0; size_t size = 0; };
+struct iwx_tfh_tfd {};
+struct iwx_gen3_bc_tbl {};
+struct iwx_agn_scd_bc_tbl {};
+struct iwx_device_cmd { uint8_t raw[64]; };
+struct iwx_tx_data {
+    uint64_t cmd_paddr = 0;
+    void *map = nullptr;
+};
+static int bus_dmamap_create(bus_dma_tag_t, int, int, int, int, int, void **) { return 0; }
+static std::vector<std::string> events;
+static void timeout_del(CTimeout **) {}
+static void timeout_add_msec(CTimeout **, int ms) {
+    events.push_back("timeout-add:ba:" + std::to_string(ms));
+    events.push_back("add-task:ba");
+}
+static void ieee80211_delba_request(struct ieee80211com *, struct ieee80211_node *, int, int, int) {}
+static bool awdlBaStationAdded = false;
+static int awdlBaGeneration = 0;
+static size_t awdlBaResponseLength = 0;
+static bool awdlBaPeerAccepted = false;
+static bool awdlBaFilterOff = false;
+enum { kBaTxOff = 0 };
+static int awdlBaTxState = kBaTxOff;
+static int awdlBaTxQueue = -1;
+static uint64_t awdlBaTxLastAskUS = 0;
+static int awdlBaTxAsks = 0;
+static uint64_t awdlBaTxRestUntilUS = 0;
+static uint32_t awdlBaTxToken = 0;
+namespace ItlAWDL {
+    struct BaFilterState {};
+    static bool isPeerStation(unsigned) { return false; }
+}
+static ItlAWDL::BaFilterState awdlBaFilter;
+struct CoexBaQueueOwner {
+    int generation = 0;
+    const void *listener = nullptr;
+    const void *peer = nullptr;
+    int slot = 0;
+};
+static bool awdlCoexBaQueueCurrent(int, const void *, const void *, int) { return true; }
+static bool awdlCoexTx = false;
+static int awdlCoexQueueAssigned = -1;
+static uint32_t awdlCoexQueueWritePointer = 0;
+static const char *awdlCoexQueueStage = nullptr;
+static void awdlLog(...) {}
+struct iwx_rm_sta_cmd { uint8_t sta_id; };
+enum { IWX_REMOVE_STA = 0x19 };
 
 struct task {};
 struct taskq {};
@@ -231,6 +301,17 @@ struct iwx_tx_ring {
     int queued = 0;
     int cur = 0;
     int tail = 0;
+    struct iwx_dma_info desc_dma = {};
+    struct iwx_tfh_tfd *desc = nullptr;
+    struct iwx_dma_info bc_tbl = {};
+    struct iwx_dma_info cmd_dma = {};
+    struct iwx_device_cmd *cmd = nullptr;
+    struct iwx_dma_info data_dma = {};
+    struct iwx_tx_data *data = nullptr;
+    int tid = 0;
+};
+struct iwx_diag_stats {
+    uint16_t sta_tid_ba_mask = 0;
 };
 struct iwx_tid_data {
     uint16_t seq_number = 0;
@@ -242,6 +323,8 @@ struct iwx_ba_task_data {
     uint32_t start_tidmask = 0;
     uint32_t stop_tidmask = 0;
     uint16_t stop_qid[IWX_MAX_TID_COUNT] = {};
+    uint8_t lock_retries = 0;
+    CTimeout *lock_retry_to = nullptr;
 };
 struct QFull {
     uint32_t mask = 0;
@@ -261,9 +344,16 @@ struct iwx_add_sta_cmd {
     uint32_t station_flags_msk;
 };
 struct iwx_tx_queue_cfg_cmd {
+    uint16_t flags;
     uint8_t sta_id;
     uint8_t tid;
-    uint16_t flags;
+    uint32_t cb_size;
+    uint64_t byte_cnt_addr;
+    uint64_t tfdq_addr;
+    uint32_t read_ptr_addr;
+    uint32_t write_ptr_addr;
+    uint32_t ssn;
+    uint8_t size;
 };
 struct iwx_tx_queue_cfg_rsp { uint16_t queue_number; uint16_t flags; uint16_t write_pointer; uint16_t reserved; };
 struct iwx_tx_path_flush_cmd {
@@ -323,6 +413,9 @@ struct iwx_softc {
     struct iwx_ba_task_data ba_tx;
     struct iwx_tid_data sc_tid_data[IWX_MAX_TID_COUNT + 1];
     struct iwx_tx_ring txq[IWX_MAX_TVQM_QUEUES];
+    struct iwx_tx_ring sc_tvqm_ring;
+    bus_dma_tag_t sc_dmat = nullptr;
+    int first_data_qid = 1;
     QFull qfullmsk;
     int sc_generation = 1;
     int sc_flags = IWX_FLAG_STA_ACTIVE;
@@ -335,9 +428,10 @@ struct iwx_softc {
     int8_t sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES] = {};
     int sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES] = {};
     int sc_sf_state = IWX_SF_UNINIT;
+    int sc_rx_ba_sessions = 0;
+    struct iwx_diag_stats sc_diag;
 };
 
-static std::vector<std::string> events;
 static std::vector<iwx_add_sta_cmd> add_sta_history;
 static int alloc_ret_qid = 3;
 static int add_sta_err = 0;
@@ -358,6 +452,10 @@ static bool bump_gen_in_flush = false;
 static bool bump_gen_in_disable = false;
 static bool set_hw_err_in_flush = false;
 static bool set_hw_err_in_disable = false;
+static bool use_real_enable_txq = false;
+static int enable_fw_qid = 3;
+static int rm_sta_cmd_err = 0;
+static int rm_sta_flush_err = 0;
 static bool drop_sta_active_in_add_sta = false;
 
 static void ieee80211_addba_resp_accept(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t tid) {
@@ -395,6 +493,21 @@ public:
     }
     void iwx_nic_unlock(struct iwx_softc *sc) { assert(sc->sc_nic_locks > 0); sc->sc_nic_locks--; }
     void iwx_add_task(struct iwx_softc *, struct taskq *, struct task *) { events.push_back("add-task:ba"); }
+    void iwx_tx_ring_init(struct iwx_softc *, struct iwx_tx_ring *r, int sz) {
+        r->ring_count = sz ? sz : 256;
+        r->data = static_cast<iwx_tx_data *>(std::calloc(size_t(r->ring_count), sizeof(iwx_tx_data)));
+    }
+    int iwx_dma_contig_alloc(bus_dma_tag_t, struct iwx_dma_info *d, size_t sz, int) {
+        d->vaddr = std::calloc(1, sz ? sz : 64);
+        d->paddr = 0x1000;
+        d->size = sz;
+        return d->vaddr ? 0 : ENOMEM;
+    }
+    uint8_t iwx_lookup_cmd_ver(struct iwx_softc *, int, int) { return 12; }
+    int iwx_send_cmd_pdu(struct iwx_softc *, uint32_t, uint32_t, uint16_t, const void *) { return 0; }
+    int iwx_flush_sta(struct iwx_softc *, struct iwx_node *) { return rm_sta_flush_err; }
+    int iwx_rm_sta_cmd(struct iwx_softc *, struct iwx_node *) { return rm_sta_cmd_err; }
+    void iwx_clear_sta_keys(struct iwx_softc *, struct iwx_node *) { events.push_back("clear-sta-keys"); }
     int iwx_sta_rx_agg(struct iwx_softc *, struct ieee80211_node *, uint8_t, uint16_t, uint16_t, int, int) { return 0; }
     int iwx_mimo_enabled(struct iwx_softc *) { return 0; }
     void iwx_reset_tx_ring(struct iwx_softc *, struct iwx_tx_ring *r) {
@@ -404,6 +517,11 @@ public:
     void iwx_clear_oactive(struct iwx_softc *, struct iwx_tx_ring *) { events.push_back("clear-oactive"); }
     void iwx_free_tx_ring(struct iwx_softc *, struct iwx_tx_ring *r) {
         events.push_back("ring-free:" + std::to_string(r->qid));
+        std::free(r->desc_dma.vaddr); r->desc_dma.vaddr = nullptr;
+        std::free(r->bc_tbl.vaddr); r->bc_tbl.vaddr = nullptr;
+        std::free(r->cmd_dma.vaddr); r->cmd_dma.vaddr = nullptr;
+        std::free(r->data_dma.vaddr); r->data_dma.vaddr = nullptr;
+        std::free(r->data); r->data = nullptr;
         r->qid = IWX_INVALID_QUEUE; r->ring_count = 0;
     }
     size_t iwx_rx_packet_payload_len(struct iwx_rx_packet *pkt) {
@@ -419,7 +537,10 @@ public:
         events.push_back("advance:" + std::to_string(ring->qid) + ":" + std::to_string(idx));
         ring->tail = idx;
     }
-    int iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int, int) {
+    int iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size,
+                            int stationId = IWX_STATION_ID, const CoexBaQueueOwner *owner = nullptr) {
+        if (use_real_enable_txq)
+            return iwx_tvqm_enable_txq_real(sc, tid, ssn, size, stationId, owner);
         events.push_back("tvqm-alloc:" + std::to_string(tid));
         if (bump_gen_in_alloc) { sc->sc_generation++; return -ENXIO; }
         if (alloc_ret_qid < 0) return alloc_ret_qid;
@@ -430,6 +551,7 @@ public:
         sc->txq[alloc_ret_qid].cur = 17;
         return alloc_ret_qid;
     }
+    int iwx_tvqm_enable_txq_real(struct iwx_softc *, int, int, uint32_t, int = IWX_STATION_ID, const CoexBaQueueOwner * = nullptr);
     int iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *h) {
         if (h->id == IWX_TXPATH_FLUSH) {
             const auto *f = static_cast<const iwx_tx_path_flush_cmd *>(h->data[0]);
@@ -456,6 +578,16 @@ public:
         }
         if (h->id == IWX_SCD_QUEUE_CFG) {
             const auto *c = static_cast<const iwx_tx_queue_cfg_cmd *>(h->data[0]);
+            if (c->flags & IWX_TX_QUEUE_CFG_ENABLE_QUEUE) {
+                events.push_back("scd-enable:" + std::to_string(c->tid));
+                auto *pkt = static_cast<iwx_rx_packet *>(std::calloc(1, sizeof(iwx_rx_packet)));
+                pkt->payload_len = sizeof(iwx_tx_queue_cfg_rsp);
+                auto *rsp = reinterpret_cast<iwx_tx_queue_cfg_rsp *>(pkt->data);
+                rsp->queue_number = htole16(uint16_t(enable_fw_qid));
+                rsp->write_pointer = htole16(17);
+                h->resp_pkt = pkt;
+                return 0;
+            }
             events.push_back("scd-disable:" + std::to_string(c->tid) + ":flags=" + std::to_string(c->flags));
             if (bump_gen_in_disable) sc->sc_generation++;
             if (set_hw_err_in_disable) sc->sc_flags |= IWX_FLAG_HW_ERR;
@@ -487,9 +619,11 @@ public:
     int iwx_flush_sta_tids(struct iwx_softc *, int, uint16_t);
     int iwx_tvqm_alloc_txq(struct iwx_softc *, int, int);
     void iwx_tvqm_disable_txq(struct iwx_softc *, int, int, int);
+    static void iwx_ba_lock_retry_timeout(void *);
     static void iwx_ba_task(void *);
     static void iwx_ampdu_tx_stop(struct ieee80211com *, struct ieee80211_node *, uint8_t);
     int iwx_add_sta_cmd(struct iwx_softc *, struct iwx_node *, int);
+    int iwx_rm_sta(struct iwx_softc *, struct iwx_node *);
 
     void reset_in_stop(struct iwx_softc *sc) {
         int i;
@@ -499,10 +633,13 @@ public:
 
 // FLUSH_FN
 // ALLOC_TXQ_FN
+// ENABLE_TXQ_FN
 // DISABLE_TXQ_FN
+// BA_LOCK_RETRY_FN
 // BA_TASK_FN
 // AMPDU_STOP_FN
 // ADD_STA_FN
+// RM_STA_FN
 
 static uint32_t eval_ssn(int device_family, uint32_t raw_ssn) {
     struct { int sc_device_family; } s = { device_family }, *sc = &s;
@@ -828,23 +965,117 @@ int main() {
     assert(drv.com.sc_nic_locks == 0);
     assert(idxOf("addba-refuse:4") > 0);
 
-    // 8. AX210 SSN mask keeps 0xffff, pre-AX210 masks 0xfff.
+    // 8. Gen2/22000+ SSN mask keeps 0xffff, pre-22000 masks 0xfff (P2-14).
     assert(eval_ssn(IWX_DEVICE_FAMILY_AX210, 0x12345) == 0x2345);
     assert(eval_ssn(IWX_DEVICE_FAMILY_AX210, 0xfedc) == 0xfedc);
-    assert(eval_ssn(IWX_DEVICE_FAMILY_22000, 0xfedc) == 0xedc);
+    assert(eval_ssn(IWX_DEVICE_FAMILY_22000, 0xfedc) == 0xfedc);
+    assert(eval_ssn(IWX_DEVICE_FAMILY_22000 - 1, 0xfedc) == 0xedc);
 
-    std::puts("Station tid_disable_tx BA lifecycle, DMA ownership/quarantine (7 modes x 8 TIDs), AX210 SSN mask, and P0 guardrails: passed");
+    // 9. P1-1: Production iwx_rm_sta releases ACTIVE/STOP_PENDING/FLUSHING/DISABLING/RELEASED queues
+    //    while preserving QUARANTINED; subsequent iwx_tvqm_alloc_txq via real iwx_tvqm_enable_txq succeeds.
+    initTest(drv, node);
+    use_real_enable_txq = true;
+    enable_fw_qid = 3;
+    startTid(drv, node, 0, 3);
+    drv.com.sc_tvqm_q_state[4] = IWX_TXQ_STOP_PENDING; drv.com.txq[4].qid = 4; drv.com.txq[4].ring_count = 256;
+    drv.com.sc_tvqm_q_state[5] = IWX_TXQ_FLUSHING;     drv.com.txq[5].qid = 5; drv.com.txq[5].ring_count = 256;
+    drv.com.sc_tvqm_q_state[6] = IWX_TXQ_DISABLING;    drv.com.txq[6].qid = 6; drv.com.txq[6].ring_count = 256;
+    drv.com.sc_tvqm_q_state[7] = IWX_TXQ_RELEASED;     drv.com.txq[7].qid = 7; drv.com.txq[7].ring_count = 256;
+    drv.com.sc_tvqm_q_state[8] = IWX_TXQ_QUARANTINED;  drv.com.txq[8].qid = 8; drv.com.txq[8].ring_count = 256;
+    events.clear();
+    assert(drv.iwx_rm_sta(&drv.com, &node) == 0);
+    for (int qi = 3; qi <= 7; ++qi) {
+        assert(drv.com.sc_tvqm_q_state[qi] == IWX_TXQ_FREE);
+        assert(drv.com.sc_tvqm_q_tid[qi] == -1);
+        assert(drv.com.txq[qi].qid == IWX_INVALID_QUEUE);
+    }
+    assert(drv.com.sc_tvqm_q_state[8] == IWX_TXQ_QUARANTINED);
+    assert(drv.com.txq[8].qid == 8);
+    assert(drv.com.sc_diag.sta_tid_ba_mask == 0);
+    // Reconnect and re-enable qid 3 via production iwx_tvqm_enable_txq
+    drv.com.sc_generation++;
+    drv.com.sc_flags |= IWX_FLAG_STA_ACTIVE;
+    int re_qid = drv.iwx_tvqm_alloc_txq(&drv.com, 0, 17);
+    assert(re_qid == 3);
+    assert(drv.com.sc_tvqm_q_state[3] == IWX_TXQ_ACTIVE);
+    assert(drv.com.txq[3].qid == 3);
+
+    // 10. P2-6: iwx_tvqm_enable_txq checks sc_tvqm_q_state[fwqid] != FREE BEFORE overwriting txq[fwqid]
+    initTest(drv, node);
+    use_real_enable_txq = true;
+    enable_fw_qid = 4;
+    drv.com.sc_tvqm_q_state[4] = IWX_TXQ_QUARANTINED;
+    drv.com.txq[4].qid = 4;
+    drv.com.txq[4].ring_count = 256;
+    events.clear();
+    assert(drv.iwx_tvqm_enable_txq(&drv.com, 2, 0, 256) == -EBUSY);
+    assert(drv.com.sc_tvqm_q_state[4] == IWX_TXQ_QUARANTINED);
+    assert(drv.com.txq[4].qid == 4);
+    assert(hasEvent("flush:0:0x0004"));
+    use_real_enable_txq = false;
+
+    // 11. P2-7: iwx_ba_task bounded nic_lock retry (5 retries -> quarantine + clear stop_tidmask)
+    initTest(drv, node);
+    startTid(drv, node, 1, 4);
+    ItlIwx::iwx_ampdu_tx_stop(&drv.com.sc_ic, &node.in_ni, 1);
+    assert(drv.com.sc_diag.sta_tid_ba_mask == 0);
+    nic_lock_ok = false;
+    for (int retry = 0; retry < 5; ++retry) {
+        events.clear();
+        ItlIwx::iwx_ba_task(&drv.com);
+        assert(hasEvent("timeout-add:ba:20"));
+        assert(drv.com.ba_tx.stop_tidmask == (1U << 1));
+        ItlIwx::iwx_ba_lock_retry_timeout(&drv.com);
+        assert(hasEvent("add-task:ba"));
+    }
+    events.clear();
+    ItlIwx::iwx_ba_task(&drv.com);
+    assert(!hasEvent("timeout-add:ba:20"));
+    assert(drv.com.ba_tx.stop_tidmask == 0);
+    assert(drv.com.sc_tvqm_q_state[4] == IWX_TXQ_QUARANTINED);
+    assert(drv.com.ba_tx.lock_retries == 0);
+
+    // 12. P2-12: sc_diag.sta_tid_ba_mask updated on BA start and stop
+    initTest(drv, node);
+    startTid(drv, node, 3, 5);
+    assert(drv.com.sc_diag.sta_tid_ba_mask == (1U << 3));
+    ItlIwx::iwx_ampdu_tx_stop(&drv.com.sc_ic, &node.in_ni, 3);
+    assert(drv.com.sc_diag.sta_tid_ba_mask == 0);
+
+    // 13. P2-13: iwx_add_sta_cmd must NOT set IWX_FLAG_STA_ACTIVE when err != 0 or status != SUCCESS
+    initTest(drv, node);
+    drv.com.sc_flags = 0;
+    add_sta_err = ETIMEDOUT;
+    assert(drv.iwx_add_sta_cmd(&drv.com, &node, 0) == ETIMEDOUT);
+    assert((drv.com.sc_flags & IWX_FLAG_STA_ACTIVE) == 0);
+    add_sta_err = 0;
+    add_sta_status = 0x04;
+    assert(drv.iwx_add_sta_cmd(&drv.com, &node, 0) == EIO);
+    assert((drv.com.sc_flags & IWX_FLAG_STA_ACTIVE) == 0);
+    add_sta_status = IWX_ADD_STA_SUCCESS;
+    assert(drv.iwx_add_sta_cmd(&drv.com, &node, 0) == 0);
+    assert((drv.com.sc_flags & IWX_FLAG_STA_ACTIVE) != 0);
+
+    std::puts("Station tid_disable_tx BA lifecycle, DMA ownership/quarantine (7 modes x 8 TIDs), P1-1 reconnect, P2-6/7/12/13/14, and P0 guardrails: passed");
     return 0;
 }
 """
 
+tvqm_enable_fn = tvqm_enable_raw_fn.replace(
+    "int ItlIwx::\niwx_tvqm_enable_txq(",
+    "int ItlIwx::\niwx_tvqm_enable_txq_real(",
+)
+
 program = (
     program.replace("// FLUSH_FN", flush_fn)
     .replace("// ALLOC_TXQ_FN", tvqm_alloc_fn)
+    .replace("// ENABLE_TXQ_FN", tvqm_enable_fn)
     .replace("// DISABLE_TXQ_FN", disable_txq_fn)
+    .replace("// BA_LOCK_RETRY_FN", ba_lock_retry_fn)
     .replace("// BA_TASK_FN", ba_task_fn)
     .replace("// AMPDU_STOP_FN", ampdu_stop_fn)
     .replace("// ADD_STA_FN", add_sta_fn)
+    .replace("// RM_STA_FN", rm_sta_fn)
     .replace("// STOP_RECLAIM_BLOCK", stop_reclaim_block)
     .replace("// SSN_BLOCK", ssn_block)
 )
@@ -854,7 +1085,7 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-ba-tid-") as directory:
     src.write_text(program)
     out = Path(directory) / "test"
     subprocess.run(
-        ["xcrun", "clang++", "-std=c++14", "-fsanitize=address,undefined", str(src), "-o", str(out)],
+        ["xcrun", "clang++", "-std=c++14", "-DIWX_TEST_BA_EXTENDED=1", "-fsanitize=address,undefined", str(src), "-o", str(out)],
         check=True,
     )
     subprocess.run([str(out)], check=True)

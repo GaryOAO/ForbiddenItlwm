@@ -734,7 +734,8 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
             ++ni->ni_key_count == 2)
 #endif
         {
-            if ((ic->ic_caps & IEEE80211_C_TX_M4_ACK_WAIT) && !ni->ni_m4_acked)
+            if ((ic->ic_caps & IEEE80211_C_TX_M4_ACK_WAIT) &&
+                ni->ni_m4_gen != 0 && !ni->ni_m4_acked)
                 deferlink = 1;
             if (deferlink == 0 && ni->ni_tx_key_pending_mask == 0) {
                 const int was_valid = ni->ni_port_valid;

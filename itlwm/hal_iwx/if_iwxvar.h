@@ -605,6 +605,8 @@ struct iwx_ba_task_data {
     uint32_t        start_tidmask;
     uint32_t        stop_tidmask;
     uint16_t        stop_qid[IWX_MAX_TID_COUNT];
+    uint8_t         lock_retries;
+    CTimeout        *lock_retry_to;
 };
 
 struct iwx_setkey_item {
@@ -623,6 +625,7 @@ struct iwx_diag_stats {
     uint64_t tx_unknown_status;
     uint64_t ba_notif_ok;
     uint64_t ba_notif_fail;
+    uint16_t sta_tid_ba_mask;
     uint32_t key_submitted;
     uint32_t key_confirmed;
     uint32_t key_failed;
