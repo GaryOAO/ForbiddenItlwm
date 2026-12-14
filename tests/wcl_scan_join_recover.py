@@ -1,0 +1,945 @@
+#!/usr/bin/env python3
+"""Exercise production WCL scan preemption, targeted join scan, abort sleep race, and recovery.
+
+Extracts real production functions from ForbiddenItlwm/WCL/WCL.cpp and itlwm/hal_iwx/ItlIwx.cpp
+and runs them under ASan/UBSan in both AIRPORT_WCL and non-WCL builds.
+"""
+from pathlib import Path
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+wcl_src = (root / "ForbiddenItlwm/WCL/WCL.cpp").read_text()
+iwx_src = (root / "itlwm/hal_iwx/ItlIwx.cpp").read_text()
+
+
+def extract_fn(text: str, signature: str) -> str:
+    start = text.index(signature)
+    brace = text.index("{", start)
+    depth = 1
+    i = brace + 1
+    while depth:
+        depth += (text[i] == "{") - (text[i] == "}")
+        i += 1
+    return text[start:i]
+
+
+wcl_fns = "\n\n".join([
+    extract_fn(wcl_src, "IOReturn AirportItlwmSkywalkInterface::startWCLScan("),
+    extract_fn(wcl_src, "void AirportItlwmSkywalkInterface::finishWCLScan("),
+    extract_fn(wcl_src, "IOReturn AirportItlwmSkywalkInterface::startWCLJoin("),
+    extract_fn(wcl_src, "void AirportItlwmSkywalkInterface::finishWCLJoin("),
+    extract_fn(wcl_src, "IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork("),
+    extract_fn(wcl_src, "IOReturn AirportItlwmSkywalkInterface::abortWCLJoin("),
+    extract_fn(wcl_src, "void AirportItlwmSkywalkInterface::resetWCLAssociation("),
+])
+
+scan_done_start = wcl_src.index("case IEEE80211_EVT_SCAN_DONE:")
+scan_done_end = wcl_src.index("case IEEE80211_EVT_STA_ASSOC_DONE:", scan_done_start)
+scan_done_case = wcl_src[scan_done_start:scan_done_end]
+
+iwx_fns = "\n\n".join([
+    extract_fn(iwx_src, "uint8_t ItlIwx::\niwx_umac_scan_fill_channels("),
+    extract_fn(iwx_src, "int ItlIwx::\niwx_umac_scan_abort("),
+    extract_fn(iwx_src, "int ItlIwx::\niwx_scan_abort("),
+    extract_fn(iwx_src, "void ItlIwx::\niwx_newstate_task("),
+    extract_fn(iwx_src, "void ItlIwx::\niwx_endscan("),
+    extract_fn(iwx_src, "void ItlIwx::\niwx_stop("),
+])
+
+program = r"""
+#include <WCL.hpp>
+#include <cassert>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+using u_int = unsigned int;
+using u_int8_t = uint8_t;
+using u_int16_t = uint16_t;
+using u_int32_t = uint32_t;
+using u_char = unsigned char;
+using OSObject = void;
+using IOReturn = int;
+using ifnet_t = struct _ifnet *;
+
+constexpr IOReturn kIOReturnSuccess = 0;
+constexpr IOReturn kIOReturnError = -1;
+constexpr IOReturn kIOReturnBusy = -2;
+constexpr IOReturn kIOReturnUnsupported = -3;
+constexpr IOReturn kIOReturnBadArgument = -4;
+constexpr IOReturn kIOReturnNotReady = -5;
+constexpr IOReturn kIOReturnNoMemory = -6;
+constexpr IOReturn kIOReturnAborted = -7;
+constexpr IOReturn kIOReturnTimeout = -8;
+constexpr IOReturn kIOReturnOffline = -9;
+
+#define XYLog(...) ((void)0)
+#define DEVNAME(sc) "iwx0"
+#define KASSERT(cond, msg) assert(cond)
+#define nitems(a) (sizeof(a) / sizeof((a)[0]))
+#ifndef howmany
+#define howmany(x, y) (((x) + ((y) - 1)) / (y))
+#endif
+#ifndef NBBY
+#define NBBY 8
+#endif
+#define IEEE80211_ADDR_COPY(dst, src) memcpy((dst), (src), 6)
+#define setbit(a, i) ((a)[(i) / NBBY] |= (1U << ((i) % NBBY)))
+#define clrbit(a, i) ((a)[(i) / NBBY] &= ~(1U << ((i) % NBBY)))
+#define isset(a, i) (((a)[(i) / NBBY] & (1U << ((i) % NBBY))) != 0)
+#define isclr(a, i) (!isset((a), (i)))
+#define htole16(x) static_cast<uint16_t>(x)
+#define htole32(x) static_cast<uint32_t>(x)
+#define le32toh(x) static_cast<uint32_t>(x)
+#define explicit_bzero(p, n) memset((p), 0, (n))
+#define bzero(p, n) memset((p), 0, (n))
+#define container_of(ptr, type, member) reinterpret_cast<type *>(reinterpret_cast<char *>(ptr) - offsetof(type, member))
+#define splassert(x) ((void)0)
+
+static int splnet() { return 0; }
+static void splx(int) {}
+
+enum ieee80211_state {
+    IEEE80211_S_INIT = 0,
+    IEEE80211_S_SCAN = 1,
+    IEEE80211_S_AUTH = 2,
+    IEEE80211_S_ASSOC = 3,
+    IEEE80211_S_RUN = 4,
+};
+
+enum {
+    IEEE80211_CHAN_MAX = 255,
+    IEEE80211_CHAN_2GHZ = 0x0001,
+    IEEE80211_CHAN_5GHZ = 0x0002,
+    IEEE80211_CHAN_PASSIVE = 0x0004,
+    IEEE80211_CHAN_DFS = 0x0008,
+    IEEE80211_CHAN_WIDTH_20_NOHT = 20,
+    IEEE80211_F_ASCAN = 1 << 0,
+    IEEE80211_F_BGSCAN = 1 << 1,
+    IEEE80211_F_AUTO_JOIN = 1 << 2,
+    IEEE80211_F_PSK = 1 << 3,
+    IEEE80211_F_DESBSSID = 1 << 4,
+    IEEE80211_WPA_PROTO_WPA1 = 1 << 0,
+    IEEE80211_WPA_PROTO_WPA2 = 1 << 1,
+    IEEE80211_WPA_AKM_PSK = 1 << 0,
+    IEEE80211_WPA_AKM_8021X = 1 << 1,
+    IEEE80211_WPA_AKM_SHA256_PSK = 1 << 2,
+    IEEE80211_WPA_AKM_SHA256_8021X = 1 << 3,
+    IEEE80211_WPA_AKM_SAE = 1 << 4,
+    IEEE80211_WPA_CIPHER_TKIP = 1 << 0,
+    IEEE80211_WPA_CIPHER_CCMP = 1 << 1,
+    IEEE80211_AKM_8021X = 1,
+    IEEE80211_AKM_SHA256_8021X = 2,
+    IEEE80211_PMK_LEN = 32,
+    IEEE80211_ELEMID_RSN = 48,
+    IEEE80211_NWKEY_WEP = 1,
+    IEEE80211_FC0_SUBTYPE_DEAUTH = 0xc0,
+    IEEE80211_REASON_AUTH_LEAVE = 3,
+    IEEE80211_EVT_SCAN_DONE = 4,
+    IEEE80211_EVT_DRIVER_STOPPED = 5,
+    APPLE80211_AUTHTYPE_WPA = 1u << 0,
+    APPLE80211_AUTHTYPE_WPA_PSK = 1u << 1,
+    APPLE80211_AUTHTYPE_WPA2 = 1u << 2,
+    APPLE80211_AUTHTYPE_WPA2_PSK = 1u << 3,
+    APPLE80211_AUTHTYPE_SHA256_PSK = 1u << 10,
+    APPLE80211_AUTHTYPE_SHA256_8021X = 1u << 11,
+    IFF_UP = 0x1,
+    IFF_RUNNING = 0x40,
+    IWX_FLAG_SCANNING = 0x04,
+    IWX_FLAG_MAC_ACTIVE = 0x08,
+    IWX_FLAG_BINDING_ACTIVE = 0x10,
+    IWX_FLAG_STA_ACTIVE = 0x20,
+    IWX_FLAG_TE_ACTIVE = 0x40,
+    IWX_FLAG_HW_ERR = 0x80,
+    IWX_FLAG_SHUTDOWN = 0x100,
+    IWX_FLAG_BGSCAN = 0x200,
+    IWX_FLAG_TXFLUSH = 0x400,
+    IWX_LONG_GROUP = 0x1,
+    IWX_SCAN_ABORT_UMAC = 0x0f,
+    IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER = 1,
+    IWX_PHY_BAND_24 = 0,
+    IWX_PHY_BAND_5 = 1,
+    IWX_MAX_TID_COUNT = 8,
+    IWX_MAX_BAID = 32,
+    IWX_INVALID_QUEUE = 0xffff,
+};
+
+#define IWX_WIDE_ID(g, c) (((g) << 8) | (c))
+#define IEEE80211_IS_CHAN_2GHZ(c) (((c)->ic_flags & IEEE80211_CHAN_2GHZ) != 0)
+#define IEEE80211_SEND_MGMT(ic, ni, sub, reason) ((void)0)
+#define IC2IFP(ic) (&(ic)->ic_if)
+
+static uint8_t etheranyaddr[6] = {};
+struct task { const char *name = "t"; };
+struct taskq {};
+static taskq g_systq;
+static taskq *systq = &g_systq;
+static void task_del(taskq *, task *) {}
+static void task_add(taskq *, task *) {}
+
+struct ieee80211_channel {
+    uint16_t ic_freq = 0;
+    uint32_t ic_flags = 0;
+};
+struct ieee80211_node {
+    uint8_t ni_bssid[6] = {};
+    uint8_t ni_chw = IEEE80211_CHAN_WIDTH_20_NOHT;
+};
+struct iwx_node {
+    struct ieee80211_node in_ni;
+    void *in_phyctxt = nullptr;
+    uint8_t in_macaddr[6] = {};
+};
+struct _ifnet {
+    void *if_softc = nullptr;
+    unsigned if_flags = IFF_UP | IFF_RUNNING;
+    int if_timer = 0;
+    int if_snd = 0;
+};
+struct ieee80211_wpaparams {
+    int i_enabled;
+    int i_protos;
+    int i_akms;
+    int i_ciphers;
+    int i_groupcipher;
+};
+struct ieee80211_nwkey {
+    int i_wepon;
+    int i_defkid;
+    struct { int i_keylen; uint8_t *i_keydat; } i_key[4];
+};
+struct ieee80211com {
+    struct _ifnet ic_if;
+    void *ic_softc = nullptr;
+    enum ieee80211_state ic_state = IEEE80211_S_INIT;
+    uint32_t ic_flags = 0;
+    bool ic_wpa3 = false;
+    bool ic_sae_pt_valid = false;
+    uint8_t ic_sae_pt[32] = {};
+    uint8_t ic_psk[32] = {};
+    uint8_t ic_des_esslen = 0;
+    uint8_t ic_des_essid[32] = {};
+    uint8_t ic_des_bssid[6] = {};
+    uint16_t ic_deauth_reason = 0;
+    struct ieee80211_channel ic_channels[IEEE80211_CHAN_MAX + 1] = {};
+    u_char ic_chan_active[howmany(IEEE80211_CHAN_MAX, NBBY)] = {};
+    struct ieee80211_node *ic_bss = nullptr;
+    int (*ic_newstate)(struct ieee80211com *, enum ieee80211_state, int) = nullptr;
+    void (*ic_event_handler)(struct ieee80211com *, int, void *) = nullptr;
+#ifdef AIRPORT_WCL
+    bool ic_wcl_mac_reconfig = false;
+    bool ic_wcl_enterprise = false;
+    bool ic_wcl_join_requested = false;
+    bool ic_wcl_scan_requested = false;
+    bool ic_wcl_scan_active = false;
+    uint8_t ic_wcl_scan_ssid_length = 0;
+    uint8_t ic_wcl_scan_ssid[32] = {};
+    bool ic_wcl_scan_restricted = false;
+    uint8_t ic_wcl_scan_channels[32] = {};
+    uint32_t ic_wcl_scan_away_time_ms = 0;
+    u_int ic_wcl_scan_preempt = 0;
+    u_int ic_wcl_join_channel = 0;
+#endif
+};
+
+static unsigned ieee80211_chan2ieee(struct ieee80211com *ic, const struct ieee80211_channel *c) {
+    return static_cast<unsigned>(c - ic->ic_channels);
+}
+static unsigned ieee80211_mhz2ieee(unsigned freq, unsigned) {
+    if (freq == 2484) return 14;
+    if (freq < 2484) return (freq - 2407) / 5;
+    return (freq - 5000) / 5;
+}
+static int ieee80211_new_state(struct ieee80211com *ic, enum ieee80211_state nstate, int arg) {
+    return ic->ic_newstate(ic, nstate, arg);
+}
+
+struct iwx_scan_channel_cfg_umac {
+    uint32_t flags;
+    union {
+        struct { uint8_t channel_num; uint8_t iter_count; uint16_t iter_interval; } v1;
+        struct { uint8_t channel_num; uint8_t band; uint8_t iter_count; uint16_t iter_interval; } v2;
+    };
+};
+struct iwx_umac_scan_abort { uint32_t uid; uint32_t flags; };
+struct iwx_rxba_data { uint8_t baid = 0xff; int tid = 0; };
+
+static uint32_t awdlCoexStationTransitionNext = 0;
+static uint32_t awdlCoexStationTransitionOwner = 0;
+static int awdlCoexStationTransitionGen = -1;
+static int awdlCoexStationReadyGen = -1;
+static bool awdlCoexAdded = false;
+static int awdlCoexAddingGen = -1;
+static bool awdlCoexTxStaAdded = false;
+static int awdlCoexRemovingGen = -1;
+static int awdlCoexTxSettingUpGen = -1;
+static int awdlCoexBrokenGeneration = -1;
+static bool awdlCoexProbe = false;
+static bool awdlCoexWant = false;
+static int awdlCh6TxQueue = -1;
+static bool awdlCh6TxStaAdded = false;
+static bool awdlCh6TxSending = false;
+static uint64_t awdlCh6TxTplUS = 0;
+static int awdlCoexQueue = -1;
+static bool awdlCoexInFlight = false;
+static int awdlCoexPendingSlot = -1;
+static int awdlCoexOrphanQueue = -1;
+static int awdlCoexOrphanGen = -1;
+static int awdlBaTxQueue = -1;
+static bool awdlSchedCh6Added = false;
+static bool awdlSchedHandleAdded = false;
+static bool awdlSchedSpActive = false;
+static bool awdlSchedSpAwaitStart = false;
+static struct { int txQueue; bool added; int txState; } awdlPeers[8] = {};
+static constexpr int kCoexBaTxOff = 0;
+static void awdlCoexPublish() {}
+static void awdlPeerHoldFree(unsigned) {}
+static void itlFwNoteRestart(int) {}
+static void ifq_clr_oactive(int *) {}
+static void ifq_flush(int *) {}
+namespace ItlAWDL {
+constexpr unsigned kMaxPeerSlots = 8;
+struct ScanDiag { static constexpr unsigned kRing = 4, kLine = 64; };
+}
+
+struct iwx_softc {
+    struct ieee80211com sc_ic;
+    int (*sc_newstate)(struct ieee80211com *, enum ieee80211_state, int) = nullptr;
+    struct task init_task;
+    struct task newstate_task;
+    enum ieee80211_state ns_nstate = IEEE80211_S_INIT;
+    int ns_arg = -1;
+    struct task ba_task;
+    struct task mac_ctxt_task;
+    struct task chan_ctxt_task;
+    struct taskq *sc_nswq = nullptr;
+    struct { int refs = 1; } task_refs;
+    struct { int uc_intr = 0; } sc_uc;
+    int sc_init_complete = 0;
+    int sc_flags = 0;
+    int sc_generation = 1;
+    int sc_capa_n_scan_channels = 64;
+    uint8_t sc_ucode_api[8] = {};
+    int sc_rx_ba_sessions = 0;
+    struct { uint16_t start_tidmask = 0; uint16_t stop_tidmask = 0; uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; } ba_rx, ba_tx;
+    uint16_t sc_tid_disable_tx = 0xffff;
+    uint32_t sc_fw_key_table = 0;
+    struct { uint16_t qid = IWX_INVALID_QUEUE; } sc_tid_data[17];
+    int8_t sc_gtk_key_offsets[5] = {-1, -1, -1, -1, -1};
+    struct iwx_rxba_data sc_rxba_data[IWX_MAX_BAID];
+    int sc_tx_timer = 0;
+};
+
+struct WorkLoop { bool inGate() { return true; } };
+struct CommandGate {
+    template <typename F>
+    IOReturn runAction(F, ...) { return kIOReturnSuccess; }
+    void commandWakeup(void *) {}
+};
+
+#ifndef AIRPORT_WCL
+struct ItlNativeScan {
+    struct Request { int dummy = 0; };
+    static bool selected(const Request &, unsigned) { return true; }
+    static uint32_t ssidMask(const Request &) { return 0; }
+};
+struct NativeScanMock {
+    bool pending = false;
+    bool draining = false;
+    bool busy() const { return pending; }
+    ItlNativeScan::Request request;
+    void reset(int) { pending = false; }
+};
+#endif
+
+static int g_endscan_calls = 0;
+static int g_next_scan_calls = 0;
+static int g_scan_abort_cmd_calls = 0;
+static int g_scan_calls = 0;
+static int g_newstate_fail = 0;
+static bool g_inject_endscan_in_abort = false;
+static int g_abort_cmd_ret = 0;
+static std::vector<uint8_t> g_last_filled_channels;
+static std::vector<std::pair<enum ieee80211_state, int>> g_sc_newstate_calls;
+
+class ItlIwx {
+public:
+    struct iwx_softc com;
+    WorkLoop wl;
+    CommandGate gate;
+#ifndef AIRPORT_WCL
+    NativeScanMock nativeScan;
+    bool nativeNormalScanInFlight = false;
+    bool nativeScanSubmitting = false;
+    bool nativeDeferredState = false;
+    enum ieee80211_state nativeNextState = IEEE80211_S_INIT;
+    int nativeNextArg = -1;
+    IOReturn pollNativeScan(bool) { return kIOReturnSuccess; }
+#endif
+    WorkLoop *getMainWorkLoop() { return &wl; }
+    CommandGate *getMainCommandGate() { return &gate; }
+
+    int iwx_send_cmd_pdu(struct iwx_softc *sc, uint32_t id, uint32_t, uint16_t, const void *) {
+        if (id == IWX_WIDE_ID(IWX_LONG_GROUP, IWX_SCAN_ABORT_UMAC)) {
+            ++g_scan_abort_cmd_calls;
+            if (g_inject_endscan_in_abort) {
+                g_inject_endscan_in_abort = false;
+                iwx_endscan(sc);
+            }
+            return g_abort_cmd_ret;
+        }
+        return 0;
+    }
+    int iwx_scan(struct iwx_softc *sc) {
+        ++g_scan_calls;
+        struct iwx_scan_channel_cfg_umac buf[64] = {};
+        uint8_t n = iwx_umac_scan_fill_channels(sc, buf, 0, 0);
+        g_last_filled_channels.clear();
+        for (uint8_t i = 0; i < n; ++i)
+            g_last_filled_channels.push_back(buf[i].v2.channel_num);
+        sc->sc_flags |= IWX_FLAG_SCANNING;
+        sc->sc_ic.ic_state = IEEE80211_S_SCAN;
+        return 0;
+    }
+    int awdlSchedSpCancel(struct iwx_softc *) { return 0; }
+    int awdlCoexListener(struct iwx_softc *, bool) { return 0; }
+    int iwx_run_stop(struct iwx_softc *) { return 0; }
+    int iwx_deauth(struct iwx_softc *) { return 0; }
+    int iwx_auth(struct iwx_softc *) { return 0; }
+    int iwx_rs_init(struct iwx_softc *, struct iwx_node *, bool) { return 0; }
+    int iwx_run(struct iwx_softc *) { return 0; }
+    void iwx_leave_bss(struct iwx_softc *) {}
+    void iwx_del_task(struct iwx_softc *, struct taskq *, struct task *) {}
+    void iwx_stop_device(struct iwx_softc *) {}
+    void iwx_clear_reorder_buffer(struct iwx_softc *, struct iwx_rxba_data *) {}
+
+    uint8_t iwx_umac_scan_fill_channels(struct iwx_softc *, struct iwx_scan_channel_cfg_umac *, int, int);
+    int iwx_umac_scan_abort(struct iwx_softc *);
+    int iwx_scan_abort(struct iwx_softc *);
+    static void iwx_newstate_task(void *);
+    void iwx_endscan(struct iwx_softc *);
+    void iwx_stop(struct _ifnet *);
+};
+
+static ItlIwx *g_driver = nullptr;
+static void ieee80211_end_scan(struct _ifnet *ifp);
+
+// IWX_FNS
+
+static int mock_driver_ic_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg) {
+    if (g_newstate_fail)
+        return g_newstate_fail;
+    auto *sc = static_cast<struct iwx_softc *>(ic->ic_softc);
+    sc->ns_nstate = nstate;
+    sc->ns_arg = arg;
+    return 0;
+}
+static int mock_net80211_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg) {
+    g_sc_newstate_calls.push_back({nstate, arg});
+    ic->ic_state = nstate;
+    return 0;
+}
+
+#ifdef AIRPORT_WCL
+static void ieee80211_disable_rsn(struct ieee80211com *ic) { ic->ic_flags &= ~IEEE80211_F_PSK; }
+static void ieee80211_disable_wep(struct ieee80211com *) {}
+static void ieee80211_begin_cache_bgscan(struct _ifnet *) {}
+static int ieee80211_ioctl_setwpaparms(struct ieee80211com *, struct ieee80211_wpaparams *) { return 0; }
+static int ieee80211_ioctl_setnwkeys(struct ieee80211com *, struct ieee80211_nwkey *) { return 0; }
+static int ieee80211_sae_password_to_pt(uint8_t *, const uint8_t *, uint32_t, const uint8_t *, uint32_t) { return 0; }
+static void *ieee80211_pmksa_add(struct ieee80211com *, int, const uint8_t *, const uint8_t *, int) { return reinterpret_cast<void *>(1); }
+static int pbkdf2_sha1(const char *, const uint8_t *, uint32_t, int, uint8_t *out, size_t len) { memset(out, 0xaa, len); return 0; }
+static void itlWCLTrace(char, uint32_t, uint32_t, uint32_t) {}
+static uint32_t itlAwdlSchedMask() { return 0; }
+static uint32_t wclUptimeMs() { return 1; }
+static bool itlScanDiagOn = false;
+static struct {
+    void begin(uint32_t, uint32_t, const uint8_t *, uint32_t, const uint8_t *, bool, uint32_t) {}
+    void finish(int32_t, uint32_t) {}
+    void text(char *out, size_t) { out[0] = 0; }
+} itlScanDiag;
+static struct {
+    uint32_t requests, accepted, badArg, notReady, busyPending, busyJoin, busyBgscan, busyAuth, noChannel,
+        bgscanFailed, stateError, doneEvents, doneSkipped, completedOk, completedTimeout, beaconsWhilePending,
+        reposted;
+} wclScanStats;
+static void wclScanPublish(void *, const char *) {}
+static uint32_t wclScanPreempts = 0;
+static int PE_parse_boot_argn(const char *, void *, int) { return 0; }
+
+class IOService {
+public:
+    void setProperty(const char *, uint32_t, int) {}
+    void setProperty(const char *, const char *) {}
+};
+struct TimerMock {
+    int timeoutMS = -1;
+    bool active = false;
+    void setTimeoutMS(int ms) { timeoutMS = ms; active = true; }
+    void cancelTimeout() { active = false; }
+};
+struct HalServiceMock {
+    struct ieee80211com *ic = nullptr;
+    struct ieee80211com *get80211Controller() { return ic; }
+};
+
+struct apple80211ScanRequest {
+    uint8_t bytes[0x1550];
+};
+struct apple80211AssocCandidates {
+    uint8_t bytes[0x2cc];
+};
+
+class AirportItlwmSkywalkInterface {
+public:
+    HalServiceMock *fHalService = nullptr;
+    IOService *instance = nullptr;
+    TimerMock *scanSource = nullptr;
+    TimerMock *joinTimer = nullptr;
+    bool scanPending = false;
+    bool scanCompleted = false;
+    bool scanSkipCompletion = false;
+    bool joinPending = false;
+    bool joinDeferred = false;
+    AirportWCL::JoinRequest deferredJoin = {};
+    bool portAuthorized = false;
+    bool assocNotified = false;
+    bool firstBeaconNotified = false;
+    bool wclFirstBeaconHeld = false;
+    bool wclBssValid = false;
+    bool wclStopping = false;
+    bool earlyBssidPending = false;
+    bool disassocIsVoluntary = false;
+    uint32_t wclAssociatedBeacons = 0;
+    uint32_t current_authtype_lower = 0;
+    uint32_t current_authtype_upper = 0;
+    uint8_t joinBSSID[6] = {};
+    uint8_t wclBssInfo[128] = {};
+    uint8_t wclBeaconInfo[128] = {};
+    struct { void *data; size_t size; } wclScanResults[4] = {};
+    unsigned wclScanResultCount = 0;
+    std::vector<std::pair<uint32_t, int32_t>> posted;
+
+    void wclPost(uint32_t id, const void *data, size_t len, bool) {
+        int32_t status = 0;
+        if (data && len >= 4)
+            memcpy(&status, data, 4);
+        posted.push_back({id, status});
+    }
+    void updateWCLLinkQuality(bool) {}
+    void clearWCLScanResults() {}
+    void clearWCLPMKSA() {}
+
+    IOReturn startWCLScan(apple80211ScanRequest *);
+    void finishWCLScan(IOReturn);
+    IOReturn startWCLJoin(AirportWCL::JoinRequest &);
+    void finishWCLJoin(uint16_t, uint16_t, IOReturn);
+    IOReturn leaveWCLNetwork();
+    IOReturn abortWCLJoin();
+    void resetWCLAssociation();
+    void handleScanDoneEvent() {
+        switch (IEEE80211_EVT_SCAN_DONE) {
+        // WCL_SCAN_DONE_CASE
+        }
+    }
+};
+
+// WCL_FNS
+
+static AirportItlwmSkywalkInterface *g_wcl = nullptr;
+static void on_wcl_event(struct ieee80211com *, int code, void *) {
+    if (code == IEEE80211_EVT_SCAN_DONE && g_wcl)
+        g_wcl->handleScanDoneEvent();
+}
+#endif
+
+static void ieee80211_end_scan(struct _ifnet *ifp) {
+    ++g_endscan_calls;
+    auto *ic = reinterpret_cast<struct ieee80211com *>(ifp);
+    if (ic->ic_event_handler)
+        ic->ic_event_handler(ic, IEEE80211_EVT_SCAN_DONE, nullptr);
+    if (ic->ic_state == IEEE80211_S_SCAN) {
+        ++g_next_scan_calls;
+        ic->ic_newstate(ic, IEEE80211_S_SCAN, -1);
+    }
+}
+
+static void populate_channels(struct ieee80211com *ic) {
+    memset(ic->ic_channels, 0, sizeof(ic->ic_channels));
+    memset(ic->ic_chan_active, 0, sizeof(ic->ic_chan_active));
+    for (unsigned ch = 1; ch <= 11; ++ch) {
+        ic->ic_channels[ch].ic_freq = uint16_t(2407 + 5 * ch);
+        ic->ic_channels[ch].ic_flags = IEEE80211_CHAN_2GHZ;
+        setbit(ic->ic_chan_active, ch);
+    }
+    for (unsigned ch : {36u, 40u, 44u, 48u, 149u, 153u, 157u, 161u, 165u}) {
+        ic->ic_channels[ch].ic_freq = uint16_t(5000 + 5 * ch);
+        ic->ic_channels[ch].ic_flags = IEEE80211_CHAN_5GHZ;
+        setbit(ic->ic_chan_active, ch);
+    }
+}
+
+static void init_driver(ItlIwx &drv, iwx_node &bss) {
+    drv = ItlIwx{};
+    bss = iwx_node{};
+    auto *sc = &drv.com;
+    auto *ic = &sc->sc_ic;
+    sc->sc_ucode_api[0] = (1 << IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER);
+    sc->sc_generation = 1;
+    sc->sc_newstate = mock_net80211_newstate;
+    ic->ic_softc = sc;
+    ic->ic_if.if_softc = sc;
+    ic->ic_if.if_flags = IFF_UP | IFF_RUNNING;
+    ic->ic_bss = &bss.in_ni;
+    ic->ic_newstate = mock_driver_ic_newstate;
+    populate_channels(ic);
+    g_driver = &drv;
+    g_endscan_calls = 0;
+    g_next_scan_calls = 0;
+    g_scan_abort_cmd_calls = 0;
+    g_scan_calls = 0;
+    g_newstate_fail = 0;
+    g_inject_endscan_in_abort = false;
+    g_abort_cmd_ret = 0;
+    g_last_filled_channels.clear();
+    g_sc_newstate_calls.clear();
+}
+
+#ifdef AIRPORT_WCL
+static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static apple80211ScanRequest make_scan_req(const char *ssid, const std::vector<uint32_t> &chans, uint32_t type = 1) {
+    apple80211ScanRequest req{};
+    put32(req.bytes + 0x40, type);
+    uint32_t slen = ssid ? static_cast<uint32_t>(strlen(ssid)) : 0;
+    put32(req.bytes + 0x1c, slen);
+    if (slen) memcpy(req.bytes + 0x20, ssid, slen);
+    put32(req.bytes + 0x54, static_cast<uint32_t>(chans.size()));
+    for (size_t i = 0; i < chans.size(); ++i) {
+        uint8_t *entry = req.bytes + 0x58 + i * 12;
+        put32(entry + 0, 1);
+        put32(entry + 4, chans[i]);
+        put32(entry + 8, chans[i] <= 14 ? 0x8 : 0x10);
+    }
+    return req;
+}
+
+static AirportWCL::JoinRequest make_join_req(const char *ssid, uint16_t channelSpec) {
+    AirportWCL::JoinRequest j{};
+    j.lowerAuth = 1;
+    j.upperAuth = 0; // Open network
+    j.ssidLength = static_cast<uint32_t>(strlen(ssid));
+    memcpy(j.ssid, ssid, j.ssidLength);
+    uint8_t bssid[6] = {0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc};
+    memcpy(j.bssid, bssid, 6);
+    j.channelSpec = channelSpec;
+    return j;
+}
+#endif
+
+int main() {
+    // 0. AirportWCL::channelFromSpec decoding checks.
+    assert(AirportWCL::channelFromSpec(0) == 0);
+    assert(AirportWCL::channelFromSpec(0x1006) == 6);
+    assert(AirportWCL::channelFromSpec(0xd095) == 149);
+    assert(AirportWCL::channelFromSpec(0xe09b) == 149); // 80 MHz center 155, sb 0
+    assert(AirportWCL::channelFromSpec(0xe29b) == 157); // 80 MHz center 155, sb 2
+    assert(AirportWCL::channelFromSpec(0xe832) == 36);  // 160 MHz center 50, sb 0
+    assert(AirportWCL::channelFromSpec(0x4001) == 0);   // 6 GHz ignored
+    assert(AirportWCL::channelFromSpec(0x1024) == 0);   // 2G band with 5G chan rejected
+    assert(AirportWCL::channelFromSpec(0xd006) == 0);   // 5G band with 2G chan rejected
+
+#ifdef AIRPORT_WCL
+    // 1. startWCLJoin during active S_SCAN preempts 20-channel scan and runs single-channel pass 1.
+    {
+        ItlIwx drv;
+        iwx_node bss;
+        init_driver(drv, bss);
+        auto *sc = &drv.com;
+        auto *ic = &sc->sc_ic;
+        ic->ic_event_handler = on_wcl_event;
+
+        IOService iosvc;
+        TimerMock scanTimer, joinTimer;
+        HalServiceMock hal{ic};
+        AirportItlwmSkywalkInterface wcl{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+
+        ic->ic_state = IEEE80211_S_SCAN;
+        sc->sc_flags |= IWX_FLAG_SCANNING;
+        auto join = make_join_req("Home5G", 0xd095);
+        assert(wcl.startWCLJoin(join) == kIOReturnSuccess);
+        assert(wcl.joinPending && joinTimer.active);
+        assert(ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested);
+        assert(ic->ic_wcl_join_channel == 149);
+        assert(ic->ic_wcl_scan_preempt == 1);
+        assert(sc->ns_nstate == IEEE80211_S_SCAN);
+
+        // Execute newstate_task -> must abort old scan and fill only channel 149 for pass 1.
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_abort_cmd_calls == 1);
+        assert(g_scan_calls == 1);
+        assert(ic->ic_wcl_scan_preempt == 0);
+        assert(g_last_filled_channels.size() == 1 && g_last_filled_channels[0] == 149);
+
+        // 2. Pass-1 iwx_endscan clears ic_wcl_join_channel so pass 2 falls back to all active channels.
+        drv.iwx_endscan(sc);
+        assert(g_endscan_calls == 1);
+        assert(ic->ic_wcl_join_channel == 0);
+        assert(g_next_scan_calls == 1);
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_calls == 2);
+        assert(g_last_filled_channels.size() == 20);
+
+        // Also verify inactive target channel falls back to all active channels.
+        ic->ic_wcl_join_channel = 140; // not populated in ic_channels
+        struct iwx_scan_channel_cfg_umac buf[64] = {};
+        uint8_t n = drv.iwx_umac_scan_fill_channels(sc, buf, 0, 0);
+        assert(n == 20);
+        g_wcl = nullptr;
+    }
+
+    // 1b. Stale iwx_endscan arriving before newstate_task runs must not clear ic_wcl_join_channel.
+    {
+        ItlIwx drv;
+        iwx_node bss;
+        init_driver(drv, bss);
+        auto *sc = &drv.com;
+        auto *ic = &sc->sc_ic;
+        ic->ic_event_handler = on_wcl_event;
+
+        IOService iosvc;
+        TimerMock scanTimer, joinTimer;
+        HalServiceMock hal{ic};
+        AirportItlwmSkywalkInterface wcl{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+
+        ic->ic_state = IEEE80211_S_SCAN;
+        sc->sc_flags |= IWX_FLAG_SCANNING;
+        auto join = make_join_req("Home5G", 0xd095);
+        assert(wcl.startWCLJoin(join) == kIOReturnSuccess);
+        assert(ic->ic_wcl_scan_preempt == 1 && ic->ic_wcl_join_channel == 149);
+
+        // Old scan finishes before newstate_task runs.
+        drv.iwx_endscan(sc);
+        assert(g_endscan_calls == 0);
+        assert(!(sc->sc_flags & IWX_FLAG_SCANNING));
+        assert(ic->ic_wcl_join_channel == 149);
+
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_abort_cmd_calls == 0);
+        assert(g_scan_calls == 1);
+        assert(ic->ic_wcl_scan_preempt == 0);
+        assert(g_last_filled_channels.size() == 1 && g_last_filled_channels[0] == 149);
+        g_wcl = nullptr;
+    }
+
+    // 1c. startWCLJoin while scanPending == true preempts WCL scan cleanly without -3905/Busy.
+    {
+        ItlIwx drv;
+        iwx_node bss;
+        init_driver(drv, bss);
+        auto *sc = &drv.com;
+        auto *ic = &sc->sc_ic;
+        ic->ic_event_handler = on_wcl_event;
+
+        IOService iosvc;
+        TimerMock scanTimer, joinTimer;
+        HalServiceMock hal{ic};
+        AirportItlwmSkywalkInterface wcl{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+
+        ic->ic_state = IEEE80211_S_SCAN;
+        sc->sc_flags |= IWX_FLAG_SCANNING;
+        auto scan1 = make_scan_req("OldScan", {});
+        assert(wcl.startWCLScan(&scan1) == kIOReturnSuccess);
+        assert(wcl.scanPending);
+
+        auto join = make_join_req("TargetNet", 0x1006);
+        assert(wcl.startWCLJoin(join) == kIOReturnSuccess);
+        assert(!wcl.scanPending);
+        assert(!wcl.posted.empty() && wcl.posted.back().first == AirportWCL::ScanDone &&
+               wcl.posted.back().second == kIOReturnAborted);
+        assert(ic->ic_wcl_join_channel == 6 && ic->ic_wcl_scan_preempt == 1);
+        g_wcl = nullptr;
+    }
+
+    // 3. Double startWCLScan + iwx_scan_abort sleep race: aborted scan never swallows new scan's SCAN_DONE.
+    {
+        ItlIwx drv;
+        iwx_node bss;
+        init_driver(drv, bss);
+        auto *sc = &drv.com;
+        auto *ic = &sc->sc_ic;
+        ic->ic_event_handler = on_wcl_event;
+
+        IOService iosvc;
+        TimerMock scanTimer, joinTimer;
+        HalServiceMock hal{ic};
+        AirportItlwmSkywalkInterface wcl{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+
+        // First scan while already in S_SCAN (non-preempt): scanSkipCompletion honored cleanly.
+        ic->ic_state = IEEE80211_S_SCAN;
+        sc->sc_flags |= IWX_FLAG_SCANNING;
+        auto scan1 = make_scan_req("NetA", {6});
+        assert(wcl.startWCLScan(&scan1) == kIOReturnSuccess);
+        assert(wcl.scanPending && wcl.scanSkipCompletion);
+
+        // Second scan preempts the first scan while in S_SCAN.
+        auto scan2 = make_scan_req("NetB", {149});
+        assert(wcl.startWCLScan(&scan2) == kIOReturnSuccess);
+        assert(wcl.scanPending);
+        assert(!wcl.scanSkipCompletion);
+        assert(ic->ic_wcl_scan_preempt == 1);
+        assert(!wcl.posted.empty() && wcl.posted.back().first == AirportWCL::ScanDone &&
+               wcl.posted.back().second == kIOReturnAborted);
+
+        // Simulate firmware delivering old scan's completion DURING iwx_umac_scan_abort sleep!
+        g_inject_endscan_in_abort = true;
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_abort_cmd_calls == 1);
+        assert(g_endscan_calls == 0); // Dropped because flags were cleared before sleeping!
+        assert(!wcl.scanCompleted);
+        assert(wcl.scanPending);
+        assert(g_scan_calls == 1);
+        assert(g_last_filled_channels.size() == 1 && g_last_filled_channels[0] == 149);
+
+        // Now scan #2 finishes normally: SCAN_DONE must complete scan #2 (not skipped!).
+        drv.iwx_endscan(sc);
+        assert(g_endscan_calls == 1);
+        assert(wcl.scanCompleted);
+        g_wcl = nullptr;
+    }
+
+    // 4. abortWCLJoin / leaveWCLNetwork / resetWCLAssociation / iwx_stop cleanup even in S_SCAN.
+    {
+        ItlIwx drv;
+        iwx_node bss;
+        init_driver(drv, bss);
+        auto *sc = &drv.com;
+        auto *ic = &sc->sc_ic;
+        ic->ic_event_handler = on_wcl_event;
+
+        IOService iosvc;
+        TimerMock scanTimer, joinTimer;
+        HalServiceMock hal{ic};
+        AirportItlwmSkywalkInterface wcl{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+
+        ic->ic_state = IEEE80211_S_SCAN;
+        sc->sc_flags |= IWX_FLAG_SCANNING;
+        auto join = make_join_req("CancelNet", 0xd095);
+        assert(wcl.startWCLJoin(join) == kIOReturnSuccess);
+        assert(ic->ic_wcl_join_channel == 149 && ic->ic_wcl_scan_preempt == 1);
+
+        // abortWCLJoin while still in S_SCAN: clears flags, cancels timer, aborts spinning scan without looping.
+        assert(wcl.abortWCLJoin() == kIOReturnSuccess);
+        assert(!wcl.joinPending && !joinTimer.active);
+        assert(!ic->ic_wcl_join_requested && ic->ic_wcl_join_channel == 0 && ic->ic_wcl_scan_preempt == 0);
+        assert(sc->ns_nstate == IEEE80211_S_SCAN && sc->ns_arg == 0);
+        assert(!wcl.posted.empty() && wcl.posted.back().first == AirportWCL::JoinAbortComplete);
+
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_abort_cmd_calls == 1);
+        assert(!(sc->sc_flags & IWX_FLAG_SCANNING));
+        assert(g_scan_calls == 0); // Must NOT restart a spinning scan loop!
+
+        // Failed ic_newstate in startWCLJoin clears ic_wcl_scan_preempt and ic_wcl_join_channel.
+        g_newstate_fail = EBUSY;
+        auto joinFail = make_join_req("FailNet", 0xd024);
+        assert(wcl.startWCLJoin(joinFail) == kIOReturnError);
+        assert(!wcl.joinPending && !joinTimer.active);
+        assert(!ic->ic_wcl_join_requested && ic->ic_wcl_join_channel == 0 && ic->ic_wcl_scan_preempt == 0);
+        g_newstate_fail = 0;
+
+        // resetWCLAssociation clears ic_wcl_join_channel and ic_wcl_scan_preempt.
+        ic->ic_wcl_join_requested = true;
+        ic->ic_wcl_join_channel = 36;
+        ic->ic_wcl_scan_preempt = 1;
+        wcl.resetWCLAssociation();
+        assert(!ic->ic_wcl_join_requested && ic->ic_wcl_join_channel == 0 && ic->ic_wcl_scan_preempt == 0);
+
+        // iwx_stop clears ic_wcl_join_channel, ic_wcl_scan_preempt, ic_wcl_join_requested, and scan flags.
+        ic->ic_state = IEEE80211_S_SCAN;
+        sc->sc_flags |= IWX_FLAG_SCANNING;
+        ic->ic_wcl_join_requested = true;
+        ic->ic_wcl_join_channel = 149;
+        ic->ic_wcl_scan_preempt = 1;
+        ic->ic_wcl_scan_requested = true;
+        drv.iwx_stop(&ic->ic_if);
+        assert(!ic->ic_wcl_join_requested && ic->ic_wcl_join_channel == 0 && ic->ic_wcl_scan_preempt == 0);
+        assert(!ic->ic_wcl_scan_requested);
+        assert(!(sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)));
+        g_wcl = nullptr;
+    }
+#else
+    // Non-WCL (Sonoma / Ventura) compile & scan abort race check.
+    {
+        ItlIwx drv;
+        iwx_node bss;
+        init_driver(drv, bss);
+        auto *sc = &drv.com;
+        auto *ic = &sc->sc_ic;
+        ic->ic_state = IEEE80211_S_SCAN;
+        sc->sc_flags |= IWX_FLAG_SCANNING;
+        g_inject_endscan_in_abort = true;
+        assert(drv.iwx_scan_abort(sc) == 0);
+        assert(g_scan_abort_cmd_calls == 1);
+        assert(g_endscan_calls == 0);
+        assert(!(sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)));
+
+        drv.iwx_stop(&ic->ic_if);
+        assert(ic->ic_state == IEEE80211_S_INIT);
+    }
+#endif
+
+    puts("WCL scan preemption, targeted join scan, abort sleep race, and recovery: passed (ASan/UBSan)");
+    return 0;
+}
+"""
+
+program = (
+    program.replace("// IWX_FNS", iwx_fns)
+    .replace("// WCL_FNS", wcl_fns)
+    .replace("// WCL_SCAN_DONE_CASE", scan_done_case)
+)
+
+with tempfile.TemporaryDirectory(prefix="wcl-scan-join-recover-") as directory:
+    src = Path(directory) / "test.cpp"
+    src.write_text(program)
+    for mode in ("wcl", "non-wcl"):
+        exe = Path(directory) / mode
+        cmd = [
+            "xcrun", "clang++", "-std=c++14",
+            "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unused-function",
+            "-I" + str(root / "ForbiddenItlwm" / "WCL"),
+            "-fsanitize=address,undefined",
+        ]
+        if mode == "wcl":
+            cmd.append("-DAIRPORT_WCL=1")
+        subprocess.run(cmd + [str(src), "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)

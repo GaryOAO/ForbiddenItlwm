@@ -535,6 +535,42 @@ inline bool scanChannelSelected(const uint8_t *channels, bool restricted, unsign
     return !restricted || (channel < 256 && (channels[channel / 8] & (1U << (channel % 8))));
 }
 
+// Extracts the primary 2.4/5 GHz IEEE channel number (1..196) from an AppleChannelSpec_t
+// (Broadcom chanspec layout: 0x00ff channel/center, 0x0700 sideband, 0x3800 BW, 0xc000 band).
+// Returns 0 when unset, invalid, or an unsupported band (e.g. 6 GHz).
+inline unsigned channelFromSpec(uint16_t spec) {
+    if (!spec)
+        return 0;
+    const uint16_t band = spec & 0xc000U;
+    if ((spec & 0xf000U) && band != 0x0000U && band != 0xc000U)
+        return 0;
+    const unsigned ch = spec & 0x00ffU;
+    const uint16_t bw = spec & 0x3800U;
+    const unsigned sb = (spec >> 8) & 0x7U;
+    unsigned primary = 0;
+    if (bw == 0x0000U || bw == 0x1000U) {
+        primary = ch;
+    } else if (bw == 0x1800U) {
+        if (sb < 2 && ch > 2)
+            primary = ch - 2U + 4U * sb;
+    } else if (bw == 0x2000U) {
+        if (sb < 4 && ch > 6)
+            primary = ch - 6U + 4U * sb;
+    } else if (bw == 0x2800U) {
+        if (sb < 8 && ch > 14)
+            primary = ch - 14U + 4U * sb;
+    }
+    if (!primary || primary > 196U)
+        return 0;
+    if (spec & 0xf000U) {
+        if (band == 0x0000U && primary > 14U)
+            return 0;
+        if (band == 0xc000U && primary <= 14U)
+            return 0;
+    }
+    return primary;
+}
+
 inline bool decodeScan(const void *buffer, size_t length, ScanRequest &out) {
     if (!buffer || length < 0x58)
         return false;

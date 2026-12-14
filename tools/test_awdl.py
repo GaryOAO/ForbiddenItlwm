@@ -114,4 +114,5 @@ subprocess.run(["python3", str(root / "tests/native_scan_notifications.py")], ch
 subprocess.run(["python3", str(root / "tests/awdl_queue_generation.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_tvqm_teardown.py")], check=True)
 subprocess.run(["python3", str(root / "tests/wcl_deauth_disassoc.py")], check=True)
+subprocess.run(["python3", str(root / "tests/wcl_scan_join_recover.py")], check=True)
 subprocess.run(["python3", str(root / "tests/iwx_ba_tid.py")], check=True)

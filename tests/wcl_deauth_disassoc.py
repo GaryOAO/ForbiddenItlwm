@@ -106,6 +106,8 @@ struct ieee80211com {
     void (*ic_event_handler)(ieee80211com *, int, void *) = nullptr;
     bool ic_wcl_join_requested = false;
     bool ic_wcl_enterprise = false;
+    unsigned ic_wcl_scan_preempt = 0;
+    unsigned ic_wcl_join_channel = 0;
     uint8_t ic_psk[32] = {};
     unsigned ic_des_esslen = 0;
     uint8_t ic_des_essid[32] = {};

@@ -16951,6 +16951,16 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
     struct ieee80211com *ic = &sc->sc_ic;
     struct ieee80211_channel *c;
     uint8_t nchan;
+#ifdef AIRPORT_WCL
+    u_int joinChannel = 0;
+    if (!bgscan && !ic->ic_wcl_scan_requested &&
+        ic->ic_wcl_join_requested &&
+        ic->ic_wcl_join_channel > 0 &&
+        ic->ic_wcl_join_channel <= IEEE80211_CHAN_MAX &&
+        ic->ic_channels[ic->ic_wcl_join_channel].ic_flags != 0) {
+        joinChannel = ic->ic_wcl_join_channel;
+    }
+#endif
     
     for (nchan = 0, c = &ic->ic_channels[1];
          c <= &ic->ic_channels[IEEE80211_CHAN_MAX] &&
@@ -16961,9 +16971,13 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
         if (c->ic_flags == 0)
             continue;
 #ifdef AIRPORT_WCL
-        if (!AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,
+        const u_int chanNum = ieee80211_chan2ieee(ic, c);
+        if (joinChannel != 0) {
+            if (chanNum != joinChannel)
+                continue;
+        } else if (!AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,
                 ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted,
-                ieee80211_chan2ieee(ic, c)))
+                chanNum))
             continue;
 #else
         if (nativeScan.pending && !ItlNativeScan::selected(nativeScan.request,
@@ -18739,7 +18753,9 @@ int ItlIwx::
 iwx_umac_scan_abort(struct iwx_softc *sc)
 {
     struct iwx_umac_scan_abort cmd = { 0 };
-    
+
+    /* Clear active scan expectation before sleeping on the abort command. */
+    sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
     return iwx_send_cmd_pdu(sc,
                             IWX_WIDE_ID(IWX_LONG_GROUP, IWX_SCAN_ABORT_UMAC),
                             0, sizeof(cmd), &cmd);
@@ -18749,12 +18765,9 @@ int ItlIwx::
 iwx_scan_abort(struct iwx_softc *sc)
 {
     XYLog("%s\n", __FUNCTION__);
-    int err;
-    
-    err = iwx_umac_scan_abort(sc);
-    if (err == 0)
-        sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
-    return err;
+
+    sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
+    return iwx_umac_scan_abort(sc);
 }
 
 int ItlIwx::
@@ -23138,13 +23151,47 @@ iwx_newstate_task(void *psc)
     if (ostate == IEEE80211_S_SCAN) {
         if (nstate == ostate) {
             if (sc->sc_flags & IWX_FLAG_SCANNING) {
+#ifdef AIRPORT_WCL
+                if (ic->ic_wcl_scan_preempt) {
+                    ic->ic_wcl_scan_preempt = 0;
+                    err = that->iwx_scan_abort(sc);
+                    if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
+                        splx(s);
+                        return;
+                    }
+                    goto next_scan;
+                }
+                if (!ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested && arg == 0) {
+                    (void)that->iwx_scan_abort(sc);
+                    if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
+                        splx(s);
+                        return;
+                    }
+                    if (ic->ic_wcl_join_requested || ic->ic_wcl_scan_requested) {
+                        ic->ic_wcl_scan_preempt = 0;
+                        goto next_scan;
+                    }
+                    splx(s);
+                    return;
+                }
+#endif
                 //                refcnt_rele_wake(&sc->task_refs);
                 splx(s);
                 return;
             }
+#ifdef AIRPORT_WCL
+            ic->ic_wcl_scan_preempt = 0;
+            if (!ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested && arg == 0) {
+                splx(s);
+                return;
+            }
+#endif
             /* Firmware is no longer scanning. Do another scan. */
             goto next_scan;
         }
+#ifdef AIRPORT_WCL
+        ic->ic_wcl_scan_preempt = 0;
+#endif
     }
     
     if (nstate <= ostate) {
@@ -23312,9 +23359,17 @@ iwx_endscan(struct iwx_softc *sc)
 //        XYLog("%s scan_result ssid=%s, bssid=%s, ni_rsnciphers=%d, ni_rsncipher=%d, ni_rsngroupmgmtcipher=%d, ni_rsngroupcipher=%d, ni_rssi=%d,  ni_capinfo=%d, ni_intval=%d, ni_rsnakms=%d, ni_supported_rsnakms=%d, ni_rsnprotos=%d, ni_supported_rsnprotos=%d, ni_rstamp=%d\n", __FUNCTION__, ni->ni_essid, ether_sprintf(ni->ni_bssid), ni->ni_rsnciphers, ni->ni_rsncipher, ni->ni_rsngroupmgmtcipher, ni->ni_rsngroupcipher, ni->ni_rssi, ni->ni_capinfo, ni->ni_intval, ni->ni_rsnakms, ni->ni_supported_rsnakms, ni->ni_rsnprotos, ni->ni_supported_rsnprotos, ni->ni_rstamp);
 //    }
     
-    if ((sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)) == 0)
+    if ((sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)) == 0 ||
+        (sc->sc_flags & IWX_FLAG_SHUTDOWN))
         return;
-    
+
+#ifdef AIRPORT_WCL
+    if (ic->ic_wcl_scan_preempt) {
+        sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
+        return;
+    }
+    ic->ic_wcl_join_channel = 0;
+#endif
     sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
     ieee80211_end_scan(&ic->ic_if);
 }
@@ -24472,6 +24527,9 @@ iwx_stop(struct _ifnet *ifp)
 #ifdef AIRPORT_WCL
     // A stopped firmware scan cannot deliver its completion event.
     ic->ic_flags &= ~(IEEE80211_F_BGSCAN | IEEE80211_F_ASCAN);
+    ic->ic_wcl_join_requested = false;
+    ic->ic_wcl_join_channel = 0;
+    ic->ic_wcl_scan_preempt = 0;
     ic->ic_wcl_scan_requested = false;
     ic->ic_wcl_scan_active = false;
     ic->ic_wcl_scan_ssid_length = 0;
