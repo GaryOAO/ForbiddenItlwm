@@ -52,6 +52,7 @@ iwx_fns = "\n\n".join([
 ])
 
 program = r"""
+#define IWX_TEST_WCL_SCAN_UID 1
 #include <WCL.hpp>
 #include <cassert>
 #include <cerrno>
@@ -380,6 +381,7 @@ struct iwx_softc {
     int sc_tx_timer = 0;
 #ifdef AIRPORT_WCL
     uint32_t sc_scan_uid = 0;
+    uint32_t sc_wcl_scan_uid = 0;
     uint32_t sc_scan_next_uid = 0;
     uint32_t sc_scan_abort_uid = 0;
     uint8_t sc_scan_aborting = 0;
@@ -420,6 +422,7 @@ static int g_newstate_fail = 0;
 static bool g_inject_endscan_in_abort = false;
 static bool g_cancel_during_abort = false;
 static int g_abort_cmd_ret = 0;
+static int g_scan_ret = 0;
 static uint32_t g_last_abort_uid = 0;
 static std::vector<uint8_t> g_last_filled_channels;
 static std::vector<std::pair<enum ieee80211_state, int>> g_sc_newstate_calls;
@@ -462,6 +465,8 @@ public:
     }
     int iwx_scan(struct iwx_softc *sc) {
         ++g_scan_calls;
+        if (g_scan_ret != 0)
+            return g_scan_ret;
 #ifdef AIRPORT_WCL
         uint32_t scan_uid = ++sc->sc_scan_next_uid;
         if (scan_uid == 0)
@@ -600,6 +605,7 @@ public:
     bool scanPending = false;
     bool scanCompleted = false;
     bool scanSkipCompletion = false;
+    bool wclScanAbortPending = false;
     bool joinPending = false;
     bool joinDeferred = false;
     AirportWCL::JoinRequest deferredJoin = {};
@@ -710,6 +716,7 @@ static void init_driver(ItlIwx &drv, iwx_node &bss) {
     g_inject_endscan_in_abort = false;
     g_cancel_during_abort = false;
     g_abort_cmd_ret = 0;
+    g_scan_ret = 0;
     g_last_abort_uid = 0;
     g_last_filled_channels.clear();
     g_sc_newstate_calls.clear();
@@ -906,12 +913,12 @@ int main() {
         wcl.joinTimer = &joinTimer;
         g_wcl = &wcl;
 
-        // First scan while already in S_SCAN (non-preempt): scanSkipCompletion honored cleanly.
+        // First scan while already in S_SCAN (halPreempts): scanSkipCompletion stays false.
         ic->ic_state = IEEE80211_S_SCAN;
         sc->sc_flags |= IWX_FLAG_SCANNING;
         auto scan1 = make_scan_req("NetA", {6});
         assert(wcl.startWCLScan(&scan1) == kIOReturnSuccess);
-        assert(wcl.scanPending && wcl.scanSkipCompletion);
+        assert(wcl.scanPending && !wcl.scanSkipCompletion);
 
         // Second scan preempts the first scan while in S_SCAN.
         auto scan2 = make_scan_req("NetB", {149});
@@ -1333,8 +1340,189 @@ int main() {
         assert(ic->ic_state == IEEE80211_S_RUN);
         g_wcl = nullptr;
     }
+
+    // 11. [N2] iwx_scan returning EBUSY never triggers init_task / FW restart;
+    //          SCAN -> SCAN with sc_scan_uid != 0 and IWX_FLAG_SCANNING cleared aborts cleanly.
+    {
+        ItlIwx drv;
+        iwx_node bss;
+        init_driver(drv, bss);
+        auto *sc = &drv.com;
+        auto *ic = &sc->sc_ic;
+        ic->ic_event_handler = on_wcl_event;
+
+        IOService iosvc;
+        TimerMock scanTimer, joinTimer;
+        HalServiceMock hal{ic};
+        AirportItlwmSkywalkInterface wcl{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+
+        // 11a: iwx_scan returns EBUSY in SCAN -> SCAN -> no init_task!
+        ic->ic_state = IEEE80211_S_SCAN;
+        sc->ns_nstate = IEEE80211_S_SCAN;
+        sc->sc_flags = 0;
+        sc->sc_scan_uid = 0;
+        ic->ic_wcl_scan_requested = true;
+        g_scan_ret = EBUSY;
+        g_init_task_calls = 0;
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_calls == 1);
+        assert(g_init_task_calls == 0);
+
+        // 11b: iwx_scan returns EBUSY in RUN -> SCAN -> no init_task!
+        ic->ic_state = IEEE80211_S_RUN;
+        sc->ns_nstate = IEEE80211_S_SCAN;
+        g_scan_calls = 0;
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_calls == 1);
+        assert(g_init_task_calls == 0);
+
+        // 11c: iwx_scan returns EIO -> still triggers init_task!
+        ic->ic_state = IEEE80211_S_SCAN;
+        sc->ns_nstate = IEEE80211_S_SCAN;
+        g_scan_ret = EIO;
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_init_task_calls == 1);
+        g_scan_ret = 0;
+
+        // 11d: sc_scan_uid != 0 while IWX_FLAG_SCANNING transiently cleared + preempt=1 -> aborts cleanly
+        init_driver(drv, bss);
+        ic->ic_event_handler = on_wcl_event;
+        ic->ic_state = IEEE80211_S_SCAN;
+        sc->ns_nstate = IEEE80211_S_SCAN;
+        sc->sc_flags = 0; // IWX_FLAG_SCANNING cleared
+        sc->sc_scan_uid = 77;
+        sc->sc_scan_next_uid = 77;
+        ic->ic_wcl_scan_preempt = 1;
+        ic->ic_wcl_join_requested = true;
+        ic->ic_wcl_join_channel = 149;
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_abort_cmd_calls == 1);
+        assert(g_last_abort_uid == 77);
+        assert(sc->sc_scan_abort_uid == 77);
+        assert(sc->sc_scan_uid != 0 && sc->sc_scan_uid != 77);
+        assert(g_scan_calls == 1);
+        assert(g_init_task_calls == 0);
+        g_wcl = nullptr;
+    }
+
+    // 12. Regression scenarios: scan_idle_probe (directed after leave), legacy-replace/BB,
+    //     timeout-retry-before-abort, and autonomous UID 99 handover.
+    {
+        // 12a. scan_idle_probe: idle S_SCAN after leaveWCLNetwork + directed scan queues newstate and completes.
+        ItlIwx drv;
+        iwx_node bss;
+        init_driver(drv, bss);
+        auto *sc = &drv.com;
+        auto *ic = &sc->sc_ic;
+        ic->ic_event_handler = on_wcl_event;
+
+        IOService iosvc;
+        TimerMock scanTimer, joinTimer;
+        HalServiceMock hal{ic};
+        AirportItlwmSkywalkInterface wcl{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+
+        ic->ic_state = IEEE80211_S_SCAN;
+        sc->sc_flags |= IWX_FLAG_SCANNING;
+        assert(wcl.leaveWCLNetwork() == kIOReturnSuccess);
+        ItlIwx::iwx_newstate_task(sc);
+        assert(!(sc->sc_flags & IWX_FLAG_SCANNING));
+
+        g_driver_newstate_calls = 0;
+        g_scan_calls = 0;
+        auto dirReq = make_scan_req("DirectedNet", {149});
+        assert(wcl.startWCLScan(&dirReq) == kIOReturnSuccess);
+        assert(g_driver_newstate_calls == 1);
+        assert(sc->ns_nstate == IEEE80211_S_SCAN && sc->ns_arg == -1);
+        assert(!wcl.scanSkipCompletion);
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_calls == 1 && sc->sc_scan_uid != 0);
+        drv.deliverScanNotif(sc, IWX_SCAN_COMPLETE_UMAC, sc->sc_scan_uid);
+        assert(wcl.scanCompleted);
+
+        // 12b. legacy-replace/BB: non-preempt HAL broadcast -> broadcast sets scanSkipCompletion.
+        init_driver(drv, bss);
+        ic->ic_caps &= ~IEEE80211_C_SCAN_PREEMPT;
+        ic->ic_state = IEEE80211_S_SCAN;
+        ic->ic_event_handler = on_wcl_event;
+        wcl = AirportItlwmSkywalkInterface{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+        auto bcast1 = make_scan_req(nullptr, {6});
+        auto bcast2 = make_scan_req(nullptr, {149});
+        assert(wcl.startWCLScan(&bcast1) == kIOReturnSuccess);
+        assert(!wcl.scanSkipCompletion);
+        assert(wcl.startWCLScan(&bcast2) == kIOReturnSuccess);
+        assert(wcl.scanSkipCompletion && ic->ic_wcl_scan_preempt == 0);
+        wcl.handleScanDoneEvent();
+        assert(!wcl.scanCompleted && !wcl.scanSkipCompletion && wcl.scanPending);
+        wcl.handleScanDoneEvent();
+        assert(wcl.scanCompleted);
+
+        // 12c. timeout-retry-before-abort: retry before abort task runs aborts old once and starts next.
+        init_driver(drv, bss);
+        ic->ic_event_handler = on_wcl_event;
+        wcl = AirportItlwmSkywalkInterface{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+        assert(wcl.startWCLScan(&bcast1) == kIOReturnSuccess);
+        ItlIwx::iwx_newstate_task(sc);
+        const uint32_t oldUid = sc->sc_scan_uid;
+        assert(oldUid != 0);
+        wcl.finishWCLScan(kIOReturnTimeout);
+        assert(wcl.wclScanAbortPending);
+        assert(wcl.startWCLScan(&bcast2) == kIOReturnSuccess);
+        assert(!wcl.wclScanAbortPending && ic->ic_wcl_scan_preempt == 1 && !wcl.scanSkipCompletion);
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_abort_cmd_calls == 1 && g_scan_calls == 2);
+        const uint32_t curUid = sc->sc_scan_uid;
+        assert(curUid != 0 && curUid != oldUid);
+        drv.deliverScanNotif(sc, IWX_SCAN_COMPLETE_UMAC, oldUid);
+        assert(!wcl.scanCompleted && wcl.scanPending && sc->sc_scan_uid == curUid);
+        drv.deliverScanNotif(sc, IWX_SCAN_COMPLETE_UMAC, curUid);
+        assert(wcl.scanCompleted && sc->sc_scan_uid == 0);
+
+        // 12d. autonomous UID 99 handover: suppresses SCAN_DONE for UID 99 and runs WCL scan after.
+        init_driver(drv, bss);
+        ic->ic_state = IEEE80211_S_SCAN;
+        ic->ic_event_handler = on_wcl_event;
+        sc->sc_flags |= IWX_FLAG_SCANNING;
+        sc->sc_scan_uid = 99;
+        wcl = AirportItlwmSkywalkInterface{};
+        wcl.fHalService = &hal;
+        wcl.instance = &iosvc;
+        wcl.scanSource = &scanTimer;
+        wcl.joinTimer = &joinTimer;
+        g_wcl = &wcl;
+        assert(wcl.startWCLScan(&bcast2) == kIOReturnSuccess);
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_calls == 0 && sc->sc_scan_uid == 99 && sc->sc_wcl_scan_uid == 0);
+        drv.deliverScanNotif(sc, IWX_SCAN_COMPLETE_UMAC, 99);
+        assert(!wcl.scanCompleted && wcl.scanPending && sc->sc_scan_uid == 0);
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_calls == 1 && sc->sc_scan_uid != 0 && sc->sc_scan_uid != 99);
+        assert(sc->sc_wcl_scan_uid == sc->sc_scan_uid);
+        drv.deliverScanNotif(sc, IWX_SCAN_COMPLETE_UMAC, sc->sc_scan_uid);
+        assert(wcl.scanCompleted && sc->sc_scan_uid == 0 && sc->sc_wcl_scan_uid == 0);
+        g_wcl = nullptr;
+    }
 #else
-    // Non-WCL (Sonoma / Ventura) compile & scan abort race check.
+    // Non-WCL (Sonoma / Ventura) compile & scan abort race check + N2 EBUSY check.
     {
         ItlIwx drv;
         iwx_node bss;
@@ -1348,6 +1536,13 @@ int main() {
         assert(g_scan_abort_cmd_calls == 1);
         assert(g_endscan_calls == 0);
         assert(!(sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)));
+
+        sc->ns_nstate = IEEE80211_S_SCAN;
+        g_scan_ret = EBUSY;
+        g_init_task_calls = 0;
+        ItlIwx::iwx_newstate_task(sc);
+        assert(g_scan_calls == 1);
+        assert(g_init_task_calls == 0);
 
         drv.iwx_stop(&ic->ic_if);
         assert(ic->ic_state == IEEE80211_S_INIT);

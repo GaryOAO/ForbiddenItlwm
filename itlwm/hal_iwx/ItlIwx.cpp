@@ -5641,8 +5641,15 @@ iwx_reorder_timer_expired(void *arg)
     
     if (expired) {
         /* SN is set to the last expired frame + 1 */
+        const bool was_port_valid = (ic->ic_bss != NULL && ic->ic_bss->ni_port_valid != 0);
         that->iwx_release_frames(sc, ni, rxba, buf, sn, &ml);
         if_input(&sc->sc_ic.ic_if, &ml);
+        if (!was_port_valid &&
+            ic->ic_state == IEEE80211_S_RUN &&
+            ic->ic_bss != NULL &&
+            ic->ic_bss->ni_port_valid != 0) {
+            that->awdlCoexScheduleStart(sc);
+        }
         ic->ic_stats.is_ht_rx_ba_window_gap_timeout++;
     } else {
         /*
@@ -9421,7 +9428,7 @@ awdlCoexCycleTask(void *arg)
         !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL))) {
         const bool portReady = !(ic->ic_flags & IEEE80211_F_RSNON) ||
             (ic->ic_bss != NULL && ic->ic_bss->ni_port_valid);
-        if (!awdlCoexWant || portReady) {
+        if (awdlCoexWant || portReady) {
             awdlCoexWant = !awdlCoexWant;
             ++awdlCoexCycleFlips;
             (void)that->awdlCoexListener(sc, awdlCoexWant);
@@ -18033,6 +18040,8 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
     if (scan_uid == 0)
         scan_uid = ++sc->sc_scan_next_uid;
     sc->sc_scan_uid = scan_uid;
+    if (ic->ic_wcl_scan_requested && !awdlBackgroundScanActive && !awdlCountryDiscovery)
+        sc->sc_wcl_scan_uid = scan_uid;
     req->uid = htole32(scan_uid);
 #else
     req->uid = htole32(nativeScan.pending ? nativeScan.uid : 0);
@@ -18202,6 +18211,8 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
 #ifdef AIRPORT_WCL
         if (sc->sc_scan_uid == scan_uid)
             sc->sc_scan_uid = prev_uid;
+        if (sc->sc_wcl_scan_uid == scan_uid)
+            sc->sc_wcl_scan_uid = 0;
 #endif
         ::free(req);
         return err;
@@ -18220,6 +18231,8 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
 #ifdef AIRPORT_WCL
     if (err && sc->sc_scan_uid == scan_uid)
         sc->sc_scan_uid = prev_uid;
+    if (err && sc->sc_wcl_scan_uid == scan_uid)
+        sc->sc_wcl_scan_uid = 0;
 #else
     if (err && normalScan && scanGeneration == sc->sc_generation)
         nativeNormalScanInFlight = false;
@@ -18291,6 +18304,8 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
     if (scan_uid == 0)
         scan_uid = ++sc->sc_scan_next_uid;
     sc->sc_scan_uid = scan_uid;
+    if (ic->ic_wcl_scan_requested && !awdlBackgroundScanActive && !awdlCountryDiscovery)
+        sc->sc_wcl_scan_uid = scan_uid;
     req->uid = htole32(scan_uid);
 #else
     req->uid = htole32(nativeScan.pending ? nativeScan.uid : 0);
@@ -18355,6 +18370,8 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
 #ifdef AIRPORT_WCL
         if (sc->sc_scan_uid == scan_uid)
             sc->sc_scan_uid = prev_uid;
+        if (sc->sc_wcl_scan_uid == scan_uid)
+            sc->sc_wcl_scan_uid = 0;
 #endif
         ::free(req);
         return err;
@@ -18400,6 +18417,8 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
 #ifdef AIRPORT_WCL
     if (err && sc->sc_scan_uid == scan_uid)
         sc->sc_scan_uid = prev_uid;
+    if (err && sc->sc_wcl_scan_uid == scan_uid)
+        sc->sc_wcl_scan_uid = 0;
 #else
     if (err && normalScan && scanGeneration == sc->sc_generation)
         nativeNormalScanInFlight = false;
@@ -18471,6 +18490,8 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
     if (scan_uid == 0)
         scan_uid = ++sc->sc_scan_next_uid;
     sc->sc_scan_uid = scan_uid;
+    if (ic->ic_wcl_scan_requested && !awdlBackgroundScanActive && !awdlCountryDiscovery)
+        sc->sc_wcl_scan_uid = scan_uid;
     req->uid = htole32(scan_uid);
 #else
     req->uid = htole32(nativeScan.pending ? nativeScan.uid : 0);
@@ -18534,6 +18555,8 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
 #ifdef AIRPORT_WCL
         if (sc->sc_scan_uid == scan_uid)
             sc->sc_scan_uid = prev_uid;
+        if (sc->sc_wcl_scan_uid == scan_uid)
+            sc->sc_wcl_scan_uid = 0;
 #endif
         ::free(req);
         return err;
@@ -18573,6 +18596,8 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
 #ifdef AIRPORT_WCL
     if (err && sc->sc_scan_uid == scan_uid)
         sc->sc_scan_uid = prev_uid;
+    if (err && sc->sc_wcl_scan_uid == scan_uid)
+        sc->sc_wcl_scan_uid = 0;
 #else
     if (err && normalScan && scanGeneration == sc->sc_generation)
         nativeNormalScanInFlight = false;
@@ -19289,12 +19314,18 @@ iwx_umac_scan_abort(struct iwx_softc *sc)
 #ifdef AIRPORT_WCL
     const int generation = sc->sc_generation;
     const uint32_t abort_uid = sc->sc_scan_uid;
+#if defined(_ITLWMX_H) || defined(IWX_TEST_WCL_SCAN_UID)
+    const uint32_t abort_wcl_uid = sc->sc_wcl_scan_uid;
+#endif
     int err;
 
     cmd.uid = htole32(abort_uid);
     if (abort_uid != 0)
         sc->sc_scan_abort_uid = abort_uid;
     sc->sc_scan_uid = 0;
+#if defined(_ITLWMX_H) || defined(IWX_TEST_WCL_SCAN_UID)
+    sc->sc_wcl_scan_uid = 0;
+#endif
     sc->sc_scan_aborting = 1;
     err = iwx_send_cmd_pdu(sc,
                            IWX_WIDE_ID(IWX_LONG_GROUP, IWX_SCAN_ABORT_UMAC),
@@ -19305,6 +19336,10 @@ iwx_umac_scan_abort(struct iwx_softc *sc)
     if (err != 0) {
         if (sc->sc_scan_uid == 0 && abort_uid != 0) {
             sc->sc_scan_uid = abort_uid;
+#if defined(_ITLWMX_H) || defined(IWX_TEST_WCL_SCAN_UID)
+            if (sc->sc_wcl_scan_uid == 0 && abort_wcl_uid == abort_uid)
+                sc->sc_wcl_scan_uid = abort_wcl_uid;
+#endif
             if (sc->sc_scan_abort_uid == abort_uid)
                 sc->sc_scan_abort_uid = 0;
         }
@@ -22774,14 +22809,28 @@ awdlCoexRetarget(struct iwx_softc *sc)
             if (gen != sc->sc_generation)
                 return;
             if (err) {
+                awdlCoexLastMoveUS = now;
                 awdlCoexMovePending = false;
                 awdlCoexMultiState = "share-sf-failed";
                 rebuildIfDrained(ItlAWDL::MoveEnd::Untouched);
                 awdlCoexPublish();
                 return;
             }
+            auto restoreSfOnShareAbort = [&]() {
+                if (sc->sc_sf_state == IWX_SF_INIT_OFF &&
+                    gen == sc->sc_generation &&
+                    awdlCoexStationTransitionGen != gen &&
+                    ic->ic_state == IEEE80211_S_RUN &&
+                    sc->ns_nstate == IEEE80211_S_RUN &&
+                    !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR))) {
+                    (void)iwx_sf_config(sc, IWX_SF_FULL_ON);
+                }
+            };
             if (tok != awdlCoexToken || !awdlCoexAdded || (struct iwx_node *)ic->ic_bss != in ||
                 !in->in_phyctxt || !in->in_phyctxt->channel || !awdlCoexCanSharePhy(sc, in, wantChan, width)) {
+                restoreSfOnShareAbort();
+                if (gen != sc->sc_generation)
+                    return;
                 awdlCoexMovePending = false;
                 rebuildIfDrained(ItlAWDL::MoveEnd::Untouched);
                 awdlCoexPublish();
@@ -22798,7 +22847,12 @@ awdlCoexRetarget(struct iwx_softc *sc)
                     awdlCoexTxHalted = true;
                     awdlCoexMultiState = "share-unbind-uncertain";
                 } else {
+                    awdlCoexLastMoveUS = now;
                     awdlCoexMultiState = "share-unbind-refused";
+                    restoreSfOnShareAbort();
+                    if (gen != sc->sc_generation)
+                        return;
+                    rebuildIfDrained(ItlAWDL::MoveEnd::Untouched);
                 }
                 awdlCoexPublish();
                 return;
@@ -22827,7 +22881,12 @@ awdlCoexRetarget(struct iwx_softc *sc)
                         awdlCoexTxHalted = true;
                         awdlCoexMultiState = "share-restore-failed";
                     } else {
+                        awdlCoexLastMoveUS = now;
                         awdlCoexMultiState = "share-bind-refused";
+                        restoreSfOnShareAbort();
+                        if (gen != sc->sc_generation)
+                            return;
+                        rebuildIfDrained(ItlAWDL::MoveEnd::Untouched);
                     }
                 }
                 awdlCoexPublish();
@@ -22848,12 +22907,13 @@ awdlCoexRetarget(struct iwx_softc *sc)
                     awdlCoexTxHalted = true;
                     awdlCoexMultiState = "unshare-unbind-uncertain";
                 } else {
+                    awdlCoexLastMoveUS = now;
                     awdlCoexMultiState = "unshare-refused";
+                    rebuildIfDrained(ItlAWDL::MoveEnd::Untouched);
                 }
                 awdlCoexPublish();
                 return;
             }
-            awdlCoexPhyShared = false;
             struct ieee80211_channel *before = own->channel;
             own->channel = wantChan;
             awdlCoexPhyWidth = width;
@@ -22879,14 +22939,44 @@ awdlCoexRetarget(struct iwx_softc *sc)
             if (gen != sc->sc_generation)
                 return;
             if (err || status) {
-                awdlCoexBrokenGeneration = gen;
-                awdlCoexTxHalted = true;
-                awdlCoexMovePending = false;
-                awdlCoexMultiState = "unshare-bind-failed";
+                own->channel = before;
+                if (err) {
+                    awdlCoexBrokenGeneration = gen;
+                    awdlCoexTxHalted = true;
+                    awdlCoexMovePending = false;
+                    awdlCoexMultiState = "unshare-bind-uncertain";
+                } else {
+                    awdlCoexStationBinding(sc, in, true, handle, &bind);
+                    uint32_t restoreStatus = 0;
+                    const int restoreErr = iwx_send_cmd_pdu_status(sc, IWX_BINDING_CONTEXT_CMD,
+                                                                   sizeof(bind), &bind, &restoreStatus);
+                    if (gen != sc->sc_generation)
+                        return;
+                    awdlCoexMovePending = false;
+                    if (restoreErr || restoreStatus) {
+                        awdlCoexBrokenGeneration = gen;
+                        awdlCoexTxHalted = true;
+                        awdlCoexMultiState = "unshare-restore-failed";
+                    } else {
+                        awdlCoexLastMoveUS = now;
+                        awdlCoexMultiState = "unshare-bind-refused";
+                        rebuildIfDrained(ItlAWDL::MoveEnd::Untouched);
+                    }
+                }
                 awdlCoexPublish();
                 return;
             }
+            awdlCoexPhyShared = false;
             awdlCoexOwnChan = own->channel;
+            if (sc->sc_sf_state == IWX_SF_INIT_OFF &&
+                awdlCoexStationTransitionGen != gen &&
+                ic->ic_state == IEEE80211_S_RUN &&
+                sc->ns_nstate == IEEE80211_S_RUN &&
+                !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR))) {
+                (void)iwx_sf_config(sc, IWX_SF_FULL_ON);
+                if (gen != sc->sc_generation)
+                    return;
+            }
         }
         awdlCoexLastMoveUS = now;
         ++awdlCoexMoves;
@@ -23177,6 +23267,17 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
         }
     }
     const bool ownPhyBind = multi && !shared;
+    bool sfTurnedOff = false;
+    auto restoreSfIfNeeded = [&]() {
+        if (sfTurnedOff && sc->sc_sf_state == IWX_SF_INIT_OFF &&
+            gen == sc->sc_generation &&
+            awdlCoexStationTransitionGen != gen &&
+            ic->ic_state == IEEE80211_S_RUN &&
+            sc->ns_nstate == IEEE80211_S_RUN &&
+            !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR))) {
+            (void)iwx_sf_config(sc, IWX_SF_FULL_ON);
+        }
+    };
     if (add && !ownPhyBind) {
         // Synchronously disable Smart FIFO before modifying Binding 0 for multi-MAC sharing.
         const int sfErr = iwx_sf_config(sc, IWX_SF_INIT_OFF);
@@ -23190,7 +23291,11 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
             awdlCoexPublish();
             return sfErr;
         }
+        sfTurnedOff = (sc->sc_sf_state == IWX_SF_INIT_OFF);
         if (!stillWanted()) {
+            restoreSfIfNeeded();
+            if (gen != sc->sc_generation)
+                return ECANCELED;
             awdlCoexOwnChan = nullptr;
             awdlCoexMovePending = false;
             if (multi)
@@ -23214,10 +23319,13 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
             return err ? err : ECANCELED;
         if (!err && !stillWanted()) {
             // Made for a listener that is no longer wanted: take it away again.
-            if (awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_REMOVE) && gen == sc->sc_generation) {
+            const int rmErr = awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_REMOVE);
+            if (rmErr && gen == sc->sc_generation) {
                 ++awdlCoexTeardownErrors;
                 awdlCoexBrokenGeneration = gen;
             }
+            if (!rmErr)
+                restoreSfIfNeeded();
             if (gen == sc->sc_generation) {
                 if (multi)
                     awdlCoexMultiState = "add-cancelled";
@@ -23230,7 +23338,9 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
             // the context. Don't add it again until the firmware restarts.
             ++awdlCoexTeardownErrors;
             awdlCoexBrokenGeneration = gen;
-            awdlCoexPublish();
+            restoreSfIfNeeded();
+            if (gen == sc->sc_generation)
+                awdlCoexPublish();
             return err;
         }
         err = iwx_send_cmd_pdu_status(sc, IWX_BINDING_CONTEXT_CMD, sizeof(bind), &bind, &status);
@@ -23245,14 +23355,18 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
         if (err) {
             // Leave no context the binding doesn't know about. If that fails too, the firmware may still
             // have it, so nothing is added again until the firmware restarts.
-            if (gen == sc->sc_generation &&
-                (awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_REMOVE) || bindAmbiguous) && gen == sc->sc_generation) {
+            const bool rmMacFailed = (gen == sc->sc_generation &&
+                awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_REMOVE) != 0);
+            if (gen == sc->sc_generation && (rmMacFailed || bindAmbiguous)) {
                 ++awdlCoexTeardownErrors;
                 awdlCoexBrokenGeneration = gen;
                 if (ownPhyBind)
                     awdlCoexPhyUncertainGen = gen;
             }
-            awdlCoexPublish();
+            if (!bindAmbiguous && !rmMacFailed)
+                restoreSfIfNeeded();
+            if (gen == sc->sc_generation)
+                awdlCoexPublish();
             return err;
         }
         // -itlawdlcoexlowlat: before the last ownership check, so a removal or reassociation during this
@@ -23300,6 +23414,8 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
                 ++awdlCoexTeardownErrors;
                 awdlCoexBrokenGeneration = gen;
             }
+            if (!undoErr)
+                restoreSfIfNeeded();
             if (gen == sc->sc_generation) {
                 if (multi)
                     awdlCoexMultiState = "add-cancelled";
@@ -23382,7 +23498,8 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
                 return 0;
         }
         // Restore Smart FIFO only if staying associated after MAC 1 is removed.
-        if (!err && !macErr && wasShared && gen == sc->sc_generation &&
+        if (!err && !macErr && (wasShared || sc->sc_sf_state == IWX_SF_INIT_OFF) &&
+            gen == sc->sc_generation &&
             awdlCoexStationTransitionGen != gen &&
             ic->ic_state == IEEE80211_S_RUN && sc->ns_nstate == IEEE80211_S_RUN &&
             !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR))) {
@@ -23411,11 +23528,25 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
 }
 
 void ItlIwx::
+iwx_port_authorized(struct ieee80211com *ic)
+{
+    if (ic == NULL || ic->ic_softc == NULL)
+        return;
+    struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
+    if (sc->sc_flags & IWX_FLAG_SHUTDOWN)
+        return;
+    container_of(sc, ItlIwx, com)->awdlCoexScheduleStart(sc);
+}
+
+void ItlIwx::
 awdlCoexScheduleStart(struct iwx_softc *sc)
 {
     if (sc == NULL)
         return;
     if (awdlCoexProbe && awdlCoexWant && !awdlStopping &&
+        !awdlCoexAdded &&
+        awdlCoexAddingGen != sc->sc_generation &&
+        awdlCoexBrokenGeneration != sc->sc_generation &&
         !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)) &&
         sc->sc_ic.ic_state == IEEE80211_S_RUN &&
         awdlCoexStationReadyGen == sc->sc_generation &&
@@ -24494,41 +24625,43 @@ iwx_newstate_task(void *psc)
 #endif
     if (ostate == IEEE80211_S_SCAN) {
         if (nstate == ostate) {
-            if (sc->sc_flags & IWX_FLAG_SCANNING) {
 #ifdef AIRPORT_WCL
-                if (ic->ic_wcl_scan_preempt) {
-                    ic->ic_wcl_scan_preempt = 0;
-                    err = that->iwx_scan_abort(sc);
-                    if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
-                        splx(s);
-                        return;
-                    }
-                    if (err != 0) {
-                        ic->ic_wcl_scan_preempt = 0;
-                        goto out;
-                    }
-                    if (!ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested) {
-                        splx(s);
-                        return;
-                    }
-                    goto next_scan;
-                }
-                if (!ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested && arg == 0) {
-                    err = that->iwx_scan_abort(sc);
-                    if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
-                        splx(s);
-                        return;
-                    }
-                    if (err != 0)
-                        goto out;
-                    if (ic->ic_wcl_join_requested || ic->ic_wcl_scan_requested) {
-                        ic->ic_wcl_scan_preempt = 0;
-                        goto next_scan;
-                    }
+            if (ic->ic_wcl_scan_preempt &&
+                ((sc->sc_flags & IWX_FLAG_SCANNING) || sc->sc_scan_uid != 0)) {
+                ic->ic_wcl_scan_preempt = 0;
+                err = that->iwx_scan_abort(sc);
+                if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
                     splx(s);
                     return;
                 }
+                if (err != 0) {
+                    ic->ic_wcl_scan_preempt = 0;
+                    goto out;
+                }
+                if (!ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested) {
+                    splx(s);
+                    return;
+                }
+                goto next_scan;
+            }
+            if (((sc->sc_flags & IWX_FLAG_SCANNING) || sc->sc_scan_uid != 0) &&
+                !ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested && arg == 0) {
+                err = that->iwx_scan_abort(sc);
+                if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
+                    splx(s);
+                    return;
+                }
+                if (err != 0)
+                    goto out;
+                if (ic->ic_wcl_join_requested || ic->ic_wcl_scan_requested) {
+                    ic->ic_wcl_scan_preempt = 0;
+                    goto next_scan;
+                }
+                splx(s);
+                return;
+            }
 #endif
+            if (sc->sc_flags & IWX_FLAG_SCANNING) {
                 //                refcnt_rele_wake(&sc->task_refs);
                 splx(s);
                 return;
@@ -24614,8 +24747,16 @@ iwx_newstate_task(void *psc)
         case IEEE80211_S_SCAN:
         next_scan:
             err = that->iwx_scan(sc);
+            if (err == EBUSY) {
+                splx(s);
+                return;
+            }
             if (err)
                 break;
+#if defined(AIRPORT_WCL) && (defined(_ITLWMX_H) || defined(IWX_TEST_WCL_SCAN_UID))
+            if (ic->ic_wcl_scan_requested)
+                sc->sc_wcl_scan_uid = sc->sc_scan_uid;
+#endif
             //        refcnt_rele_wake(&sc->task_refs);
             splx(s);
             return;
@@ -24759,7 +24900,11 @@ iwx_endscan(struct iwx_softc *sc)
 
 #ifdef AIRPORT_WCL
     if (ic->ic_wcl_scan_preempt ||
-        (sc->sc_scan_uid == 0 && (sc->sc_scan_aborting || sc->sc_scan_abort_uid != 0))) {
+        (sc->sc_scan_uid == 0 && (sc->sc_scan_aborting || sc->sc_scan_abort_uid != 0))
+#if defined(_ITLWMX_H) || defined(IWX_TEST_WCL_SCAN_UID)
+        || (ic->ic_wcl_scan_requested && sc->sc_scan_uid != 0 && sc->sc_scan_uid != sc->sc_wcl_scan_uid)
+#endif
+        ) {
         sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
         return;
     }
@@ -25991,6 +26136,7 @@ iwx_stop(struct _ifnet *ifp)
     sc->sc_sf_state = IWX_SF_UNINIT;
 #ifdef AIRPORT_WCL
     sc->sc_scan_uid = 0;
+    sc->sc_wcl_scan_uid = 0;
     sc->sc_scan_abort_uid = 0;
     sc->sc_scan_aborting = 0;
 #endif
@@ -26084,6 +26230,13 @@ iwx_watchdog(struct _ifnet *ifp)
             ni->ni_m4_wait_ticks = 0;
             that->iwx_try_promote_port_on_run(sc);
         }
+    } else if (!(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)) &&
+               ic->ic_opmode == IEEE80211_M_STA &&
+               ic->ic_state == IEEE80211_S_RUN &&
+               ni != NULL &&
+               ni->ni_port_valid &&
+               !awdlCoexAdded) {
+        that->awdlCoexScheduleStart(sc);
     }
 }
 
@@ -26825,6 +26978,10 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 }
                 if (sc->sc_scan_uid == 0 || uid != sc->sc_scan_uid)
                     break;
+#if defined(_ITLWMX_H) || defined(IWX_TEST_WCL_SCAN_UID)
+                const bool wcl_waiting_for_other_uid =
+                    (sc->sc_ic.ic_wcl_scan_requested && uid != 0 && uid != sc->sc_wcl_scan_uid);
+#endif
 #endif
 #ifndef AIRPORT_WCL
                 if (!IWX_NOTIF_FITS(pkt, struct iwx_umac_scan_complete)) break;
@@ -26864,6 +27021,15 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
 #ifdef AIRPORT_WCL
                 if (sc->sc_scan_uid == uid)
                     sc->sc_scan_uid = 0;
+#if defined(_ITLWMX_H) || defined(IWX_TEST_WCL_SCAN_UID)
+                if (sc->sc_wcl_scan_uid == uid)
+                    sc->sc_wcl_scan_uid = 0;
+                if (wcl_waiting_for_other_uid && sc->sc_ic.ic_state == IEEE80211_S_SCAN) {
+                    sc->ns_nstate = IEEE80211_S_SCAN;
+                    sc->ns_arg = -1;
+                    iwx_add_task(sc, sc->sc_nswq, &sc->newstate_task);
+                }
+#endif
 #endif
                 break;
             }
@@ -27179,8 +27345,16 @@ iwx_notif_intr(struct iwx_softc *sc)
         iwx_rx_pkt(sc, data, &ml);
         sc->rxq.cur = (sc->rxq.cur + 1) % IWX_RX_MQ_RING_COUNT;
     }
+    const bool was_port_valid = (sc->sc_ic.ic_bss != NULL && sc->sc_ic.ic_bss->ni_port_valid != 0);
     if_input(&sc->sc_ic.ic_if, &ml);
     sc->sc_in_rx_intr--;
+    if (!was_port_valid &&
+        sc->sc_ic.ic_state == IEEE80211_S_RUN &&
+        sc->sc_ic.ic_bss != NULL &&
+        sc->sc_ic.ic_bss->ni_port_valid != 0 &&
+        !awdlCoexAdded) {
+        awdlCoexScheduleStart(sc);
+    }
     
     /*
      * Tell the firmware what we have processed.
@@ -29392,6 +29566,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     sc->sc_fw_key_table = 0;
 #ifdef AIRPORT_WCL
     sc->sc_scan_uid = 0;
+    sc->sc_wcl_scan_uid = 0;
     sc->sc_scan_next_uid = 0;
     sc->sc_scan_abort_uid = 0;
     sc->sc_scan_aborting = 0;
@@ -29413,6 +29588,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     ic->ic_bgscan_start = iwx_bgscan;
     ic->ic_set_key = iwx_set_key;
     ic->ic_delete_key = iwx_delete_key;
+    ic->ic_port_authorized = ItlIwx::iwx_port_authorized;
     
     /* Override 802.11 state transition machine. */
     sc->sc_newstate = ic->ic_newstate;

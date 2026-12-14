@@ -43,6 +43,7 @@ extracted = "\n\n".join([
     extract_fn(iwx_src, "void ItlIwx::\nawdlCoexRetarget("),
     extract_fn(iwx_src, "int ItlIwx::\nawdlCoexListener("),
     extract_fn(iwx_src, "void ItlIwx::\nawdlCoexScheduleStart("),
+    extract_fn(iwx_src, "void ItlIwx::\nawdlCoexCycleTask("),
     extract_fn(iwx_src, "void ItlIwx::\nawdlCoexStartTask("),
     extract_fn(iwx_src, "void ItlIwx::\nawdlCoexTxTask("),
     extract_fn(iwx_src, "void ItlIwx::\nawdlCoexDataPump("),
@@ -94,6 +95,7 @@ struct IORegistryEntry {
     }
     bool setProperty(const char *, const void *) { return true; }
     bool setProperty(const char *, bool) { return true; }
+    bool setProperty(const char *, uint32_t, unsigned) { return true; }
 };
 
 // PEER_SLOT
@@ -296,6 +298,7 @@ static void task_add(taskq *, task *t) { g_scheduled_tasks.push_back(t); }
 static void task_del(taskq *, task *t) { g_deleted_tasks.push_back(t); }
 struct CTimeout {};
 static void timeout_add_msec(CTimeout **, int) {}
+static void timeout_add_sec(CTimeout **, int) {}
 static void clock_interval_to_deadline(int, int, uint64_t *d) { *d = 1; }
 static int splnet() { return 0; }
 static void splx(int) {}
@@ -492,6 +495,9 @@ static uint8_t awdlCoexPeerSeq[16] = {};
 static uint8_t awdlCoexRateStep = 0;
 static uint32_t awdlCoexRateWindowOK = 0, awdlCoexRateWindowFailed = 0;
 static CTimeout *awdlCoexTxTimer = nullptr;
+static CTimeout *awdlCoexTimer = nullptr;
+static int awdlCoexCycleSecs = 10;
+static uint32_t awdlCoexCycleFlips = 0;
 static uint32_t awdlCoexCountryAnswered = 0, awdlCoexCountrySourceAnswered = 0;
 static char awdlCoexFaultSnapshot[160] = {};
 static ItlAWDL::PeerSchedule awdlCoexPeerSchedule;
@@ -671,6 +677,8 @@ static std::vector<CmdRecord> g_cmds;
 static std::vector<std::string> g_call_order;
 static uint32_t g_fail_bind_status = 0;
 static int g_fail_bind_at_call = -1;
+static int g_fail_sf_err = 0;
+static int g_fail_phy_err = 0;
 static int g_bind_calls = 0;
 static int g_tx_send_calls = 0;
 static bool g_in_notif_intr = false;
@@ -768,7 +776,7 @@ public:
         rec.phy_width = awdlCoexPhyWidth;
         g_cmds.push_back(rec);
         g_call_order.push_back("phy-" + std::to_string(ctxt->id));
-        return 0;
+        return g_fail_phy_err;
     }
     int iwx_send_cmd_pdu(iwx_softc *, uint32_t id, uint32_t flags, uint16_t, const void *data) {
         if (g_in_notif_intr) g_sync_listener_called_in_intr = true;
@@ -779,6 +787,7 @@ public:
             rec.sf = *static_cast<const iwx_sf_cfg_cmd *>(data);
             g_cmds.push_back(rec);
             g_call_order.push_back("sf-" + std::to_string(rec.sf.state) + (flags == 0 ? "-sync" : "-async"));
+            return g_fail_sf_err;
         } else if (id == IWX_MAC_CONTEXT_CMD) {
             rec.kind = "mac";
             rec.mac = *static_cast<const iwx_mac_ctx_cmd *>(data);
@@ -815,6 +824,7 @@ public:
     void awdlCoexRetarget(iwx_softc *);
     int awdlCoexListener(iwx_softc *, bool);
     void awdlCoexScheduleStart(iwx_softc *);
+    static void awdlCoexCycleTask(void *);
     static void awdlCoexStartTask(void *);
     static void awdlCoexTxTask(void *);
     void awdlCoexDataPump(iwx_softc *, unsigned = ~0U);
@@ -890,6 +900,7 @@ static void reset_env(ItlIwx &drv, iwx_node &bss) {
     awdlCoexLastMoveUS = 0;
     awdlCoexLastDataUS = 0;
     awdlCoexLastSyncUS = 0;
+    awdlCoexCycleFlips = 0;
     awdlCoexIdleSyncFrames = 0;
     awdlCoexAwSyncFrames = 0;
     awdlSchedSp = false;
@@ -908,6 +919,8 @@ static void reset_env(ItlIwx &drv, iwx_node &bss) {
     g_scheduled_tasks.clear();
     g_fail_bind_at_call = -1;
     g_fail_bind_status = 0;
+    g_fail_sf_err = 0;
+    g_fail_phy_err = 0;
     g_bind_calls = 0;
     g_tx_send_calls = 0;
     g_now_us = 100000000ULL;
@@ -1176,7 +1189,8 @@ int main() {
     }
     assert(u_sp < u_mod0 && u_mod0 < u_phy1 && u_phy1 < u_add1 && u_add1 < u_mac);
 
-    // Refusal rollback on Separate -> Shared: Binding 0 refused restores Binding 1!
+    // Refusal rollback on Separate -> Shared: Binding 0 refused restores Binding 1,
+    // sets awdlCoexLastMoveUS cooldown, and restores SF_FULL_ON!
     bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_80;
     bss.in_ni.ni_chan->ic_center_freq1 = 5775;
     g_now_us += kAwdlCoexMoveSettleUS + 1000000ULL;
@@ -1189,7 +1203,10 @@ int main() {
     g_fail_bind_status = 1;
     drv.awdlCoexRetarget(&sc);
     assert(!awdlCoexPhyShared && awdlCoexBrokenGeneration != sc.sc_generation);
-    assert(!g_call_order.empty() && g_call_order.back() == "bind-1-1"); // restored Binding 1!
+    assert(awdlCoexLastMoveUS == g_now_us);
+    assert(strcmp(awdlCoexMultiState, "share-bind-refused") == 0);
+    assert(sc.sc_sf_state == IWX_SF_FULL_ON);
+    assert(std::find(g_call_order.begin(), g_call_order.end(), "bind-1-1") != g_call_order.end()); // restored Binding 1!
     g_fail_bind_at_call = -1;
     g_fail_bind_status = 0;
 
@@ -1261,6 +1278,13 @@ int main() {
     assert(!awdlCoexAdded); // deferred!
     assert(g_scheduled_tasks.empty());
 
+    // Kill Mutant A5-start-task-no-port-defer: calling awdlCoexStartTask directly while RSNON
+    // and ni_port_valid == 0 MUST defer without calling awdlCoexListener!
+    const uint32_t addsBefore = awdlCoexAdds;
+    g_cmds.clear();
+    ItlIwx::awdlCoexStartTask(&sc);
+    assert(!awdlCoexAdded && awdlCoexAdds == addsBefore && g_cmds.empty());
+
     // Simulate M4 ACK inside iwx_notif_intr: must NOT call awdlCoexListener synchronously!
     iwx_tx_data m4txd{};
     m4txd.is_eapol_m4 = 1;
@@ -1323,7 +1347,141 @@ int main() {
     ItlIwx::awdlCoexTxTask(&sc);
     assert(awdlCoexIdleSyncFrames == 0);
 
-    printf("PASS awdl_shared_phy: RF matching, shared PHY0/Binding0, TSF A..D, Separate<->Shared transitions, async ni_port_valid, fault quiescence\n");
+    // -------------------------------------------------------------------------
+    // Case 6 (N4): awdlCoexCycleTask portReady check, Shared->Separate failure
+    //            keeping awdlCoexPhyShared, refused cooldown, and SF restore
+    // -------------------------------------------------------------------------
+    // 6a: awdlCoexCycleTask must NEVER turn AWDL ON before portReady!
+    reset_env(drv, bss);
+    sc.sc_ic.ic_flags = IEEE80211_F_RSNON;
+    bss.in_ni.ni_port_valid = 0;
+    bss.in_ni.ni_chan = &sc.sc_ic.ic_channels[149];
+    bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_80;
+    sc.sc_phyctxt[0].channel = bss.in_ni.ni_chan;
+    awdlCoexWant = false;
+    awdlCoexCycleFlips = 0;
+    ItlIwx::awdlCoexCycleTask(&sc);
+    assert(!awdlCoexWant && !awdlCoexAdded && awdlCoexCycleFlips == 0);
+
+    // When port becomes valid, cycle task can turn AWDL ON, and can turn OFF even if !portReady
+    bss.in_ni.ni_port_valid = 1;
+    ItlIwx::awdlCoexCycleTask(&sc);
+    assert(awdlCoexWant && awdlCoexAdded && awdlCoexCycleFlips == 1);
+    bss.in_ni.ni_port_valid = 0;
+    ItlIwx::awdlCoexCycleTask(&sc);
+    assert(!awdlCoexWant && !awdlCoexAdded && awdlCoexCycleFlips == 2);
+
+    // 6b: Shared -> Separate Binding 1 ADD refusal keeps awdlCoexPhyShared = true, restores Binding 0,
+    //     and sets awdlCoexLastMoveUS cooldown
+    reset_env(drv, bss);
+    bss.in_ni.ni_chan = &sc.sc_ic.ic_channels[149];
+    bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_80;
+    sc.sc_phyctxt[0].channel = bss.in_ni.ni_chan;
+    assert(drv.awdlCoexListener(&sc, true) == 0);
+    assert(awdlCoexPhyShared);
+    awdlSchedHandle = true;
+    assert(drv.awdlSchedHandleEnsure(&sc));
+    awdlCoexTxStaAdded = true;
+    sc.txq[1].ring_count = 16;
+    awdlCoexQueue = 1;
+
+    // Force safety unshare (STA switches to 160 MHz), Binding 1 ADD (call 2) refused cleanly
+    bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_160;
+    bss.in_ni.ni_chan->ic_center_freq1 = 5775 + 40;
+    g_now_us += 5000000ULL;
+    g_cmds.clear();
+    g_call_order.clear();
+    g_bind_calls = 0;
+    g_fail_bind_at_call = 2; // 1st is bind-0-2 (unshare), 2nd is bind-1-1 (add) -> refused
+    g_fail_bind_status = 1;
+    drv.awdlCoexRetarget(&sc);
+    assert(awdlCoexPhyShared == true);
+    assert(awdlCoexBrokenGeneration != sc.sc_generation);
+    assert(awdlCoexLastMoveUS == g_now_us);
+    assert(strcmp(awdlCoexMultiState, "unshare-bind-refused") == 0);
+    assert(!g_call_order.empty() && g_call_order.back() == "bind-0-2");
+    assert((g_cmds.back().bind.macs[1] & 0xff) == kAwdlCoexMacId);
+    assert((g_cmds.back().bind.macs[2] & 0xff) == kAwdlSchedHandleMacId);
+
+    // 6c: Shared -> Separate PHY 1 MODIFY failure keeps awdlCoexPhyShared = true
+    g_fail_bind_at_call = -1;
+    g_fail_bind_status = 0;
+    g_fail_phy_err = EIO;
+    drv.awdlCoexRetarget(&sc);
+    assert(awdlCoexPhyShared == true);
+    assert(awdlCoexPhyUncertainGen == sc.sc_generation);
+    assert(awdlCoexBrokenGeneration == sc.sc_generation);
+    g_fail_phy_err = 0;
+
+    // 6d: unshare-refused, share-sf-failed, and share-unbind-refused all set awdlCoexLastMoveUS
+    //     and share-unbind-refused restores SF_FULL_ON
+    reset_env(drv, bss);
+    bss.in_ni.ni_chan = &sc.sc_ic.ic_channels[149];
+    bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_80;
+    sc.sc_phyctxt[0].channel = bss.in_ni.ni_chan;
+    assert(drv.awdlCoexListener(&sc, true) == 0);
+    awdlCoexTxStaAdded = true; sc.txq[1].ring_count = 16; awdlCoexQueue = 1;
+    bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_160;
+    bss.in_ni.ni_chan->ic_center_freq1 = 5775 + 40;
+    g_now_us += 5000000ULL;
+    g_bind_calls = 0; g_fail_bind_at_call = 1; g_fail_bind_status = 1;
+    drv.awdlCoexRetarget(&sc);
+    assert(strcmp(awdlCoexMultiState, "unshare-refused") == 0);
+    assert(awdlCoexLastMoveUS == g_now_us);
+    g_fail_bind_at_call = -1; g_fail_bind_status = 0;
+
+    // Separate -> Shared: share-sf-failed and share-unbind-refused
+    reset_env(drv, bss);
+    bss.in_ni.ni_chan = &sc.sc_ic.ic_channels[149];
+    bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_80;
+    sc.sc_phyctxt[0].channel = bss.in_ni.ni_chan;
+    g_test_pick_own = 6; g_test_pick_width = IWX_PHY_VHT_CHANNEL_MODE20;
+    assert(drv.awdlCoexListener(&sc, true) == 0);
+    awdlCoexTxStaAdded = true; sc.txq[1].ring_count = 16; awdlCoexQueue = 1;
+    g_now_us += 11000000ULL;
+    g_test_pick_own = 149; g_test_pick_width = IWX_PHY_VHT_CHANNEL_MODE80;
+    g_fail_sf_err = EIO;
+    drv.awdlCoexRetarget(&sc);
+    assert(strcmp(awdlCoexMultiState, "share-sf-failed") == 0);
+    assert(awdlCoexLastMoveUS == g_now_us);
+    g_fail_sf_err = 0;
+
+    g_now_us += 11000000ULL;
+    g_bind_calls = 0; g_fail_bind_at_call = 1; g_fail_bind_status = 1;
+    drv.awdlCoexRetarget(&sc);
+    assert(strcmp(awdlCoexMultiState, "share-unbind-refused") == 0);
+    assert(awdlCoexLastMoveUS == g_now_us);
+    assert(sc.sc_sf_state == IWX_SF_FULL_ON);
+    g_fail_bind_at_call = -1; g_fail_bind_status = 0;
+
+    // 6e: awdlCoexListener(true) SF restore on refused add (both shared and fallback-same)
+    for (int pickOwn : {149, 0}) {
+        reset_env(drv, bss);
+        bss.in_ni.ni_chan = &sc.sc_ic.ic_channels[149];
+        bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_80;
+        sc.sc_phyctxt[0].channel = bss.in_ni.ni_chan;
+        sc.sc_sf_state = IWX_SF_FULL_ON;
+        g_test_pick_own = pickOwn;
+        g_test_pick_width = IWX_PHY_VHT_CHANNEL_MODE80;
+        g_bind_calls = 0; g_fail_bind_at_call = 1; g_fail_bind_status = 1;
+        assert(drv.awdlCoexListener(&sc, true) == EIO);
+        assert(!awdlCoexAdded);
+        assert(sc.sc_sf_state == IWX_SF_FULL_ON);
+        g_fail_bind_at_call = -1; g_fail_bind_status = 0;
+    }
+    // fallback-same succeed followed by remove restores SF_FULL_ON
+    reset_env(drv, bss);
+    bss.in_ni.ni_chan = &sc.sc_ic.ic_channels[149];
+    bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_80;
+    sc.sc_phyctxt[0].channel = bss.in_ni.ni_chan;
+    sc.sc_sf_state = IWX_SF_FULL_ON;
+    g_test_pick_own = 0;
+    assert(drv.awdlCoexListener(&sc, true) == 0);
+    assert(awdlCoexAdded && sc.sc_sf_state == IWX_SF_INIT_OFF);
+    assert(drv.awdlCoexListener(&sc, false) == 0);
+    assert(!awdlCoexAdded && sc.sc_sf_state == IWX_SF_FULL_ON);
+
+    printf("PASS awdl_shared_phy: RF matching, shared PHY0/Binding0, TSF A..D, Separate<->Shared transitions, async ni_port_valid, fault quiescence, N4 fixes, and mutant kills\n");
     return 0;
 }
 '''

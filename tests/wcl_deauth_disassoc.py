@@ -163,6 +163,8 @@ public:
     HalService *fHalService = nullptr;
     bool wclStopping = false;
     bool portAuthorized = false;
+    bool wclPortAuthorizedNotified = false;
+    bool wclScanAbortPending = false;
     bool wclFirstBeaconHeld = false;
     bool firstBeaconNotified = false;
     bool wclLinkIndicated = false;

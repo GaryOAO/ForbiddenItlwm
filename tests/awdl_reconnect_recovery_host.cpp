@@ -64,7 +64,7 @@ struct ieee80211com { ieee80211_state ic_state = IEEE80211_S_RUN;
     uint32_t ic_flags = 0;
     ieee80211_node *ic_bss = nullptr; ieee80211_channel ic_channels[256]; };
 struct Ring {};
-struct iwx_softc { ieee80211com sc_ic; int sc_generation = 7, sc_flags = 0;
+struct iwx_softc { ieee80211com sc_ic; int sc_generation = 7, sc_flags = 0, sc_sf_state = IWX_SF_UNINIT;
     ieee80211_state ns_nstate = IEEE80211_S_AUTH; int ns_arg = 0, init_task = 0;
     int sc_enabled_capa[2] = {}; iwx_phy_ctxt sc_phyctxt[2]; Ring txq[4];
     std::function<void(ieee80211com *, ieee80211_state, int)> sc_newstate; };
@@ -192,7 +192,7 @@ public:
     static void awdlCoexPublish() {}
     int awdlCoexPickOwn(iwx_softc *, uint8_t *) { return 0; }
     int iwx_phy_ctxt_cmd(iwx_softc *, iwx_phy_ctxt *, int, int, int, int) { return 0; }
-    int iwx_sf_config(iwx_softc *, int) { return 0; }
+    int iwx_sf_config(iwx_softc *sc, int st) { sc->sc_sf_state = st; return 0; }
     void awdlCoexScheduleStart(iwx_softc *) {}
     uint8_t iwx_lookup_cmd_ver(iwx_softc *, int, int) { return 1; }
     int awdlSchedHandleMac(iwx_softc *, uint32_t) { return 0; }   // unreachable here

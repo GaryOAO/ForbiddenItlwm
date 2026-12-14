@@ -149,11 +149,24 @@ wcl_scan_complete_guard = '''#ifdef AIRPORT_WCL
                 }
                 if (sc->sc_scan_uid == 0 || uid != sc->sc_scan_uid)
                     break;
+#if defined(_ITLWMX_H) || defined(IWX_TEST_WCL_SCAN_UID)
+                const bool wcl_waiting_for_other_uid =
+                    (sc->sc_ic.ic_wcl_scan_requested && uid != 0 && uid != sc->sc_wcl_scan_uid);
+#endif
 #endif
 '''
 wcl_scan_complete_clear = '''#ifdef AIRPORT_WCL
                 if (sc->sc_scan_uid == uid)
                     sc->sc_scan_uid = 0;
+#if defined(_ITLWMX_H) || defined(IWX_TEST_WCL_SCAN_UID)
+                if (sc->sc_wcl_scan_uid == uid)
+                    sc->sc_wcl_scan_uid = 0;
+                if (wcl_waiting_for_other_uid && sc->sc_ic.ic_state == IEEE80211_S_SCAN) {
+                    sc->ns_nstate = IEEE80211_S_SCAN;
+                    sc->ns_arg = -1;
+                    iwx_add_task(sc, sc->sc_nswq, &sc->newstate_task);
+                }
+#endif
 #endif
 '''
 wcl_scan_iter_guard = '''#ifdef AIRPORT_WCL

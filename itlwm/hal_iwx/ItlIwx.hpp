@@ -496,6 +496,7 @@ public:
     void   awdlApplyMacAddress(struct iwx_softc *, const uint8_t *);
     int    awdlCoexListener(struct iwx_softc *, bool add);
     static void    awdlCoexStartTask(void *);
+    static void    iwx_port_authorized(struct ieee80211com *);
     void   awdlCoexScheduleStart(struct iwx_softc *);
     int    awdlCoexMacSend(struct iwx_softc *, uint32_t action);
     int    awdlCoexTxSetup(struct iwx_softc *);

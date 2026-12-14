@@ -54,6 +54,9 @@ skywalk_fns = "\n\n".join([
 crypto_fns = extract_fn(crypto_src, "void\nieee80211_crypto_clear_groupkeys(")
 
 program = r"""
+#define IWX_TEST_BA_EXTENDED 1
+#define IWX_TEST_M4_PORT_SYNC 1
+#define IWX_TEST_WCL_SCAN_UID 1
 #include <sys/queue.h>
 #include <cassert>
 #include <cerrno>
@@ -371,6 +374,7 @@ struct iwx_diag_stats {
     uint32_t key_timeout = 0;
     uint32_t m4_acked_count = 0;
     uint32_t rekey_count = 0;
+    uint16_t sta_tid_ba_mask = 0;
 };
 
 struct iwx_rx_data { int dummy = 0; };
@@ -410,7 +414,14 @@ struct iwx_softc {
     struct iwx_diag_stats sc_diag;
     struct iwx_tx_ring txq[IWX_MAX_TVQM_QUEUES];
     struct iwx_rx_ring rxq;
-    struct { uint16_t start_tidmask = 0; uint16_t stop_tidmask = 0; uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; } ba_rx, ba_tx;
+    struct {
+        uint16_t start_tidmask = 0;
+        uint16_t stop_tidmask = 0;
+        uint16_t stop_qid[IWX_MAX_TID_COUNT] = {};
+        uint8_t lock_retries = 0;
+        int lock_retry_to = 0;
+    } ba_rx, ba_tx;
+    static void timeout_del(int *) {}
     struct { uint16_t qid = IWX_INVALID_QUEUE; } sc_tid_data[17];
     struct iwx_rxba_data sc_rxba_data[IWX_MAX_BAID];
     struct iwx_phy_ctxt sc_phyctxt[1];
@@ -426,6 +437,7 @@ struct iwx_softc {
     int sc_tx_timer = 0;
 #ifdef AIRPORT_WCL
     uint32_t sc_scan_uid = 0;
+    uint32_t sc_wcl_scan_uid = 0;
     uint32_t sc_scan_next_uid = 0;
     uint32_t sc_scan_abort_uid = 0;
     uint8_t sc_scan_aborting = 0;
@@ -470,6 +482,8 @@ static int ieee80211_new_state(struct ieee80211com *ic, enum ieee80211_state nst
     return 0;
 }
 
+static int g_awdl_start_calls = 0;
+static void timeout_del(int *) {}
 static int g_delete_key_calls = 0;
 static void tracked_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni, struct ieee80211_key *k);
 
@@ -619,7 +633,8 @@ public:
     int iwx_rm_sta_cmd(struct iwx_softc *, struct iwx_node *);
     int iwx_rm_sta(struct iwx_softc *, struct iwx_node *);
     int iwx_deauth(struct iwx_softc *);
-    void awdlCoexScheduleStart(struct iwx_softc *) {}
+    void awdlCoexScheduleStart(struct iwx_softc *) { ++g_awdl_start_calls; }
+    void iwx_try_promote_port_on_run(struct iwx_softc *) {}
     static void iwx_newstate_task(void *);
     static int iwx_newstate(struct ieee80211com *, enum ieee80211_state, int);
     void iwx_stop(struct _ifnet *);
@@ -735,6 +750,7 @@ static void reset_driver(ItlIwx &drv, iwx_node &bss) {
     g_if_input_hook = nullptr;
     g_mid_cmd_hook = nullptr;
     g_rm_sta_calls = 0;
+    g_awdl_start_calls = 0;
     g_stop_device_calls = 0;
     g_delete_key_calls = 0;
     g_link_state = LINK_STATE_DOWN;
@@ -1199,27 +1215,29 @@ int main() {
         assert(drv.iwx_install_key_sync(sc, &stale) == ESTALE);
         assert(g_key_cmds.empty());
 
-        // Mutant 4: stale queued item from old assoc_gen sharing k_id must NOT block clearing
-        // ni_tx_key_pending_mask when current assoc_gen's key completes
-        auto *old_item = static_cast<struct iwx_setkey_item *>(std::calloc(1, sizeof(struct iwx_setkey_item)));
-        old_item->ni = &bss.in_ni;
-        old_item->k = make_ccmp_key(0, false, 0x72);
-        old_item->gen = sc->sc_generation;
-        old_item->assoc_gen = sc->sc_assoc_gen; // assoc_gen = 1
-        TAILQ_INSERT_TAIL(&sc->sc_setkey_q, old_item, next);
+        // Kill Mutant A3-no-assocgen-q: keep stale queued item (assoc_gen = 1, k_id = 1)
+        // STILL IN sc_setkey_q while iwx_install_key_sync installs matching k_id = 1 on assoc_gen = 2!
+        sc->sc_assoc_gen = 1;
+        bss.in_ni.ni_assoc_gen = 1;
+        auto *stale_q = static_cast<struct iwx_setkey_item *>(std::calloc(1, sizeof(struct iwx_setkey_item)));
+        stale_q->ni = &bss.in_ni;
+        stale_q->k = make_ccmp_key(1, true, 0x72);
+        stale_q->gen = sc->sc_generation;
+        stale_q->assoc_gen = 1;
+        TAILQ_INSERT_TAIL(&sc->sc_setkey_q, stale_q, next);
 
-        sc->sc_assoc_gen++;
-        bss.in_ni.ni_assoc_gen = sc->sc_assoc_gen; // assoc_gen = 2
-        sc->sc_in_rx_intr = 1;
-        auto cur_ptk = make_ccmp_key(0, false, 0x73);
-        assert(ItlIwx::iwx_set_key(ic, &bss.in_ni, &cur_ptk) == EBUSY);
-        sc->sc_in_rx_intr = 0;
-        assert((bss.in_ni.ni_tx_key_pending_mask & (1U << 4)) != 0);
-
-        ItlIwx::iwx_setkey_task(sc);
+        sc->sc_assoc_gen = 2;
+        bss.in_ni.ni_assoc_gen = 2;
+        struct iwx_setkey_item cur_item{};
+        cur_item.ni = &bss.in_ni;
+        cur_item.k = make_ccmp_key(1, true, 0x73);
+        cur_item.gen = sc->sc_generation;
+        cur_item.assoc_gen = 2;
+        bss.in_ni.ni_tx_key_pending_mask = iwx_pending_key_bit(&cur_item.k);
+        assert(drv.iwx_install_key_sync(sc, &cur_item) == 0);
+        // Must clear pending bit even though assoc_gen=1 item for k_id=1 is still in sc_setkey_q!
         assert(bss.in_ni.ni_tx_key_pending_mask == 0);
-        assert(g_key_cmds.size() == 1);
-        assert(g_key_cmds[0].cmd.common.key[0] == 0x73);
+        assert(g_key_cmds.size() == 1 && g_key_cmds[0].cmd.common.key[0] == 0x73);
         drv.iwx_drain_setkey_q(sc);
     }
 
@@ -1233,12 +1251,25 @@ int main() {
         drv.gate.pre_action_hook = [&]() { sc->sc_generation++; };
         assert(ItlIwx::iwx_set_key(ic, &bss.in_ni, &ptk) == ENXIO);
         assert(g_key_cmds.empty());
+        assert(sc->sc_diag.key_failed == 1 && sc->sc_diag.key_submitted == 0);
+
+        // Off-gate during sc_in_rx_intr when sc_generation bumps before runAction:
+        // must fail with ENXIO (never queue into sc_setkey_q or return EBUSY)!
+        reset_driver(drv, bss);
+        sc->sc_in_rx_intr = 1;
+        drv.wl.in_gate = false;
+        drv.gate.pre_action_hook = [&]() { sc->sc_generation++; };
+        assert(ItlIwx::iwx_set_key(ic, &bss.in_ni, &ptk) == ENXIO);
+        assert(TAILQ_EMPTY(&sc->sc_setkey_q));
+        assert(bss.in_ni.ni_tx_key_pending_mask == 0);
+        assert(sc->sc_diag.key_failed == 1 && sc->sc_diag.key_submitted == 0);
 
         reset_driver(drv, bss);
         drv.wl.in_gate = false;
         drv.gate.pre_action_hook = [&]() { sc->sc_assoc_gen++; };
         assert(ItlIwx::iwx_set_key(ic, &bss.in_ni, &ptk) == ENXIO);
         assert(g_key_cmds.empty());
+        assert(sc->sc_diag.key_failed == 1 && sc->sc_diag.key_submitted == 0);
 
         // Valid off-gate snapshot succeeds inside gate
         reset_driver(drv, bss);
@@ -1246,6 +1277,32 @@ int main() {
         assert(ItlIwx::iwx_set_key(ic, &bss.in_ni, &ptk) == 0);
         assert(g_key_cmds.size() == 1 && g_key_cmds[0].in_gate);
         drv.wl.in_gate = true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 8b: Challenger edge case - PTK-RX implicit confirm inside iwx_notif_intr
+    //          schedules awdlCoexScheduleStart(sc) immediately when port becomes valid
+    // -----------------------------------------------------------------------
+    reset_driver(drv, bss);
+    {
+        uint16_t rb_stat = 1;
+        sc->rxq.stat = &rb_stat;
+        sc->rxq.cur = 0;
+        ic->ic_state = IEEE80211_S_RUN;
+        bss.in_ni.ni_port_valid = 0;
+        awdlCoexAdded = false;
+        g_awdl_start_calls = 0;
+        g_if_input_hook = [&](struct iwx_softc *, struct mbuf_list *) {
+            bss.in_ni.ni_port_valid = 1;
+        };
+        drv.iwx_notif_intr(sc);
+        assert(g_awdl_start_calls == 1);
+
+        // Subsequent RX interrupts after port was already valid do not re-trigger
+        rb_stat = 2;
+        g_if_input_hook = nullptr;
+        drv.iwx_notif_intr(sc);
+        assert(g_awdl_start_calls == 1);
     }
 
     // -----------------------------------------------------------------------

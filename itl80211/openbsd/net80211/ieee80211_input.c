@@ -650,6 +650,8 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
                             bool rekey = false;
                             (*ic->ic_event_handler)(ic, IEEE80211_EVT_PORT_AUTHORIZED, &rekey);
                         }
+                        if (ic->ic_port_authorized != NULL)
+                            (*ic->ic_port_authorized)(ic);
                     }
                 }
             } else if ((wh->i_fc[1] & IEEE80211_FC1_PROTECTED) ||

@@ -673,6 +673,7 @@ struct iwx_softc {
     struct iwx_diag_stats sc_diag;
 #ifdef AIRPORT_WCL
     uint32_t           sc_scan_uid;
+    uint32_t           sc_wcl_scan_uid;
     uint32_t           sc_scan_next_uid;
     uint32_t           sc_scan_abort_uid;
     uint8_t            sc_scan_aborting;

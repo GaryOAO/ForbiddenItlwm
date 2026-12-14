@@ -3546,7 +3546,6 @@ UInt64 AirportItlwm::resolveLinkSpeed() const
         if (ni->ni_chw == IEEE80211_CHAN_WIDTH_40)
             index += (IEEE80211_HT_RATESET_MIMO4_SGI + 1);
         const int txmcs = ni->ni_txmcs >= 0 ? ni->ni_txmcs : 0;
-        index += (txmcs / 16);
         const int nss = txmcs / 8 + 1;
         index += 2 * (nss - 1);
         if (index >= 0 && index < IEEE80211_HT_NUM_RATESETS) {

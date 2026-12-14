@@ -1944,6 +1944,26 @@ justcleanup:
 		case IEEE80211_S_RUN:
 			ieee80211_stop_ampdu_tx(ic, ni, mgt);
 			ieee80211_ba_del(ni);
+			if (ic->ic_opmode == IEEE80211_M_STA) {
+				ni->ni_flags &= ~(IEEE80211_NODE_TXRXPROT |
+				    IEEE80211_NODE_RXPROT |
+				    IEEE80211_NODE_TXMGMTPROT |
+				    IEEE80211_NODE_RXMGMTPROT);
+				ni->ni_port_valid = 0;
+				ni->ni_m4_gen = 0;
+				ni->ni_m4_acked = 0;
+				ni->ni_m4_wait_ticks = 0;
+				ni->ni_group_msg2_pending = 0;
+				ni->ni_tx_key_pending_mask = 0;
+				ni->ni_replaycnt_ok = 0;
+				if (ic->ic_flags & IEEE80211_F_RSNON) {
+					ieee80211_crypto_clear_groupkeys(ic);
+					if (ic->ic_delete_key != NULL) {
+						(*ic->ic_delete_key)(ic, ni,
+						    &ni->ni_pairwise_key);
+					}
+				}
+			}
 			IEEE80211_SEND_MGMT(ic, ni,
 			    IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 1);
 			break;

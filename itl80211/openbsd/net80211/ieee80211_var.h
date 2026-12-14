@@ -465,6 +465,7 @@ struct ieee80211com {
     u_int ic_wcl_join_channel;
 #endif
     void            (*ic_event_handler)(struct ieee80211com *, int, void *);
+    void            (*ic_port_authorized)(struct ieee80211com *);
 	CTimeout*		ic_bgscan_timeout;
 	uint32_t		ic_bgscan_fail;
 	u_int8_t		ic_myaddr[IEEE80211_ADDR_LEN];
