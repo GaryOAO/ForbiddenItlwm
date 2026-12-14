@@ -625,6 +625,7 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
                 break;
             case EBUSY:
                 deferlink = 1;
+                ni->ni_tx_key_pending_mask |= (1U << 4);
                 break;
             default:
                 reason = IEEE80211_REASON_AUTH_LEAVE;
@@ -667,6 +668,7 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
                     break;
                 case EBUSY:
                     deferlink = 1;
+                    ni->ni_tx_key_pending_mask |= (1U << (kid & 3));
                     break;
                 default:
                 reason = IEEE80211_REASON_AUTH_LEAVE;
@@ -708,6 +710,8 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
                     break;
                 case EBUSY:
                     deferlink = 1;
+                    ni->ni_tx_key_pending_mask |= (1U << (5 + (kid & 1)));
+                    ic->ic_igtk_kid = kid;
                     break;
                 default:
                     reason = IEEE80211_REASON_AUTH_LEAVE;
@@ -727,7 +731,9 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
             ++ni->ni_key_count == 2)
 #endif
         {
-            if (deferlink == 0) {
+            if ((ic->ic_caps & IEEE80211_C_TX_M4_ACK_WAIT) && !ni->ni_m4_acked)
+                deferlink = 1;
+            if (deferlink == 0 && ni->ni_tx_key_pending_mask == 0) {
                 DPRINTF(("marking port %s valid\n",
                          ether_sprintf(ni->ni_macaddr)));
                 ni->ni_port_valid = 1;
@@ -880,7 +886,8 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
     const u_int8_t *frm, *efrm;
     const u_int8_t *gtk, *igtk;
     u_int16_t info, kid, reason = 0;
-    int keylen;
+    u_int8_t gtk_kid = 0;
+    int keylen, defer_msg2 = 0;
     
 #ifndef IEEE80211_STA_ONLY
     if (ic->ic_opmode != IEEE80211_M_STA &&
@@ -952,6 +959,7 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
     
     /* map GTK to 802.11 key */
     kid = gtk[6] & 3;
+    gtk_kid = (u_int8_t)kid;
     k = &ic->ic_nw_keys[kid];
     if (ieee80211_must_update_group_key(k, &gtk[8], keylen)) {
         memset(k, 0, sizeof(*k));
@@ -966,7 +974,10 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
         /* install the GTK */
         switch ((*ic->ic_set_key)(ic, ni, k)) {
             case 0:
+                break;
             case EBUSY:
+                defer_msg2 = 1;
+                ni->ni_tx_key_pending_mask |= (1U << (kid & 3));
                 break;
             default:
                 reason = IEEE80211_REASON_AUTH_LEAVE;
@@ -1004,6 +1015,9 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
                     ic->ic_igtk_kid = kid;
                     break;
                 case EBUSY:
+                    defer_msg2 = 1;
+                    ni->ni_tx_key_pending_mask |= (1U << (5 + (kid & 1)));
+                    ic->ic_igtk_kid = kid;
                     break;
                 default:
                     reason = IEEE80211_REASON_AUTH_LEAVE;
@@ -1013,6 +1027,19 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
             ic->ic_igtk_kid = kid;
         }
     }
+    /* update the last seen value of the key replay counter field */
+    ni->ni_replaycnt = BE_READ_8(key->replaycnt);
+
+    if (ic->ic_if.if_flags & IFF_DEBUG)
+        XYLog("%s: received msg %d/%d of the %s handshake from %s\n",
+              ic->ic_if.if_xname, 1, 2, "group key",
+              ether_sprintf(ni->ni_macaddr));
+
+    if (defer_msg2 || ni->ni_tx_key_pending_mask != 0) {
+        ni->ni_group_msg2_pending = (uint8_t)(0x80 | (gtk_kid & 3));
+        return;
+    }
+
     if (info & EAPOL_KEY_SECURE) {
 #ifndef IEEE80211_STA_ONLY
         if (ic->ic_opmode != IEEE80211_M_IBSS ||
@@ -1026,13 +1053,6 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
             ni->ni_assoc_fail = 0;
         }
     }
-    /* update the last seen value of the key replay counter field */
-    ni->ni_replaycnt = BE_READ_8(key->replaycnt);
-    
-    if (ic->ic_if.if_flags & IFF_DEBUG)
-        XYLog("%s: received msg %d/%d of the %s handshake from %s\n",
-              ic->ic_if.if_xname, 1, 2, "group key",
-              ether_sprintf(ni->ni_macaddr));
     
     /* send message 2 to authenticator */
     (void)ieee80211_send_group_msg2(ic, ni, NULL);
@@ -1053,7 +1073,7 @@ ieee80211_recv_wpa_group_msg1(struct ieee80211com *ic,
     struct ieee80211_key *k;
     u_int16_t info;
     u_int8_t kid;
-    int keylen;
+    int keylen, defer_msg2 = 0;
     const uint8_t *gtk;
     
 #ifndef IEEE80211_STA_ONLY
@@ -1114,7 +1134,10 @@ ieee80211_recv_wpa_group_msg1(struct ieee80211com *ic,
         /* install the GTK */
         switch ((*ic->ic_set_key)(ic, ni, k)) {
             case 0:
+                break;
             case EBUSY:
+                defer_msg2 = 1;
+                ni->ni_tx_key_pending_mask |= (1U << (kid & 3));
                 break;
             default:
                 IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_DEAUTH,
@@ -1123,6 +1146,19 @@ ieee80211_recv_wpa_group_msg1(struct ieee80211com *ic,
                 return;
         }
     }
+    /* update the last seen value of the key replay counter field */
+    ni->ni_replaycnt = BE_READ_8(key->replaycnt);
+
+    if (ic->ic_if.if_flags & IFF_DEBUG)
+        XYLog("%s: received msg %d/%d of the %s handshake from %s\n",
+              ic->ic_if.if_xname, 1, 2, "group key",
+              ether_sprintf(ni->ni_macaddr));
+
+    if (defer_msg2 || ni->ni_tx_key_pending_mask != 0) {
+        ni->ni_group_msg2_pending = (uint8_t)(0x80 | (kid & 3));
+        return;
+    }
+
     if (info & EAPOL_KEY_SECURE) {
 #ifndef IEEE80211_STA_ONLY
         if (ic->ic_opmode != IEEE80211_M_IBSS ||
@@ -1136,13 +1172,6 @@ ieee80211_recv_wpa_group_msg1(struct ieee80211com *ic,
             ni->ni_assoc_fail = 0;
         }
     }
-    /* update the last seen value of the key replay counter field */
-    ni->ni_replaycnt = BE_READ_8(key->replaycnt);
-    
-    if (ic->ic_if.if_flags & IFF_DEBUG)
-        XYLog("%s: received msg %d/%d of the %s handshake from %s\n",
-              ic->ic_if.if_xname, 1, 2, "group key",
-              ether_sprintf(ni->ni_macaddr));
     
     /* send message 2 to authenticator */
     (void)ieee80211_send_group_msg2(ic, ni, k);

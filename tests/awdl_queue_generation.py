@@ -77,6 +77,9 @@ struct iwx_tx_data {
     Packet *m = nullptr;
     iwx_node *in = nullptr;
     uint32_t flags = 0;
+    uint8_t is_eapol_m4 = 0;
+    uint32_t m4_gen = 0;
+    uint32_t assoc_gen = 0;
 };
 struct iwx_tx_ring {
     int qid = 0;

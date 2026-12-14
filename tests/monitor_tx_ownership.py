@@ -28,13 +28,14 @@ program = r'''
 #include <AWDLProbePolicy.hpp>
 #include <cassert>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 struct Packet { unsigned frees = 0; };
 using mbuf_t = Packet*;
 static void mbuf_freem(Packet *p) { assert(p && !p->frees); ++p->frees; }
 struct ieee80211_node { unsigned references = 0; };
 struct iwx_node { ieee80211_node in_ni; };
-struct iwx_tx_data { Packet *m = nullptr; iwx_node *in = nullptr; };
+struct iwx_tx_data { Packet *m = nullptr; iwx_node *in = nullptr; uint8_t is_eapol_m4 = 0; uint32_t m4_gen = 0; uint32_t assoc_gen = 0; };
 struct Ifnet { int if_timer = 0; };
 struct ieee80211com { ieee80211_node *ic_bss = nullptr; Ifnet interface; };
 struct iwx_softc { ieee80211com sc_ic; int sc_generation = 1; int sc_tx_timer = 0; };

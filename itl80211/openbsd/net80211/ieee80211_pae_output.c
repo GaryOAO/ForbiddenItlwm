@@ -56,6 +56,14 @@
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_priv.h>
 
+#define IEEE80211_M4_TAG_MODULE "com.retropineaple.ForbiddenItlwm.m4"
+#define IEEE80211_M4_TAG_TYPE   1
+
+struct ieee80211_m4_tag {
+    uint32_t m4_gen;
+    uint32_t assoc_gen;
+};
+
 int		ieee80211_send_eapol_key(struct ieee80211com *ic, mbuf_t m,
                                  struct ieee80211_node *ni, const struct ieee80211_ptk *ptk);
 #ifndef IEEE80211_STA_ONLY
@@ -526,7 +534,30 @@ ieee80211_send_4way_msg4(struct ieee80211com *ic, struct ieee80211_node *ni)
         XYLog("%s: sending msg %d/%d of the %s handshake to %s\n",
                ic->ic_if.if_xname, 4, 4, "4-way",
                ether_sprintf(ni->ni_macaddr));
-    
+
+    if (ic->ic_caps & IEEE80211_C_TX_M4_ACK_WAIT) {
+        static mbuf_tag_id_t m4_tag_id = 0;
+        mbuf_tag_id_t tag_id = __atomic_load_n(&m4_tag_id, __ATOMIC_ACQUIRE);
+        if (tag_id == 0 &&
+            mbuf_tag_id_find(IEEE80211_M4_TAG_MODULE, &tag_id) == 0 &&
+            tag_id != 0) {
+            __atomic_store_n(&m4_tag_id, tag_id, __ATOMIC_RELEASE);
+        }
+        if (++ni->ni_m4_gen == 0)
+            ni->ni_m4_gen = 1;
+        ni->ni_m4_acked = 0;
+        if (tag_id != 0 && (mbuf_flags(m) & MBUF_PKTHDR)) {
+            struct ieee80211_m4_tag *m4_tag = NULL;
+            if (mbuf_tag_allocate(m, tag_id, IEEE80211_M4_TAG_TYPE,
+                                  sizeof(*m4_tag), MBUF_DONTWAIT,
+                                  (void **)&m4_tag) == 0 &&
+                m4_tag != NULL) {
+                m4_tag->m4_gen = ni->ni_m4_gen;
+                m4_tag->assoc_gen = ni->ni_assoc_gen;
+            }
+        }
+    }
+
     return ieee80211_send_eapol_key(ic, m, ni, &ni->ni_ptk);
 }
 

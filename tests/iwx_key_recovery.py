@@ -169,6 +169,8 @@ enum {
     IEEE80211_NODE_TXMGMTPROT = 1 << 12,
     IEEE80211_NODE_RXMGMTPROT = 1 << 13,
     IEEE80211_C_TX_M4_ACK_WAIT = 0x00400000,
+    IEEE80211_PROTO_RSN = 1 << 0,
+    IEEE80211_PROTO_WPA = 1 << 1,
     IEEE80211_F_BGSCAN = 1 << 0,
     IEEE80211_F_ASCAN = 1 << 1,
     IEEE80211_BA_AGREED = 2,
@@ -268,6 +270,7 @@ struct ieee80211_node {
     uint8_t ni_chw = IEEE80211_CHAN_WIDTH_20_NOHT;
     uint32_t ni_flags = 0;
     uint32_t ni_rsn_supp_state = 0;
+    u_int ni_rsnprotos = 0;
     enum ieee80211_cipher ni_rsncipher = IEEE80211_CIPHER_CCMP;
     enum ieee80211_cipher ni_rsngroupcipher = IEEE80211_CIPHER_CCMP;
     struct ieee80211_key ni_pairwise_key = {};
@@ -456,6 +459,7 @@ static void tracked_delete_key(struct ieee80211com *ic, struct ieee80211_node *n
 
 static void ieee80211_stop_ampdu_tx(struct ieee80211com *, struct ieee80211_node *, int) {}
 static void ieee80211_ba_del(struct ieee80211_node *) {}
+static int ieee80211_send_group_msg2(struct ieee80211com *, struct ieee80211_node *, const struct ieee80211_key *) { return 0; }
 static void ieee80211_delba_request(struct ieee80211com *, struct ieee80211_node *, int, int, int) {}
 static void ifq_clr_oactive(int *) {}
 static void ifq_flush(int *) {}
