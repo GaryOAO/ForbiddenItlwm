@@ -3864,6 +3864,10 @@ iwx_handle_m4_tx_done(struct iwx_softc *sc, struct iwx_tx_data *txd,
             if (ic->ic_opmode == IEEE80211_M_STA)
                 ic->ic_rsngroupcipher = ni->ni_rsngroupcipher;
             ieee80211_set_link_state(ic, LINK_STATE_UP);
+            if (ic->ic_event_handler != NULL) {
+                bool rekey = false;
+                (*ic->ic_event_handler)(ic, IEEE80211_EVT_PORT_AUTHORIZED, &rekey);
+            }
             container_of(sc, ItlIwx, com)->awdlCoexScheduleStart(sc);
         }
     } else if (status >= IWX_TX_STATUS_FAIL_INTERNAL_CROSSED_RETRY) {
@@ -9657,7 +9661,7 @@ bool itlAWDLExecPlan(uint8_t *out)
 // field names from monitorTimeline's log text): +0x00 u16 AwNumber (16 TU AWs), +0x08 Master (the node we sync to),
 // +0x0e TopMaster (the election root), +0x14 u32 big-endian FwAwStartTime in us (+16 384 per AW), +0x18
 // apple80211_channel of the slot as macOS's own sequence has it (sanityCheckAWStart compares channel and the band
-// bits 0x2018 with its sequence entry). +0x02..+0x07 zero (not read on this path).
+// bits 0x2018 with its sequence entry). +0x04 u32 sync role (1 = Master, 2 = Follower), +0x02..+0x03 zero.
 // false = nothing to post now (not running, macOS has AWDL off, or this extended AW was posted already).
 // itlAWDLAwStartFollowing: 1 when the last AW start synced to a peer, 0 when the driver was its own master
 // (AirportItlwmV2.cpp posts the role as event 46).
@@ -9692,6 +9696,8 @@ bool itlAWDLAwStart(uint8_t *out, uint64_t *nextInUS)
     out[1] = uint8_t(seq >> 8);
     const bool following = awdlSchedClock && awdlSchedElectionNow.following;
     itlAWDLAwStartFollowing = following ? 1 : 0;
+    const uint32_t syncState = following ? 2U : 1U;
+    memcpy(out + 0x04, &syncState, sizeof(syncState));
     memcpy(out + 0x08, following ? awdlSchedElectionNow.sync : awdlCoexAddr, 6);     // Master
     memcpy(out + 0x0e, following ? awdlSchedElectionNow.master : awdlCoexAddr, 6);   // TopMaster
     const uint32_t ts = uint32_t(start);
@@ -24000,6 +24006,7 @@ iwx_setkey_task(void *arg)
             ni->ni_tx_key_pending_mask == 0) {
             if (ni->ni_group_msg2_pending) {
                 const uint8_t kid = ni->ni_group_msg2_pending & 3;
+                const bool was_valid = (ni->ni_port_valid != 0);
                 ni->ni_group_msg2_pending = 0;
                 ni->ni_flags |= IEEE80211_NODE_TXRXPROT;
                 if (!ni->ni_port_valid) {
@@ -24011,6 +24018,10 @@ iwx_setkey_task(void *arg)
                         ieee80211_set_link_state(ic, LINK_STATE_UP);
                         that->awdlCoexScheduleStart(sc);
                     }
+                }
+                if (ic->ic_event_handler != NULL && ic->ic_state == IEEE80211_S_RUN) {
+                    bool rekey = was_valid;
+                    (*ic->ic_event_handler)(ic, IEEE80211_EVT_PORT_AUTHORIZED, &rekey);
                 }
                 const struct ieee80211_key *gk =
                     (ni->ni_rsnprotos == IEEE80211_PROTO_WPA) ?
@@ -24032,6 +24043,7 @@ iwx_setkey_task(void *arg)
                 if (!has_group_key && ni->ni_rsnprotos != IEEE80211_PROTO_WPA)
                     has_group_key = (ni->ni_flags & IEEE80211_NODE_TXRXPROT) != 0;
                 if (has_group_key) {
+                    const bool was_valid = (ni->ni_port_valid != 0);
                     ni->ni_flags |= IEEE80211_NODE_TXRXPROT;
                     if (!ni->ni_port_valid) {
                         ni->ni_port_valid = 1;
@@ -24042,6 +24054,11 @@ iwx_setkey_task(void *arg)
                             ieee80211_set_link_state(ic, LINK_STATE_UP);
                             that->awdlCoexScheduleStart(sc);
                         }
+                    }
+                    if (ic->ic_event_handler != NULL && ic->ic_state == IEEE80211_S_RUN &&
+                        (!was_valid || (copy.k.k_flags & IEEE80211_KEY_GROUP))) {
+                        bool rekey = was_valid;
+                        (*ic->ic_event_handler)(ic, IEEE80211_EVT_PORT_AUTHORIZED, &rekey);
                     }
                 }
             }

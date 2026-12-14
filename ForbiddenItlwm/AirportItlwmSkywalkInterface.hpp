@@ -541,6 +541,7 @@ private:
     bool assocNotified;
     bool firstBeaconNotified;
     bool portAuthorized;
+    bool wclPortAuthorizedNotified = false;
     // The first beacon of a personal network arrived before the four way
     // handshake was done, so the link status was held back until the port
     // was authorized.

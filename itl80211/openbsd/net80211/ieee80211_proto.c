@@ -1982,14 +1982,27 @@ justcleanup:
 			}
 #if defined(AIRPORT_WCL)
             if (ieee80211_wcl_run_raises_link(ic, ni)) {
+                ieee80211_set_link_state(ic, LINK_STATE_UP);
+                ni->ni_assoc_fail = 0;
+                if ((ic->ic_flags & IEEE80211_F_RSNON) && ni->ni_port_valid &&
+                    ic->ic_event_handler != NULL) {
+                    bool rekey = false;
+                    (*ic->ic_event_handler)(ic, IEEE80211_EVT_PORT_AUTHORIZED, &rekey);
+                }
+            }
 #elif defined(USE_APPLE_SUPPLICANT)
             {
+                ieee80211_set_link_state(ic, LINK_STATE_UP);
+                ni->ni_assoc_fail = 0;
+            }
 #elif (defined IO80211FAMILY_V2)
             if (ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms) ||
                 !(ic->ic_flags & IEEE80211_F_RSNON)) {
+                ieee80211_set_link_state(ic, LINK_STATE_UP);
+                ni->ni_assoc_fail = 0;
+            }
 #else
 			if (!(ic->ic_flags & IEEE80211_F_RSNON)) {
-#endif
 				/*
 				 * NB: When RSN is enabled, we defer setting
 				 * the link up until the port is valid.
@@ -1997,6 +2010,7 @@ justcleanup:
 				ieee80211_set_link_state(ic, LINK_STATE_UP);
 				ni->ni_assoc_fail = 0;
 			}
+#endif
             ni->ni_fails = 0;
             ni = ieee80211_find_node(ic, ni->ni_macaddr);
             if (ni)

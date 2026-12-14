@@ -182,6 +182,7 @@ enum {
     IEEE80211_GROUP_NKID = 6,
     EDCA_AC_BE = 0,
     LINK_STATE_UP = 1,
+    IEEE80211_EVT_PORT_AUTHORIZED = 10,
     IFF_UP = 0x1,
     IFF_RUNNING = 0x40,
 };

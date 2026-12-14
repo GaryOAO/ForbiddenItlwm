@@ -47,7 +47,7 @@ static int ieeeChanFlag2appleScanFlagVentura(int flags)
     return ret;
 }
 
-static int ieeeChanFlag2apple(int flags, int bw)
+static int ieeeChanFlag2apple(int flags, int bw, bool ext_abv = false)
 {
     int ret = 0;
     if (flags & IEEE80211_CHAN_2GHZ)
@@ -83,9 +83,10 @@ static int ieeeChanFlag2apple(int flags, int bw)
                 break;
             case IEEE80211_CHAN_WIDTH_40:
                 ret |= APPLE80211_C_FLAG_40MHZ;
-                if (flags & IEEE80211_CHAN_HT40U)
+                if ((flags & IEEE80211_CHAN_HT40U) || ext_abv)
                     ret |= APPLE80211_C_FLAG_EXT_ABV;
                 break;
+            case IEEE80211_CHAN_WIDTH_20_NOHT:
             case IEEE80211_CHAN_WIDTH_20:
                 ret |= APPLE80211_C_FLAG_20MHZ;
                 break;
@@ -268,6 +269,7 @@ void AirportItlwmSkywalkInterface::setGTK(const u_int8_t *gtk, size_t key_len, u
     if (ni == NULL)
         return;
 
+    bool gtk_updated = false;
     if (gtk != NULL) {
         if (kid >= IEEE80211_WEP_NKID) {
             XYLog("GTK kid out of range: %u\n", kid);
@@ -295,17 +297,20 @@ void AirportItlwmSkywalkInterface::setGTK(const u_int8_t *gtk, size_t key_len, u
             int res = (*ic->ic_set_key)(ic, ni, k);
             if (res == EBUSY) {
                 ni->ni_tx_key_pending_mask |= (1U << (kid & 3));
+                gtk_updated = true;
                 XYLog("setting GTK deferred (EBUSY)\n");
             } else if (res != 0) {
                 XYLog("setting GTK failed (%d)\n", res);
                 return;
             } else {
+                gtk_updated = true;
                 XYLog("setting GTK successfully\n");
             }
         }
     }
     
     if (ni->ni_tx_key_pending_mask == 0) {
+        const bool was_valid = (ni->ni_port_valid != 0);
         ni->ni_flags |= IEEE80211_NODE_TXRXPROT;
 #ifndef IEEE80211_STA_ONLY
         if (ic->ic_opmode != IEEE80211_M_IBSS ||
@@ -318,6 +323,13 @@ void AirportItlwmSkywalkInterface::setGTK(const u_int8_t *gtk, size_t key_len, u
             ni->ni_assoc_fail = 0;
             if (ic->ic_opmode == IEEE80211_M_STA)
                 ic->ic_rsngroupcipher = ni->ni_rsngroupcipher;
+#ifdef AIRPORT_WCL
+            if (!was_valid || gtk_updated)
+                notifyWCLPortAuthorized(was_valid);
+#else
+            (void)was_valid;
+            (void)gtk_updated;
+#endif
         }
     }
 }
@@ -576,12 +588,13 @@ getCHANNEL(struct apple80211_channel_data *cd)
     if (!cd)     // audit P-V03
         return kIOReturnBadArgument;
     struct ieee80211com * ic = fHalService->get80211Controller();
-    if (ic->ic_state == IEEE80211_S_RUN) {
+    if (ic->ic_state == IEEE80211_S_RUN && ic->ic_bss && ic->ic_bss->ni_chan) {
         memset(cd, 0, sizeof(apple80211_channel_data));
         cd->version = APPLE80211_VERSION;
         cd->channel.version = APPLE80211_VERSION;
         cd->channel.channel = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
-        cd->channel.flags = ieeeChanFlag2apple(ic->ic_bss->ni_chan->ic_flags, ic->ic_bss->ni_chw);
+        const bool ext_abv = ic->ic_bss->ni_chan->ic_center_freq1 > ic->ic_bss->ni_chan->ic_freq;
+        cd->channel.flags = ieeeChanFlag2apple(ic->ic_bss->ni_chan->ic_flags, ic->ic_bss->ni_chw, ext_abv);
         return kIOReturnSuccess;
     }
     return 6;

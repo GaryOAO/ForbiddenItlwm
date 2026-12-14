@@ -600,6 +600,7 @@ public:
     bool joinDeferred = false;
     AirportWCL::JoinRequest deferredJoin = {};
     bool portAuthorized = false;
+    bool wclPortAuthorizedNotified = false;
     bool assocNotified = false;
     bool firstBeaconNotified = false;
     bool wclFirstBeaconHeld = false;

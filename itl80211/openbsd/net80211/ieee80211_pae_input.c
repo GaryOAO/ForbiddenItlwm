@@ -403,7 +403,7 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
     const u_int8_t *frm, *efrm;
     const u_int8_t *rsnie1, *rsnie2, *rsnxe, *gtk, *igtk;
     u_int16_t info, reason = 0;
-    int keylen, deferlink = 0;
+    int keylen, deferlink = 0, new_ptk = 0, gtk_updated = 0;
     
 #ifndef IEEE80211_STA_ONLY
     if (ic->ic_opmode != IEEE80211_M_STA &&
@@ -603,6 +603,7 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
     if (ni->ni_rsncipher != IEEE80211_CIPHER_USEGROUP &&
         (ni->ni_flags & IEEE80211_NODE_RSN_NEW_PTK)) {
         u_int64_t prsc;
+        new_ptk = 1;
         
         /* check that key length matches that of pairwise cipher */
         keylen = ieee80211_cipher_keylen(ni->ni_rsncipher);
@@ -665,9 +666,11 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
             /* install the GTK */
             switch ((*ic->ic_set_key)(ic, ni, k)) {
                 case 0:
+                    gtk_updated = 1;
                     break;
                 case EBUSY:
                     deferlink = 1;
+                    gtk_updated = 1;
                     ni->ni_tx_key_pending_mask |= (1U << (kid & 3));
                     break;
                 default:
@@ -734,10 +737,15 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
             if ((ic->ic_caps & IEEE80211_C_TX_M4_ACK_WAIT) && !ni->ni_m4_acked)
                 deferlink = 1;
             if (deferlink == 0 && ni->ni_tx_key_pending_mask == 0) {
+                const int was_valid = ni->ni_port_valid;
                 DPRINTF(("marking port %s valid\n",
                          ether_sprintf(ni->ni_macaddr)));
                 ni->ni_port_valid = 1;
                 ieee80211_set_link_state(ic, LINK_STATE_UP);
+                if (ic->ic_event_handler != NULL && (!was_valid || new_ptk || gtk_updated)) {
+                    bool rekey = (was_valid != 0);
+                    (*ic->ic_event_handler)(ic, IEEE80211_EVT_PORT_AUTHORIZED, &rekey);
+                }
             }
             ni->ni_assoc_fail = 0;
             if (ic->ic_opmode == IEEE80211_M_STA)
@@ -887,7 +895,7 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
     const u_int8_t *gtk, *igtk;
     u_int16_t info, kid, reason = 0;
     u_int8_t gtk_kid = 0;
-    int keylen, defer_msg2 = 0;
+    int keylen, defer_msg2 = 0, key_updated = 0, was_valid = 0;
     
 #ifndef IEEE80211_STA_ONLY
     if (ic->ic_opmode != IEEE80211_M_STA &&
@@ -974,9 +982,11 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
         /* install the GTK */
         switch ((*ic->ic_set_key)(ic, ni, k)) {
             case 0:
+                key_updated = 1;
                 break;
             case EBUSY:
                 defer_msg2 = 1;
+                key_updated = 1;
                 ni->ni_tx_key_pending_mask |= (1U << (kid & 3));
                 break;
             default:
@@ -1013,9 +1023,11 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
                     ni->ni_flags |= IEEE80211_NODE_TXMGMTPROT;
                     ni->ni_flags |= IEEE80211_NODE_RXMGMTPROT;
                     ic->ic_igtk_kid = kid;
+                    key_updated = 1;
                     break;
                 case EBUSY:
                     defer_msg2 = 1;
+                    key_updated = 1;
                     ni->ni_tx_key_pending_mask |= (1U << (5 + (kid & 1)));
                     ic->ic_igtk_kid = kid;
                     break;
@@ -1040,6 +1052,7 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
         return;
     }
 
+    was_valid = ni->ni_port_valid;
     if (info & EAPOL_KEY_SECURE) {
 #ifndef IEEE80211_STA_ONLY
         if (ic->ic_opmode != IEEE80211_M_IBSS ||
@@ -1052,6 +1065,11 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
             ieee80211_set_link_state(ic, LINK_STATE_UP);
             ni->ni_assoc_fail = 0;
         }
+    }
+    if (ic->ic_event_handler != NULL &&
+        ((!was_valid && ni->ni_port_valid) || (was_valid && key_updated))) {
+        bool rekey = (was_valid != 0);
+        (*ic->ic_event_handler)(ic, IEEE80211_EVT_PORT_AUTHORIZED, &rekey);
     }
     
     /* send message 2 to authenticator */
@@ -1073,7 +1091,7 @@ ieee80211_recv_wpa_group_msg1(struct ieee80211com *ic,
     struct ieee80211_key *k;
     u_int16_t info;
     u_int8_t kid;
-    int keylen, defer_msg2 = 0;
+    int keylen, defer_msg2 = 0, key_updated = 0, was_valid = 0;
     const uint8_t *gtk;
     
 #ifndef IEEE80211_STA_ONLY
@@ -1134,9 +1152,11 @@ ieee80211_recv_wpa_group_msg1(struct ieee80211com *ic,
         /* install the GTK */
         switch ((*ic->ic_set_key)(ic, ni, k)) {
             case 0:
+                key_updated = 1;
                 break;
             case EBUSY:
                 defer_msg2 = 1;
+                key_updated = 1;
                 ni->ni_tx_key_pending_mask |= (1U << (kid & 3));
                 break;
             default:
@@ -1159,6 +1179,7 @@ ieee80211_recv_wpa_group_msg1(struct ieee80211com *ic,
         return;
     }
 
+    was_valid = ni->ni_port_valid;
     if (info & EAPOL_KEY_SECURE) {
 #ifndef IEEE80211_STA_ONLY
         if (ic->ic_opmode != IEEE80211_M_IBSS ||
@@ -1171,6 +1192,11 @@ ieee80211_recv_wpa_group_msg1(struct ieee80211com *ic,
             ieee80211_set_link_state(ic, LINK_STATE_UP);
             ni->ni_assoc_fail = 0;
         }
+    }
+    if (ic->ic_event_handler != NULL &&
+        ((!was_valid && ni->ni_port_valid) || (was_valid && key_updated))) {
+        bool rekey = (was_valid != 0);
+        (*ic->ic_event_handler)(ic, IEEE80211_EVT_PORT_AUTHORIZED, &rekey);
     }
     
     /* send message 2 to authenticator */

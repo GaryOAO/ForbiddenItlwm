@@ -8,6 +8,7 @@
 
 #include "ItlCountedCopy.hpp"
 #include "AirportItlwmV2.hpp"
+#include <ItlLinkMedium.hpp>
 #ifdef AIRPORT_WCL
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
@@ -2522,12 +2523,7 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
         ++itlInfraFeedsAw;
         self->reportInfraTraffic();
         auto awdl = static_cast<ItlAWDLInterface *>(self->fAWDLInterface);
-#if defined(ITL_VENTURA)
-        // Ventura 22H730: reportDataPathEvents' AW-start case copies the u32 at +0x04 into the peer manager's sync
-        // state (ivars +0x4104; printState: 0 Stopped, 1 Master, 2 Slave, 3 NeMaster). actionFrameProcessInput drops
-        // every action frame while it is 0, so no peer is ever added, and IO80211AWDLMulticastPeer::prepareForTransmit
-        // holds multicast (Sonoma's actionFrameProcessInput has no such check, 23J631). 1 when the driver is its own master,
-        // 2 when it follows a peer's clock, as the chip would report.
+        // Set +0x04 sync state across all macOS targets (1 = Master, 2 = Follower), matching 25G342.
         {
             const uint32_t syncState = itlAWDLAwStartFollowing ? 2 : 1;
             memcpy(ev + 4, &syncState, sizeof(syncState));
@@ -2537,7 +2533,6 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
                 self->setProperty("ItlwmAWDLAwStartSyncState", syncState, 32);
             }
         }
-#endif
         awdl->postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, ev, sizeof(ev), false);
         ++itlAwStartPosted;
         // D5: event 46 when the role changes, as the chip's master and slave events do.
@@ -3478,15 +3473,21 @@ bool AirportItlwm::createMediumTables(const IONetworkMedium **primary)
         return false;
     }
 
-    medium = IONetworkMedium::medium(kIOMediumIEEE80211, 54000000);
+    medium = IONetworkMedium::medium(kIOMediumEthernetAuto, 54000000);
+    if (!medium) {
+        mediumDict->release();
+        return false;
+    }
     IONetworkMedium::addMedium(mediumDict, medium);
     medium->release();
     if (primary) {
         *primary = medium;
     }
-    medium = IONetworkMedium::medium(kIOMediumIEEE80211None, 0);
-    IONetworkMedium::addMedium(mediumDict, medium);
-    medium->release();
+    medium = IONetworkMedium::medium(kIOMediumEthernetNone, 0);
+    if (medium) {
+        IONetworkMedium::addMedium(mediumDict, medium);
+        medium->release();
+    }
 
     bool result = publishMediumDictionary(mediumDict);
     if (!result) {
@@ -3502,6 +3503,68 @@ IOReturn AirportItlwm::selectMedium(const IONetworkMedium *medium) {
     return kIOReturnSuccess;
 }
 
+UInt64 AirportItlwm::resolveLinkSpeed() const
+{
+    if (!fHalService)
+        return ItlLinkMedium::kFallbackLinkSpeedBps;
+    struct ieee80211com *ic = fHalService->get80211Controller();
+    if (!ic || !ic->ic_bss)
+        return ItlLinkMedium::kFallbackLinkSpeedBps;
+    struct ieee80211_node *ni = ic->ic_bss;
+    uint64_t bps = 0;
+    if ((ni->ni_flags & IEEE80211_NODE_HE) && ni->ni_he_txrate_kbps > 0) {
+        bps = uint64_t(ni->ni_he_txrate_kbps) * 1000ULL;
+    } else if (ic->ic_curmode == IEEE80211_MODE_11AC && fHalService->getDriverInfo()) {
+        int index = ieee80211_node_supports_sgi(ni) ? 1 : 0;
+        int nss = fHalService->getDriverInfo()->getTxNSS();
+        if (nss < 1)
+            nss = 1;
+        switch (ni->ni_chw) {
+            case IEEE80211_CHAN_WIDTH_40:
+                index += 4;
+                break;
+            case IEEE80211_CHAN_WIDTH_80:
+                index += 8;
+                break;
+            case IEEE80211_CHAN_WIDTH_80P80:
+            case IEEE80211_CHAN_WIDTH_160:
+                index += 12;
+                break;
+            default:
+                break;
+        }
+        index += 2 * (nss - 1);
+        if (index >= 0 && index < IEEE80211_VHT_NUM_RATESETS) {
+            const struct ieee80211_vht_rateset *rs = &ieee80211_std_ratesets_11ac[index];
+            if (rs->nrates > 0) {
+                const uint32_t mcs = ni->ni_txmcs >= 0 ? uint32_t(ni->ni_txmcs) % rs->nrates : 0;
+                bps = uint64_t(rs->rates[mcs]) * 500000ULL;
+            }
+        }
+    } else if (ic->ic_curmode == IEEE80211_MODE_11N) {
+        int index = ieee80211_node_supports_sgi(ni) ? 1 : 0;
+        if (ni->ni_chw == IEEE80211_CHAN_WIDTH_40)
+            index += (IEEE80211_HT_RATESET_MIMO4_SGI + 1);
+        const int txmcs = ni->ni_txmcs >= 0 ? ni->ni_txmcs : 0;
+        index += (txmcs / 16);
+        const int nss = txmcs / 8 + 1;
+        index += 2 * (nss - 1);
+        if (index >= 0 && index < IEEE80211_HT_NUM_RATESETS) {
+            const struct ieee80211_ht_rateset *rs = &ieee80211_std_ratesets_11n[index];
+            if (rs->nrates > 0) {
+                const uint32_t mcs = uint32_t(txmcs % 8) % rs->nrates;
+                bps = uint64_t(rs->rates[mcs]) * 500000ULL;
+            }
+        }
+    } else if (ni->ni_rates.rs_nrates > 0) {
+        const int idx = (ni->ni_txrate >= 0 && ni->ni_txrate < ni->ni_rates.rs_nrates) ? ni->ni_txrate : 0;
+        const uint8_t rate500k = ni->ni_rates.rs_rates[idx] & IEEE80211_RATE_VAL;
+        if (rate500k > 0)
+            bps = uint64_t(rate500k) * 500000ULL;
+    }
+    return bps ? bps : ItlLinkMedium::kFallbackLinkSpeedBps;
+}
+
 bool AirportItlwm::
 setLinkStatus(UInt32 status, const IONetworkMedium * activeMedium, UInt64 speed, OSData * data)
 {
@@ -3509,7 +3572,23 @@ setLinkStatus(UInt32 status, const IONetworkMedium * activeMedium, UInt64 speed,
     if (status == currentStatus) {
         return true;
     }
-    bool ret = super::setLinkStatus(status, activeMedium, speed, data);
+    const uint32_t activeType = activeMedium ? activeMedium->getType() : 0U;
+    const uint64_t bssSpeed = (status & kIONetworkLinkActive) ? resolveLinkSpeed() : 0ULL;
+    uint32_t resolvedType = 0;
+    uint64_t resolvedSpeed = 0;
+    ItlLinkMedium::resolveMediumAndSpeed(status, activeType, speed, bssSpeed, resolvedType, resolvedSpeed);
+    const IONetworkMedium *resolvedMedium = activeMedium;
+    if (!resolvedMedium || resolvedMedium->getType() != resolvedType) {
+        if (const OSDictionary *dict = getMediumDictionary()) {
+            const IONetworkMedium *found = IONetworkMedium::getMediumWithType(dict, resolvedType);
+            if (found)
+                resolvedMedium = found;
+        }
+        if (!resolvedMedium && (status & kIONetworkLinkActive))
+            resolvedMedium = getCurrentMedium();
+    }
+    currentSpeed = resolvedSpeed;
+    bool ret = super::setLinkStatus(status, resolvedMedium, resolvedSpeed, data);
     currentStatus = status;
     if (fNetIf) {
         if (status & kIONetworkLinkActive) {
@@ -3536,9 +3615,18 @@ setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *ar
 {
     AirportItlwm *that = OSDynamicCast(AirportItlwm, target);
 #ifdef AIRPORT_WCL
-    that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
-    static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->handleWCLLink(
-        (IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp);
+    const IO80211LinkState linkState = (IO80211LinkState)(uint64_t)arg0;
+    const bool up = (linkState == kIO80211NetworkLinkUp);
+    if (that->fNetIf) {
+        that->fNetIf->setRunningState(up);
+        that->fNetIf->postMessage(APPLE80211_M_LINK_CHANGED, NULL, 0, false);
+        that->fNetIf->postMessage(APPLE80211_M_BSSID_CHANGED, NULL, 0, false);
+        that->fNetIf->postMessage(APPLE80211_M_SSID_CHANGED, NULL, 0, false);
+    }
+    if (that->bsdInterface)
+        that->bsdInterface->setLinkState(linkState);
+    if (that->fNetIf)
+        static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->handleWCLLink(up);
     return kIOReturnSuccess;
 #else
     IOReturn ret = that->fNetIf->setLinkState((IO80211LinkState)(uint64_t)arg0, (unsigned int)(uint64_t)arg1);

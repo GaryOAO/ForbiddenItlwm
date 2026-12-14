@@ -35,6 +35,7 @@ const char *wclMessageName(uint32_t id)
         case AirportWCL::DriverAvailable: return "DriverAvailable";
         case AirportWCL::AssocComplete: return "AssocComplete";
         case AirportWCL::LinkStatus: return "LinkStatus";
+        case AirportWCL::SupplicantEvent: return "SupplicantEvent";
         case AirportWCL::Deauth: return "Deauth";
         case AirportWCL::ScanDone: return "ScanDone";
         default: return nullptr;
@@ -219,6 +220,7 @@ IOReturn AirportItlwmSkywalkInterface::stopWCLGated(
 {
     auto self = static_cast<AirportItlwmSkywalkInterface *>(arg);
     self->portAuthorized = false;
+    self->wclPortAuthorizedNotified = false;
     self->updateWCLLinkQuality(true);
     self->wclStopping = true;
     return kIOReturnSuccess;
@@ -584,7 +586,57 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
         return;
     *metadata = {};
     metadata->ieLength = uint32_t(length);
-    metadata->channelSpec = uint16_t(channel | (IEEE80211_IS_CHAN_5GHZ(node->ni_chan) ? 0xd000 : 0x1000));
+    unsigned widthMHz = 20;
+    unsigned centerChannel = channel;
+    bool extAbove = true;
+    const bool fiveGHz = IEEE80211_IS_CHAN_5GHZ(node->ni_chan);
+    switch (node->ni_chw) {
+        case IEEE80211_CHAN_WIDTH_160:
+            widthMHz = 160;
+            if (node->ni_chan->ic_center_freq1)
+                centerChannel = ieee80211_mhz2ieee(node->ni_chan->ic_center_freq1, node->ni_chan->ic_flags);
+            break;
+        case IEEE80211_CHAN_WIDTH_80:
+        case IEEE80211_CHAN_WIDTH_80P80:
+            widthMHz = 80;
+            if (node->ni_chan->ic_center_freq1)
+                centerChannel = ieee80211_mhz2ieee(node->ni_chan->ic_center_freq1, node->ni_chan->ic_flags);
+            break;
+        case IEEE80211_CHAN_WIDTH_40:
+            widthMHz = 40;
+            if (node->ni_chan->ic_center_freq1) {
+                centerChannel = ieee80211_mhz2ieee(node->ni_chan->ic_center_freq1, node->ni_chan->ic_flags);
+                extAbove = node->ni_chan->ic_center_freq1 >= node->ni_chan->ic_freq;
+            } else {
+                extAbove = (node->ni_htop0 & IEEE80211_HTOP0_SCO_MASK) != IEEE80211_HTOP0_SCO_SCB;
+                centerChannel = extAbove ? (channel + 2) : (channel > 2 ? channel - 2 : channel);
+            }
+            break;
+        case IEEE80211_CHAN_WIDTH_20:
+            widthMHz = 20;
+            break;
+        default:
+            if ((node->ni_flags & IEEE80211_NODE_VHTCAP) && node->ni_vht_chan1) {
+                if (node->ni_vht_chanwidth == IEEE80211_VHT_CHANWIDTH_160MHZ) {
+                    widthMHz = 160;
+                    centerChannel = node->ni_vht_chan1;
+                } else if (node->ni_vht_chanwidth == IEEE80211_VHT_CHANWIDTH_80MHZ) {
+                    widthMHz = 80;
+                    centerChannel = node->ni_vht_chan1;
+                }
+            }
+            if (widthMHz == 20 && (node->ni_flags & IEEE80211_NODE_HTCAP) &&
+                (node->ni_htcaps & IEEE80211_HTCAP_CBW20_40)) {
+                const uint8_t sco = node->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
+                if (sco == IEEE80211_HTOP0_SCO_SCA || sco == IEEE80211_HTOP0_SCO_SCB) {
+                    widthMHz = 40;
+                    extAbove = (sco == IEEE80211_HTOP0_SCO_SCA);
+                    centerChannel = extAbove ? (channel + 2) : (channel > 2 ? channel - 2 : channel);
+                }
+            }
+            break;
+    }
+    metadata->channelSpec = AirportWCL::encodeChannelSpec(channel, fiveGHz, widthMHz, centerChannel, extAbove);
     metadata->channel = channel;
     uint32_t ssidLength = node->ni_esslen;
     const uint8_t *ssid = node->ni_essid;
@@ -914,7 +966,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     explicit_bzero(&join, sizeof(join));
     wclBssValid = false;
     joinPending = true;
-    assocNotified = firstBeaconNotified = portAuthorized = false;
+    assocNotified = firstBeaconNotified = portAuthorized = wclPortAuthorizedNotified = false;
     wclFirstBeaconHeld = false;
     wclAssociatedBeacons = 0;
     bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
@@ -992,6 +1044,7 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
 {
     ieee80211com *ic = fHalService->get80211Controller();
     portAuthorized = false;
+    wclPortAuthorizedNotified = false;
     updateWCLLinkQuality(true);
     joinPending = false;
     joinDeferred = false;
@@ -1135,6 +1188,20 @@ void AirportItlwmSkywalkInterface::resetWCLAssociation()
     bzero(ic->ic_des_essid, sizeof(ic->ic_des_essid));
 }
 
+void AirportItlwmSkywalkInterface::notifyWCLPortAuthorized(bool rekey)
+{
+    if (wclStopping || !fHalService)
+        return;
+    ieee80211com *ic = fHalService->get80211Controller();
+    if (!ic || !(ic->ic_flags & IEEE80211_F_RSNON))
+        return;
+    if (!rekey && wclPortAuthorizedNotified)
+        return;
+    wclPortAuthorizedNotified = true;
+    struct AirportWCL::SupplicantEvent ev = AirportWCL::makeSupplicantEvent(ic->ic_wcl_enterprise, rekey, true);
+    wclPost(AirportWCL::SupplicantEvent, &ev, sizeof(ev), true);
+}
+
 void AirportItlwmSkywalkInterface::handleWCLLink(bool up)
 {
     if (wclStopping)
@@ -1212,6 +1279,7 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
         }
         case IEEE80211_EVT_DRIVER_RESET_BEGIN: {
             portAuthorized = false;
+            wclPortAuthorizedNotified = false;
             updateWCLLinkQuality(true);
             if (ic->ic_wcl_mac_reconfig) {
                 break;
@@ -1227,6 +1295,7 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 finishWCLScan(ic->ic_wcl_mac_reconfig ? kIOReturnAborted : kIOReturnOffline);
                 finishWCLJoin(1, 0, kIOReturnOffline);
                 portAuthorized = false;
+                wclPortAuthorizedNotified = false;
                 AirportWCL::resetLinkQuality(wclLinkQualityReported, [this](int32_t quality) {
                     itlReportLinkQuality(static_cast<IOSkywalkNetworkInterface *>(this), uint32_t(quality));
                 });
@@ -1401,11 +1470,17 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 memcpy(event.bssid, joinBSSID, 6);
                 event.driverStatus = event.status ? kIOReturnError : kIOReturnSuccess;
                 assocNotified = !event.status;
+                wclPortAuthorizedNotified = false;
                 wclPost(AirportWCL::AssocComplete, &event, sizeof(event), true);
                 if (event.status)
                     finishWCLJoin(event.status, 0, kIOReturnError);
             }
             break;
+        case IEEE80211_EVT_PORT_AUTHORIZED: {
+            const bool rekey = data ? *static_cast<const bool *>(data) : false;
+            notifyWCLPortAuthorized(rekey);
+            break;
+        }
         case IEEE80211_EVT_STA_DEAUTH: {
             portAuthorized = false;
             updateWCLLinkQuality(true);
@@ -1501,6 +1576,8 @@ IOReturn AirportItlwmSkywalkInterface::setWCL_LINK_STATE_UPDATE(apple80211_wcl_u
         uint32_t debounce = AirportWCL::read32(bytes + 12);
         setCurrentApAddress(nullptr);
         setLinkState(kIO80211NetworkLinkDown, 0, debounce != 0, debounce);
+        setProperty("IO80211RSNDone", kOSBooleanFalse);
+        wclPortAuthorizedNotified = false;
     }
     IOReturn status = kIOReturnSuccess;
 #else

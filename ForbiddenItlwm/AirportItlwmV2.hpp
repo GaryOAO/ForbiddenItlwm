@@ -208,6 +208,7 @@ public:
     virtual IO80211VirtualInterface *createVirtualInterface(ether_addr *, UInt) override;
 
     bool createMediumTables(const IONetworkMedium **primary);
+    UInt64 resolveLinkSpeed() const;
     void releaseAll();
     void watchdogAction(IOTimerEventSource *timer);
     void publishRxErrors();

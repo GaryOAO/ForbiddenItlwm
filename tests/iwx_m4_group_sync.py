@@ -346,6 +346,7 @@ enum {
     RNSA_SUPP_PTKDONE = 3,
     LINK_STATE_DOWN = 0,
     LINK_STATE_UP = 1,
+    IEEE80211_EVT_PORT_AUTHORIZED = 10,
     IFF_UP = 0x1,
     IFF_RUNNING = 0x40,
     IFF_DEBUG = 0x04,
@@ -548,6 +549,7 @@ struct ieee80211com {
     int (*ic_newstate)(struct ieee80211com *, enum ieee80211_state, int) = nullptr;
     int (*ic_set_key)(struct ieee80211com *, struct ieee80211_node *, struct ieee80211_key *) = nullptr;
     void (*ic_delete_key)(struct ieee80211com *, struct ieee80211_node *, struct ieee80211_key *) = nullptr;
+    void (*ic_event_handler)(struct ieee80211com *, int, void *) = nullptr;
 #ifdef AIRPORT_WCL
     uint64_t ic_wcl_tx_packets[4] = {};
 #endif

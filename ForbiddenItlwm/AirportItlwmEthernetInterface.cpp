@@ -153,10 +153,13 @@ bpfTap(ifnet_t interface, u_int32_t data_link_type, bpf_tap_mode direction)
 bool AirportItlwmEthernetInterface::
 setLinkState(IO80211LinkState state)
 {
+    ifnet_t ifp = getIfnet();
+    if (!ifp)
+        return false;
     if (state == kIO80211NetworkLinkUp) {
-        ifnet_set_flags(getIfnet(), ifnet_flags(getIfnet()) | (IFF_UP | IFF_RUNNING), (IFF_UP | IFF_RUNNING));
+        ifnet_set_flags(ifp, ifnet_flags(ifp) | (IFF_UP | IFF_RUNNING), (IFF_UP | IFF_RUNNING));
     } else {
-        ifnet_set_flags(getIfnet(), ifnet_flags(getIfnet()) & ~(IFF_UP | IFF_RUNNING), 0);
+        ifnet_set_flags(ifp, ifnet_flags(ifp) & ~(IFF_UP | IFF_RUNNING), 0);
     }
     return true;
 }

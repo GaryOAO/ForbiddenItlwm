@@ -80,6 +80,41 @@ enum Message : uint32_t {
     ScanDone = 237
 };
 
+struct SupplicantEvent {
+    uint32_t status;
+    uint32_t reason;
+    uint32_t flags;
+    uint32_t transDisabledFlags;
+    uint8_t reserved[20];
+    uint8_t mode;
+    uint8_t pad[3];
+};
+static_assert(sizeof(struct SupplicantEvent) == 0x28, "SupplicantEvent size");
+static_assert(offsetof(struct SupplicantEvent, status) == 0x00, "SupplicantEvent status offset");
+static_assert(offsetof(struct SupplicantEvent, reason) == 0x04, "SupplicantEvent reason offset");
+static_assert(offsetof(struct SupplicantEvent, flags) == 0x08, "SupplicantEvent flags offset");
+static_assert(offsetof(struct SupplicantEvent, transDisabledFlags) == 0x0c, "SupplicantEvent transDisabledFlags offset");
+static_assert(offsetof(struct SupplicantEvent, reserved) == 0x10, "SupplicantEvent reserved offset");
+static_assert(offsetof(struct SupplicantEvent, mode) == 0x24, "SupplicantEvent mode offset");
+static_assert(offsetof(struct SupplicantEvent, pad) == 0x25, "SupplicantEvent pad offset");
+
+inline struct SupplicantEvent makeSupplicantEvent(bool enterprise, bool rekey, bool success = true,
+                                                  uint32_t failFlags = 0x35)
+{
+    struct SupplicantEvent ev = {};
+    ev.status = success ? 0xe0820406U : 0xe0820401U;
+    ev.reason = success ? (rekey ? 0xe0822c15U : 0xe0822c00U) : 0U;
+    ev.flags = success ? 0U : (failFlags ? failFlags : 0x35U);
+    ev.transDisabledFlags = 0U;
+    ev.mode = enterprise ? 0U : 1U;
+    return ev;
+}
+
+inline uint32_t awdlAwStartRole(bool following)
+{
+    return following ? 2U : 1U;
+}
+
 struct SequoiaLqmUpdate {
     uint8_t rssiValid;
     uint8_t reserved0[3];
@@ -570,6 +605,43 @@ inline unsigned channelFromSpec(uint16_t spec) {
             return 0;
     }
     return primary;
+}
+
+// Encodes an AppleChannelSpec_t matching channelFromSpec() for 20/40/80/160 MHz.
+inline uint16_t encodeChannelSpec(unsigned primaryChannel, bool fiveGHz, unsigned widthMHz,
+                                  unsigned centerChannel = 0, bool extAbove = true)
+{
+    if (!primaryChannel || primaryChannel > 196U)
+        return 0;
+    const uint16_t band = fiveGHz ? 0xc000U : 0x0000U;
+    if (widthMHz == 160U && centerChannel > 14U &&
+        primaryChannel + 14U >= centerChannel && primaryChannel <= centerChannel + 14U &&
+        ((primaryChannel + 14U - centerChannel) % 4U) == 0U) {
+        const unsigned sb = (primaryChannel + 14U - centerChannel) / 4U;
+        if (sb < 8U)
+            return uint16_t(band | 0x2800U | (sb << 8) | (centerChannel & 0xffU));
+    }
+    if (widthMHz == 80U && centerChannel > 6U &&
+        primaryChannel + 6U >= centerChannel && primaryChannel <= centerChannel + 6U &&
+        ((primaryChannel + 6U - centerChannel) % 4U) == 0U) {
+        const unsigned sb = (primaryChannel + 6U - centerChannel) / 4U;
+        if (sb < 4U)
+            return uint16_t(band | 0x2000U | (sb << 8) | (centerChannel & 0xffU));
+    }
+    if (widthMHz == 40U) {
+        if (centerChannel > 2U &&
+            primaryChannel + 2U >= centerChannel && primaryChannel <= centerChannel + 2U &&
+            ((primaryChannel + 2U - centerChannel) % 4U) == 0U) {
+            const unsigned sb = (primaryChannel + 2U - centerChannel) / 4U;
+            if (sb < 2U)
+                return uint16_t(band | 0x1800U | (sb << 8) | (centerChannel & 0xffU));
+        }
+        if (extAbove && primaryChannel + 2U <= 196U)
+            return uint16_t(band | 0x1800U | (0U << 8) | ((primaryChannel + 2U) & 0xffU));
+        if (!extAbove && primaryChannel > 4U)
+            return uint16_t(band | 0x1800U | (1U << 8) | ((primaryChannel - 2U) & 0xffU));
+    }
+    return uint16_t(band | 0x1000U | (primaryChannel & 0xffU));
 }
 
 inline bool decodeScan(const void *buffer, size_t length, ScanRequest &out) {

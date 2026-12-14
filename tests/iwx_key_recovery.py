@@ -225,6 +225,7 @@ enum {
     IWX_STA_KEY_MFP = (1 << 15),
     IWX_EVT_DRIVER_STOPPED = 5,
     IEEE80211_EVT_DRIVER_STOPPED = 5,
+    IEEE80211_EVT_PORT_AUTHORIZED = 10,
 };
 
 enum iwx_txq_owner_state {
@@ -315,6 +316,7 @@ struct ieee80211com {
     int (*ic_newstate)(struct ieee80211com *, enum ieee80211_state, int) = nullptr;
     int (*ic_set_key)(struct ieee80211com *, struct ieee80211_node *, struct ieee80211_key *) = nullptr;
     void (*ic_delete_key)(struct ieee80211com *, struct ieee80211_node *, struct ieee80211_key *) = nullptr;
+    void (*ic_event_handler)(struct ieee80211com *, int, void *) = nullptr;
 #ifdef AIRPORT_WCL
     bool ic_wcl_join_requested = false;
     u_int ic_wcl_join_channel = 0;
@@ -322,7 +324,6 @@ struct ieee80211com {
     bool ic_wcl_scan_requested = false;
     bool ic_wcl_scan_active = false;
     uint8_t ic_wcl_scan_ssid_length = 0;
-    void (*ic_event_handler)(struct ieee80211com *, int, void *) = nullptr;
 #endif
 };
 
@@ -686,6 +687,9 @@ public:
     explicit AirportItlwmSkywalkInterface(HalService *h) : fHalService(h) {}
     void setPTK(const u_int8_t *key, size_t key_len);
     void setGTK(const u_int8_t *gtk, size_t key_len, u_int8_t kid, u_int8_t *rsc);
+#ifdef AIRPORT_WCL
+    void notifyWCLPortAuthorized(bool) {}
+#endif
 };
 
 """ + crypto_fns + "\n\n" + iwx_fns + "\n\n" + skywalk_fns + r"""
