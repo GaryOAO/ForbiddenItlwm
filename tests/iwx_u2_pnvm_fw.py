@@ -42,6 +42,25 @@ def extract_fn(text: str, signature: str) -> str:
     return text[start:i]
 
 
+detach_fn = extract_fn(iwx_src, "void ItlIwx::\ndetach(")
+for cleanup_call in [
+    "iwx_ctxt_info_free_fw_img(sc);",
+    "iwx_ctxt_info_free_paging(sc);",
+    "iwx_dma_contig_free(&sc->prph_info_dma);",
+    "iwx_dma_contig_free(&sc->prph_scratch_dma);",
+    "iwx_dma_contig_free(&sc->iml_dma);",
+    "iwx_pnvm_free_dma(sc);",
+    "iwx_dma_contig_free(&sc->fw_mon);",
+    "iwx_fw_info_free(&sc->sc_fw);",
+    "iwx_pnvm_free(&sc->sc_fw);",
+]:
+    assert cleanup_call in detach_fn, f"missing {cleanup_call} in detach()"
+vtd_block_start = detach_fn.index("#ifdef AIRPORT_VTD\n    if (sc->sc_dmat)")
+vtd_block_end = detach_fn.index("#endif", vtd_block_start)
+vtd_block = detach_fn[vtd_block_start:vtd_block_end]
+assert "sc->sc_dmat->reclaim()" in vtd_block
+assert "iwx_pnvm_free_dma" not in vtd_block and "iwx_fw_info_free" not in vtd_block
+
 iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "void ItlIwx::\niwx_fw_info_free("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_pnvm_free("),
@@ -106,6 +125,7 @@ using OSObject = void;
 enum {
     IWX_DEVICE_FAMILY_22000 = 1,
     IWX_DEVICE_FAMILY_AX210 = 2,
+    IWX_DEVICE_FAMILY_BZ = 3,
     IWX_UCODE_API_MAX = 77,
     IWX_UCODE_API_MIN = 68,
     IWX_MAX_DRAM_ENTRY = 64,
@@ -123,7 +143,11 @@ enum {
     IWX_PRPH_SCRATCH_MTR_MODE = 1,
     IWX_PRPH_MTR_FORMAT_256B = 0,
     IWX_PRPH_SCRATCH_MTR_FORMAT = 0,
+    IWX_CSR_GP_CNTRL = 0x024,
+    IWX_CSR_GP_CNTRL_REG_FLAG_ROM_START = 1 << 7,
     IWX_CSR_HW_REV = 0x028,
+    IWX_CSR_FUNC_SCRATCH = 0x02c,
+    IWX_CSR_FUNC_SCRATCH_INIT_VALUE = 0x01010101,
     IWX_CSR_CTXT_INFO_ADDR = 0x118,
     IWX_CSR_IML_DATA_ADDR = 0x120,
     IWX_CSR_IML_SIZE_ADDR = 0x128,
@@ -133,25 +157,26 @@ enum {
     IWX_UREG_DOORBELL_TO_ISR6 = 0xa05c04,
     IWX_UREG_DOORBELL_TO_ISR6_PNVM = 0x20,
     IWX_TLV_UCODE_MAGIC = 0x0a4c5749,
-    IWX_UCODE_TLV_PROBE_MAX_LEN = 1,
-    IWX_UCODE_TLV_PAN = 2,
+    IWX_UCODE_TLV_PROBE_MAX_LEN = 6,
+    IWX_UCODE_TLV_PAN = 7,
     IWX_UCODE_TLV_FLAGS = 18,
     IWX_UCODE_TLV_FLAGS_PAN = 1 << 1,
-    IWX_UCODE_TLV_CSCHEME = 22,
-    IWX_UCODE_TLV_NUM_OF_CPU = 24,
-    IWX_UCODE_TLV_SEC_RT = 25,
-    IWX_UCODE_TLV_SEC_INIT = 26,
-    IWX_UCODE_TLV_SEC_WOWLAN = 27,
-    IWX_UCODE_TLV_DEF_CALIB = 28,
-    IWX_UCODE_TLV_PHY_SKU = 29,
-    IWX_UCODE_TLV_API_CHANGES_SET = 30,
-    IWX_UCODE_TLV_ENABLED_CAPABILITIES = 31,
-    IWX_UCODE_TLV_SDIO_ADMA_ADDR = 32,
+    IWX_UCODE_TLV_SEC_RT = 19,
+    IWX_UCODE_TLV_SEC_INIT = 20,
+    IWX_UCODE_TLV_SEC_WOWLAN = 21,
+    IWX_UCODE_TLV_DEF_CALIB = 22,
+    IWX_UCODE_TLV_PHY_SKU = 23,
+    IWX_UCODE_TLV_NUM_OF_CPU = 27,
+    IWX_UCODE_TLV_CSCHEME = 28,
+    IWX_UCODE_TLV_API_CHANGES_SET = 29,
+    IWX_UCODE_TLV_ENABLED_CAPABILITIES = 30,
+    IWX_UCODE_TLV_N_SCAN_CHANNELS = 31,
+    IWX_UCODE_TLV_PAGING = 32,
     IWX_UCODE_TLV_SEC_RT_USNIFFER = 34,
+    IWX_UCODE_TLV_SDIO_ADMA_ADDR = 35,
     IWX_UCODE_TLV_FW_VERSION = 36,
     IWX_UCODE_TLV_FW_DBG_DEST = 38,
     IWX_UCODE_TLV_FW_DBG_CONF = 39,
-    IWX_UCODE_TLV_PAGING = 47,
     IWX_UCODE_TLV_CMD_VERSIONS = 48,
     IWX_UCODE_TLV_FW_GSCAN_CAPA = 50,
     IWX_UCODE_TLV_FW_MEM_SEG = 51,
@@ -176,7 +201,6 @@ enum {
     IWX_UCODE_TLV_TYPE_REGIONS = 0x1000008,
     IWX_UCODE_TLV_TYPE_TRIGGERS = 0x1000009,
     IWX_UCODE_TLV_TYPE_CONF_SET = 0x100000a,
-    IWX_UCODE_TLV_N_SCAN_CHANNELS = 33,
     IWX_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG = 32,
     IWX_UCODE_TYPE_REGULAR = 0,
     IWX_UCODE_TYPE_INIT = 1,
@@ -189,7 +213,7 @@ enum {
     IWX_SCAN_OFFLOAD_PROBE_REQ_SIZE = 512,
     IWX_ERROR_EVENT_TABLE_UMAC = 1,
     IWX_ERROR_EVENT_TABLE_LMAC1 = 2,
-    IWX_MAX_NUM_CMD_VERSIONS = 64,
+    IWX_MAX_NUM_CMD_VERSIONS = 800,
 };
 
 #define IWX_RX_QUEUE_CB_SIZE(x) (9)
@@ -581,6 +605,19 @@ int main() {
             assert(drv.com.sc_fw.pnvm == nullptr && drv.com.sc_fw.pnvm_len == 0);
         }
 
+        // itlwm_iwx_api68=1 with only -77 bundled (slim iwx77-only) cleanly fails with ENOENT without loading -77
+        ItlIwx drvSlim;
+        OSData dSlim77;
+        dSlim77.bytes = make_fw_blob(true, true);
+        g_fw_map.clear();
+        g_fw_map["iwlwifi-cc-a0-77.ucode"] = &dSlim77;
+        g_fw_lookups.clear();
+        drvSlim.com.sc_fwname = "iwlwifi-cc-a0-77.ucode";
+        itlwmIwxApi68 = 1;
+        assert(drvSlim.iwx_read_firmware(&drvSlim.com) == ENOENT);
+        assert(g_fw_lookups.size() == 1 && g_fw_lookups[0] == "iwlwifi-cc-a0-68.ucode");
+        itlwmIwxApi68 = 0;
+
         // uncompressFirmware failure returns EINVAL & cleans up fw_rawdata
         ItlIwx drv;
         OSData bad;
@@ -640,6 +677,14 @@ int main() {
         auto too_many = make_pnvm_blob(0x99, 0x44, 0x10d, IWX_MAX_DRAM_ENTRY + 1);
         assert(drv.iwx_pnvm_parse(&drv.com, too_many.data(), too_many.size()) == ERANGE);
         assert(drv.com.pnvm_segs == 0);
+
+        // Embedded fw->pnvm parse error frees fw->pnvm cleanly (P2-3)
+        auto bad_emb = make_pnvm_blob(0x99, 0x44, 0x10d, IWX_MAX_DRAM_ENTRY + 1);
+        drv.com.sc_fw.pnvm = static_cast<uint8_t *>(malloc(bad_emb.size(), 0, 0));
+        memcpy(drv.com.sc_fw.pnvm, bad_emb.data(), bad_emb.size());
+        drv.com.sc_fw.pnvm_len = bad_emb.size();
+        assert(drv.iwx_load_pnvm(&drv.com) == ERANGE);
+        assert(drv.com.sc_fw.pnvm == nullptr && drv.com.sc_fw.pnvm_len == 0);
 
         // Partial alloc failure in iwx_pnvm_setup_fragmented frees all prior segments & pnvm_dma cleanly
         size_t active_before = g_active_dma.size();
@@ -704,6 +749,33 @@ int main() {
         g_init_fw_sec_ret = 0;
 
         drv.iwx_fw_info_free(&drv.com.sc_fw);
+        assert(g_active_dma.empty());
+
+        // 5. P2-7: BZ gen3 boot sets mac_id = sc->sc_hw_rev, CSR_FUNC_SCRATCH, and ROM_START (< BZ keeps CSR_HW_REV + CPU_INIT_RUN)
+        g_csr.clear(); g_prph.clear();
+        drv.com.sc_device_family = IWX_DEVICE_FAMILY_AX210;
+        drv.com.sc_hw_rev = 0x4210;
+        g_csr[IWX_CSR_HW_REV] = 0x3999;
+        assert(drv.iwx_ctxt_info_gen3_init(&drv.com, &drv.com.sc_fw.fw_sects[0]) == 0);
+        auto *sc_ax = reinterpret_cast<const struct iwx_prph_scratch *>(drv.com.prph_scratch_dma.vaddr);
+        assert(le16toh(sc_ax->ctrl_cfg.version.mac_id) == 0x3999);
+        assert(g_prph[IWX_UREG_CPU_INIT_RUN] == 1);
+        assert((g_csr[IWX_CSR_GP_CNTRL] & IWX_CSR_GP_CNTRL_REG_FLAG_ROM_START) == 0);
+        drv.iwx_dma_contig_free(&drv.com.prph_info_dma);
+        drv.iwx_dma_contig_free(&drv.com.prph_scratch_dma);
+
+        g_csr.clear(); g_prph.clear();
+        drv.com.sc_device_family = IWX_DEVICE_FAMILY_BZ;
+        drv.com.sc_hw_rev = 0x4601;
+        g_csr[IWX_CSR_HW_REV] = 0x3999;
+        assert(drv.iwx_ctxt_info_gen3_init(&drv.com, &drv.com.sc_fw.fw_sects[0]) == 0);
+        auto *sc_bz = reinterpret_cast<const struct iwx_prph_scratch *>(drv.com.prph_scratch_dma.vaddr);
+        assert(le16toh(sc_bz->ctrl_cfg.version.mac_id) == 0x4601);
+        assert(g_csr[IWX_CSR_FUNC_SCRATCH] == IWX_CSR_FUNC_SCRATCH_INIT_VALUE);
+        assert((g_csr[IWX_CSR_GP_CNTRL] & IWX_CSR_GP_CNTRL_REG_FLAG_ROM_START) != 0);
+        assert(g_prph.find(IWX_UREG_CPU_INIT_RUN) == g_prph.end());
+        drv.iwx_dma_contig_free(&drv.com.prph_info_dma);
+        drv.iwx_dma_contig_free(&drv.com.prph_scratch_dma);
         assert(g_active_dma.empty());
     }
 

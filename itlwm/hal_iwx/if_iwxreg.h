@@ -607,6 +607,8 @@ enum iwx_fw_ini_allocation_id {
  *  1-0:  "Dash" (-) value, as in A-1, etc.
  */
 #define IWX_CSR_HW_REV              (0x028)
+#define IWX_CSR_FUNC_SCRATCH        (0x02c) /* Scratch register - used for FW dbg */
+#define IWX_CSR_FUNC_SCRATCH_INIT_VALUE (0x01010101)
 /*
 * RF ID revision info
 * Bit fields:
@@ -775,6 +777,7 @@ enum iwx_fw_ini_allocation_id {
 #define IWX_CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ         (0x00000008)
 #define IWX_CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP         (0x00000010)
 #define IWX_CSR_GP_CNTRL_REG_FLAG_MAC_INIT               (1 << 6)
+#define IWX_CSR_GP_CNTRL_REG_FLAG_ROM_START              (1 << 7)
 #define IWX_CSR_GP_CNTRL_REG_FLAG_MAC_STATUS             (1 << 20)
 #define IWX_CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ      (1 << 21)
 
@@ -2082,6 +2085,7 @@ struct iwx_scd_queue_cfg_cmd {
 #define IWX_BT_COEX_GROUP      0x9
 #define IWX_PROT_OFFLOAD_GROUP    0xb
 #define IWX_REGULATORY_AND_NVM_GROUP    0xc
+#define IWX_STATISTICS_GROUP    0x10
 
 /* SYSTEM_GROUP group subcommand IDs */
 
@@ -2109,6 +2113,10 @@ struct iwx_scd_queue_cfg_cmd {
 
 /* BT_COEX group subcommand IDs */
 #define IWX_BT_COEX_PROFILE_NOTIF 0xff
+
+/* STATISTICS_GROUP subcommand IDs */
+#define IWX_STATISTICS_OPER_NOTIF        0x0
+#define IWX_STATISTICS_OPER_PART1_NOTIF  0x1
 
 struct iwx_datapath_monitor_notif {
     uint32_t type;
@@ -4548,6 +4556,60 @@ struct iwx_notif_statistics_v11 {
  * @IWX_STATISTICS_REPLY_FLG_CLEAR: statistics were cleared after this report
  */
 #define IWX_STATISTICS_REPLY_FLG_CLEAR    0x01
+
+#define IWX_STATS_MAX_BW_INDEX         5
+#define IWX_FW_MAX_LINK_ID             3
+#define IWX_STATS_MAX_PHY_OPERATIONAL  3
+#define IWX_STATS_MAX_FW_LINKS         (IWX_FW_MAX_LINK_ID + 1)
+
+struct iwx_stats_ntfy_per_link {
+    uint32_t beacon_filter_average_energy;
+    uint32_t air_time;
+    uint32_t beacon_counter;
+    uint32_t beacon_average_energy;
+    uint32_t beacon_rssi_a;
+    uint32_t beacon_rssi_b;
+    uint32_t rx_bytes;
+} __packed; /* STATISTICS_NTFY_PER_LINK_API_S_VER_1 */
+
+struct iwx_stats_ntfy_part1_per_link {
+    uint64_t rx_time;
+    uint64_t tx_time;
+    uint32_t rx_action;
+    uint32_t tx_action;
+    uint32_t cca_defers;
+    uint32_t beacon_filtered;
+} __packed; /* STATISTICS_FW_NTFY_OPERATIONAL_PART1_PER_LINK_API_S_VER_1 */
+
+struct iwx_stats_ntfy_per_phy {
+    uint32_t channel_load;
+    uint32_t channel_load_by_us;
+    uint32_t channel_load_not_by_us;
+    uint32_t clt;
+    uint32_t act;
+    uint32_t elp;
+    uint32_t rx_detected_per_ch_width[IWX_STATS_MAX_BW_INDEX];
+    uint32_t success_per_ch_width[IWX_STATS_MAX_BW_INDEX];
+    uint32_t fail_per_ch_width[IWX_STATS_MAX_BW_INDEX];
+    uint32_t last_tx_ch_width_indx;
+} __packed; /* STATISTICS_NTFY_PER_PHY_API_S_VER_1 */
+
+struct iwx_stats_ntfy_per_sta {
+    uint32_t average_energy;
+} __packed; /* STATISTICS_NTFY_PER_STA_API_S_VER_1 */
+
+struct iwx_system_statistics_notif_oper {
+    uint32_t time_stamp;
+    struct iwx_stats_ntfy_per_link per_link[IWX_STATS_MAX_FW_LINKS];
+    struct iwx_stats_ntfy_per_phy per_phy[IWX_STATS_MAX_PHY_OPERATIONAL];
+    struct iwx_stats_ntfy_per_sta per_sta[IWX_STATION_COUNT];
+} __packed; /* STATISTICS_FW_NTFY_OPERATIONAL_API_S_VER_3 */
+
+struct iwx_system_statistics_part1_notif_oper {
+    uint32_t time_stamp;
+    struct iwx_stats_ntfy_part1_per_link per_link[IWX_STATS_MAX_FW_LINKS];
+    uint32_t per_phy_crc_error_stats[IWX_STATS_MAX_PHY_OPERATIONAL];
+} __packed; /* STATISTICS_FW_NTFY_OPERATIONAL_PART1_API_S_VER_4 */
 
 /**
  * flags used in statistics command

@@ -88,6 +88,7 @@ enum {
     IEEE80211_M_STA = 1,
     IEEE80211_M_MONITOR = 2,
     IEEE80211_S_RUN = 5,
+    IWX_TXQ_QUARANTINED = 6,
 };
 
 using bus_addr_t = uint64_t;
@@ -188,6 +189,8 @@ struct iwx_softc {
     int first_data_qid = 1;
     iwx_tx_ring txq[8];
     uint8_t sc_tvqm_q_state[8] = {};
+    int8_t sc_tvqm_q_tid[8] = {};
+    int sc_tvqm_q_gen[8] = {};
     TidData sc_tid_data[8];
 };
 

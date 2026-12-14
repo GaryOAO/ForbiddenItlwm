@@ -402,6 +402,7 @@ struct iwx_softc {
     struct { int refs = 1; } task_refs;
     struct { int uc_intr = 0; } sc_uc;
     int sc_init_complete = 0;
+    int sc_system_stats_cleared = 0;
     int sc_rx_ba_sessions = 0;
     iwx_rxba_data sc_rxba_data[IWX_MAX_BAID];
     int sc_tx_timer[IWX_MAX_TVQM_QUEUES] = {};

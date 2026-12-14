@@ -35,7 +35,8 @@ def sources():
 def main():
     a=argparse.ArgumentParser();a.add_argument('--out',type=Path,default=R/'build');a.add_argument('-j',type=int,default=8)
     a.add_argument('--target',choices=sorted(TARGETS),default='tahoe')
-    a.add_argument('--fw-profile',choices=['all','iwx77-only'],default='all')
+    a.add_argument('--fw-profile',choices=['all','iwx77-only'],default='all',
+        help="Firmware bundle profile: 'all' (default, includes -77 and -68 for runtime fallback/itlwm_iwx_api68=1) or 'iwx77-only' (slim size; strips -68.ucode, incompatible with itlwm_iwx_api68=1/-68 fallback)")
     a=a.parse_args();T=TARGETS[a.target]
     out=a.out;obj=out/'obj';obj.mkdir(parents=True,exist_ok=True)
     fw=R/'include/FwBinary.cpp'

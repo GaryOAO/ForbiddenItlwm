@@ -201,8 +201,11 @@ enum {
     IWX_FLAG_TXFLUSH = 0x400,
     IWX_FLAG_PHY_ACTIVE = 0x1000,
     IWX_LONG_GROUP = 0x1,
+    IWX_DATA_PATH_GROUP = 0x5,
     IWX_PHY_CONTEXT_CMD = 0x08,
-    IWX_FW_CMD_VER_UNKNOWN = 255,
+    IWX_SCD_QUEUE_CONFIG_CMD = 0x17,
+    IWX_DQA_CMD_QUEUE = 0,
+    IWX_FW_CMD_VER_UNKNOWN = 99,
     IWX_MAX_TID_COUNT = 8,
     IWX_MAX_TVQM_QUEUES = 32,
     IWX_MAX_BAID = 32,
@@ -411,7 +414,7 @@ struct iwx_rx_ring {
     int cur = 0;
     struct iwx_rx_data data[IWX_RX_MQ_RING_COUNT] = {};
 };
-struct iwx_tx_ring { int qid = IWX_INVALID_QUEUE; int ring_count = 0; int queued = 0; int cur = 0; int tail = 0; };
+struct iwx_tx_ring { int qid = IWX_INVALID_QUEUE; int ring_count = 0; int queued = 0; int cur = 0; int tail = 0; uint8_t tid = 0; };
 struct iwx_rxba_data { uint8_t baid = 0xff; int tid = 0; };
 struct iwx_phy_ctxt { int dummy = 0; };
 
@@ -458,11 +461,13 @@ struct iwx_softc {
     struct { int refs = 1; } task_refs;
     struct { int uc_intr = 0; } sc_uc;
     int sc_init_complete = 0;
+    int sc_system_stats_cleared = 0;
     int sc_device_family = IWX_DEVICE_FAMILY_AX210;
     uint8_t sc_enabled_capa[16] = {};
     int sc_flags = 0;
     int sc_generation = 1;
     int sc_rx_ba_sessions = 0;
+    int first_data_qid = 1;
     int sc_tx_timer[16] = {};
 #ifdef AIRPORT_WCL
     uint32_t sc_scan_uid = 0;
@@ -726,6 +731,8 @@ public:
     int iwx_mac_ctxt_cmd(struct iwx_softc *, struct iwx_node *, uint32_t, int) { return 0; }
     int iwx_phy_ctxt_update(struct iwx_softc *, struct iwx_phy_ctxt *, struct ieee80211_channel *, uint8_t, uint8_t, uint32_t) { return 0; }
     uint8_t iwx_lookup_cmd_ver(struct iwx_softc *, uint8_t, uint8_t) { return 3; }
+    int iwx_disable_mgmt_queue(struct iwx_softc *) { return 0; }
+    int iwx_disable_txq(struct iwx_softc *, int, int, uint8_t) { return 0; }
     int iwx_phy_ctxt_cmd(struct iwx_softc *, struct iwx_phy_ctxt *, uint8_t, uint8_t, uint32_t, uint32_t) { return 0; }
     int awdlSchedSpCancel(struct iwx_softc *) { return 0; }
     int awdlCoexListener(struct iwx_softc *, bool) { return 0; }

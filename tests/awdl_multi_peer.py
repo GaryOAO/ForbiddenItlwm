@@ -70,7 +70,7 @@ enum { IWX_ADD_STA = 0x18, IWX_REMOVE_STA = 0x19, IWX_STA_LINK = 0, IWX_STA_MODE
     IWX_STA_FLG_MIMO_EN_MSK = 3 << 28, IWX_STA_FLG_MAX_AGG_SIZE_MSK = 15 << 19, IWX_STA_FLG_AGG_MPDU_DENS_MSK = 7 << 23,
     kAwdlCoexMacId = 2, kCoexSlotBaAnswer = 3, kCoexSlotBaAsk, kCoexSlotDelba,
     IWX_STA_MODIFY_TID_DISABLE_TX = 0x2, IWX_DEFAULT_QUEUE_SIZE = 256, IWX_STA_FLG_DISABLE_TX = 1 << 4,
-    IWX_CMD_ASYNC = 1 };
+    IWX_CMD_ASYNC = 1, IWX_DATA_PATH_GROUP = 5, IWX_SCD_QUEUE_CONFIG_CMD = 0x17, IWX_FW_CMD_VER_UNKNOWN = 99 };
 enum { kCoexBaTxOff, kCoexBaTxAsking, kCoexBaTxAgreed, kCoexBaTxFailed, kCoexBaTxEnabling };
 constexpr uint8_t kAwdlBaStationId = 3, kAwdlBaTxTid = 0;
 constexpr uint32_t kAwdlBaTxAsksMax = 40;
@@ -195,6 +195,8 @@ public:
         return 0;
     }
     int iwx_flush_sta_tids(iwx_softc *, int, int) { return 0; }
+    uint8_t iwx_lookup_cmd_ver(iwx_softc *, uint8_t, uint8_t) { return IWX_FW_CMD_VER_UNKNOWN; }
+    int iwx_disable_txq(iwx_softc *, int, int, uint8_t) { return 0; }
     void iwx_reset_tx_ring(iwx_softc *, iwx_tx_ring *) {}
     int awdlCoexMacSend(iwx_softc *, uint32_t) { return 0; }
     bool awdlCoexSendMgmt(iwx_softc *, const uint8_t *frame, size_t length, uint8_t) {

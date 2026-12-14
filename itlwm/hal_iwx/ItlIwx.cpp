@@ -1176,24 +1176,26 @@ extern "C" {
 SYSCTL_INT(_kern, OID_AUTO, itlwm_iwx_api68, CTLFLAG_RW, &itlwmIwxApi68, 0,
     "ForbiddenItlwm force iwx API 68 firmware: 1 force -68.ucode, 0 default (-77.ucode)");
 }
-static bool itlwmIwxApi68SysctlRegistered;
+static SInt32 itlwmIwxApi68SysctlRefs;
 
 static void
-itlwmIwxApi68SysctlRegister(void)
+itlwmIwxApi68SysctlRegister(bool *held)
 {
-    if (!itlwmIwxApi68SysctlRegistered) {
+    if (*held)
+        return;
+    *held = true;
+    if (__atomic_fetch_add(&itlwmIwxApi68SysctlRefs, 1, __ATOMIC_ACQ_REL) == 0)
         sysctl_register_oid(&sysctl__kern_itlwm_iwx_api68);
-        itlwmIwxApi68SysctlRegistered = true;
-    }
 }
 
 static void
-itlwmIwxApi68SysctlUnregister(void)
+itlwmIwxApi68SysctlUnregister(bool *held)
 {
-    if (itlwmIwxApi68SysctlRegistered) {
+    if (!*held)
+        return;
+    *held = false;
+    if (__atomic_sub_fetch(&itlwmIwxApi68SysctlRefs, 1, __ATOMIC_ACQ_REL) == 0)
         sysctl_unregister_oid(&sysctl__kern_itlwm_iwx_api68);
-        itlwmIwxApi68SysctlRegistered = false;
-    }
 }
 
 #define IWX_DEBUG
@@ -1210,8 +1212,11 @@ int iwx_debug = 1;
 bool ItlIwx::attach(IOPCIDevice *device)
 {
     int api68Val = 0;
+    int api68Dash = 0;
     if (PE_parse_boot_argn("itlwm_iwx_api68", &api68Val, sizeof(api68Val)))
         itlwmIwxApi68 = (api68Val != 0) ? 1 : 0;
+    else if (PE_parse_boot_argn("-itlwm_iwx_api68", &api68Dash, sizeof(api68Dash)))
+        itlwmIwxApi68 = 1;
     com.qfullmsk.reset();
     pci.pa_tag = device;
     pci.workloop = getMainWorkLoop();
@@ -1227,14 +1232,14 @@ bool ItlIwx::attach(IOPCIDevice *device)
     if (itlwmHeRuntime < 0)
         itlwmHeRuntime = (com.sc_ic.ic_userflags & IEEE80211_F_HEON) ? 1 : 0;
     itlwmHeSysctlRegister();
-    itlwmIwxApi68SysctlRegister();
+    itlwmIwxApi68SysctlRegister(&api68SysctlHeld);
     return true;
 }
 
 void ItlIwx::
 detach(IOPCIDevice *device)
 {
-    itlwmIwxApi68SysctlUnregister();
+    itlwmIwxApi68SysctlUnregister(&api68SysctlHeld);
     itlwmHeSysctlUnregister();
     // The AWDL timers and their tasks are global and take the softc: stop them before anything goes. The
     // flag and all three frees run as one gated action, so no gated task sees the flag clear and then a
@@ -1267,8 +1272,10 @@ detach(IOPCIDevice *device)
         that->iwx_drain_setkey_q(&that->com);
         // Wake anything waiting on an in-flight listener add or TX setup (PR #12): with the generation
         // bumped it sees the shutdown and rolls back.
-        if (IOCommandGate *g = that->getMainCommandGate())
+        if (IOCommandGate *g = that->getMainCommandGate()) {
             g->commandWakeup(&awdlCoexAddingGen);
+            g->commandWakeup(&that->com.sc_system_stats_cleared);
+        }
         if (pci)
             pci->setBusMasterEnable(false);
         auto intr = that->com.ih;
@@ -1298,7 +1305,6 @@ detach(IOPCIDevice *device)
     iwx_free_rx_ring(sc, &sc->rxq);
     iwx_dma_contig_free(&sc->ict_dma);
     iwx_dma_contig_free(&com.ctxt_info_dma);
-#ifdef AIRPORT_VTD
     iwx_ctxt_info_free_fw_img(sc);
     iwx_ctxt_info_free_paging(sc);
     iwx_dma_contig_free(&sc->prph_info_dma);
@@ -1306,9 +1312,12 @@ detach(IOPCIDevice *device)
     iwx_dma_contig_free(&sc->iml_dma);
     iwx_pnvm_free_dma(sc);
     iwx_dma_contig_free(&sc->fw_mon);
+#ifdef AIRPORT_VTD
     if (sc->sc_dmat)
         sc->sc_dmat->reclaim();
 #endif
+    iwx_fw_info_free(&sc->sc_fw);
+    iwx_pnvm_free(&sc->sc_fw);
     timeout_free(&sc->ba_tx.lock_retry_to);
     ieee80211_ifdetach(ifp);
     releaseAll();
@@ -2323,8 +2332,11 @@ iwx_ctxt_info_gen3_init(struct iwx_softc *sc, const struct iwx_fw_sects *fws)
     
     prph_sc_ctrl = &prph_scratch->ctrl_cfg;
     prph_sc_ctrl->version.version = 0;
-    prph_sc_ctrl->version.mac_id =
-        htole16((uint16_t)IWX_READ(sc, IWX_CSR_HW_REV));
+    if (sc->sc_device_family >= IWX_DEVICE_FAMILY_BZ)
+        prph_sc_ctrl->version.mac_id = htole16((uint16_t)sc->sc_hw_rev);
+    else
+        prph_sc_ctrl->version.mac_id =
+            htole16((uint16_t)IWX_READ(sc, IWX_CSR_HW_REV));
     prph_sc_ctrl->version.size = htole16(sizeof(*prph_scratch) / 4);
     
     control_flags = IWX_PRPH_SCRATCH_RB_SIZE_4K;
@@ -2408,7 +2420,14 @@ iwx_ctxt_info_gen3_init(struct iwx_softc *sc, const struct iwx_fw_sects *fws)
         err = EBUSY;
         goto fail1;
     }
-    iwx_write_umac_prph(sc, IWX_UREG_CPU_INIT_RUN, 1);
+    if (sc->sc_device_family >= IWX_DEVICE_FAMILY_BZ) {
+        IWX_WRITE(sc, IWX_CSR_FUNC_SCRATCH,
+            IWX_CSR_FUNC_SCRATCH_INIT_VALUE);
+        IWX_SETBITS(sc, IWX_CSR_GP_CNTRL,
+            IWX_CSR_GP_CNTRL_REG_FLAG_ROM_START);
+    } else {
+        iwx_write_umac_prph(sc, IWX_UREG_CPU_INIT_RUN, 1);
+    }
     iwx_nic_unlock(sc);
     
     return 0;
@@ -2568,6 +2587,11 @@ iwx_pnvm_free(struct iwx_fw_info *fw)
         fw->pnvm_rawdata = NULL;
         fw->pnvm_rawsize = 0;
     }
+    if (fw->pnvm) {
+        ::free(fw->pnvm);
+        fw->pnvm = NULL;
+        fw->pnvm_len = 0;
+    }
 }
 
 void ItlIwx::
@@ -2647,6 +2671,10 @@ iwx_read_firmware(struct iwx_softc *sc)
                      (int)(baseLen - 9), baseName);
             sc->sc_fwname = sc->sc_fwname_buf;
             fwData = getFWDescByName(sc->sc_fwname);
+            if (fwData == NULL) {
+                XYLog("%s: itlwm_iwx_api68=1 requested %s, but -68 firmware is not bundled (rebuild with --fw-profile all)\n",
+                      DEVNAME(sc), sc->sc_fwname);
+            }
         } else if (baseName) {
             sc->sc_fwname = baseName;
             fwData = getFWDescByName(sc->sc_fwname);
@@ -3480,8 +3508,10 @@ iwx_load_pnvm(struct iwx_softc *sc)
         /* Prefer PNVM data embedded in firmware image. */
         if (fw->pnvm != NULL && fw->pnvm_len > 0) {
             err = iwx_pnvm_parse(sc, fw->pnvm, fw->pnvm_len);
-            if (err && err != ENOENT)
+            if (err && err != ENOENT) {
+                iwx_pnvm_free(fw);
                 return err;
+            }
         } else {
             err = iwx_read_pnvm(sc);
             if (err && err != ENOENT) {
@@ -5325,6 +5355,8 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
         goto fail;
     }
 
+    resp = (struct iwx_tx_queue_cfg_rsp *)pkt->data;
+    fwQueueEnabled = true;
     failureStage = "response-length";
     resp_len = iwx_rx_packet_payload_len(pkt);
     if (stationId == IWX_MONITOR_STA_ID)
@@ -5335,8 +5367,6 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
         goto fail;
     }
 
-    resp = (struct iwx_tx_queue_cfg_rsp *)pkt->data;
-    fwQueueEnabled = true;
     fwqid = le16toh(resp->queue_number);
     wr_idx = le16toh(resp->write_pointer);
     // The firmware's own answer, before the host decides anything about it.
@@ -5485,18 +5515,51 @@ fail:
         if (enableGen == sc->sc_generation &&
             !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR))) {
             struct iwx_tx_queue_cfg_cmd disableCmd = {};
-            disableCmd.sta_id = static_cast<uint8_t>(stationId);
-            disableCmd.tid = static_cast<uint8_t>(tid);
-            disableCmd.flags = htole16(0);
+            struct iwx_scd_queue_cfg_cmd disableCmdV3 = {};
             struct iwx_host_cmd disableHcmd = {
-                .id = IWX_SCD_QUEUE_CFG,
-                .len = { sizeof(disableCmd), },
-                .data = { &disableCmd, },
                 .flags = IWX_CMD_WANT_RESP,
                 .resp_pkt_len = sizeof(*pkt) + sizeof(*resp),
             };
-            if (iwx_send_cmd(sc, &disableHcmd) == 0)
+            bool disableOk = false;
+            if (cmd_ver != 0 && cmd_ver != IWX_FW_CMD_VER_UNKNOWN) {
+                disableCmdV3.operation = htole32(IWX_SCD_QUEUE_REMOVE);
+                disableCmdV3.u.remove.sta_mask = htole32(1U << stationId);
+                disableCmdV3.u.remove.tid = static_cast<uint32_t>(tid);
+                disableHcmd.id = IWX_WIDE_ID(IWX_DATA_PATH_GROUP,
+                                             IWX_SCD_QUEUE_CONFIG_CMD);
+                disableHcmd.data[0] = &disableCmdV3;
+                disableHcmd.len[0] = sizeof(disableCmdV3);
+            } else {
+                disableCmd.sta_id = static_cast<uint8_t>(stationId);
+                disableCmd.tid = static_cast<uint8_t>(tid);
+                disableCmd.flags = htole16(0);
+                disableHcmd.id = IWX_SCD_QUEUE_CFG;
+                disableHcmd.data[0] = &disableCmd;
+                disableHcmd.len[0] = sizeof(disableCmd);
+            }
+            const int rbErr = iwx_send_cmd(sc, &disableHcmd);
+            struct iwx_rx_packet *rbPkt = disableHcmd.resp_pkt;
+            disableOk = (rbErr == 0 && rbPkt != NULL &&
+                         !(rbPkt->hdr.group_id & IWX_CMD_FAILED_MSK));
+            if (rbPkt != NULL)
                 iwx_free_resp(sc, &disableHcmd);
+            if (!disableOk && fwqid >= 0 && fwqid < int(nitems(sc->txq)) &&
+                sc->txq[fwqid].qid == IWX_INVALID_QUEUE && sc->txq[fwqid].ring_count == 0) {
+                ring->qid = fwqid;
+                ring->tid = tid;
+                iwx_reset_tx_ring(sc, ring);
+                memcpy(&sc->txq[fwqid], ring, sizeof(*ring));
+                if (fwqid < int(nitems(sc->sc_tvqm_q_state))) {
+                    sc->sc_tvqm_q_state[fwqid] = IWX_TXQ_QUARANTINED;
+                    sc->sc_tvqm_q_tid[fwqid] =
+                        (tid >= 0 && tid < IWX_MAX_TID_COUNT) ? int8_t(tid) : -1;
+                    sc->sc_tvqm_q_gen[fwqid] = enableGen;
+                }
+#ifdef AIRPORT_VTD
+                delete ring;
+#endif
+                return err;
+            }
         }
     }
 #ifndef AIRPORT_VTD
@@ -5596,9 +5659,17 @@ iwx_tvqm_disable_txq(struct iwx_softc *sc, int tid, int qid, int generation)
     err = iwx_send_cmd(sc, &disableHcmd);
 #endif
     pkt = disableHcmd.resp_pkt;
-    disableOk = (err == 0 && pkt != NULL &&
-                 !(pkt->hdr.group_id & IWX_CMD_FAILED_MSK) &&
-                 iwx_rx_packet_payload_len(pkt) >= sizeof(*resp));
+#ifdef IWX_SCD_QUEUE_CONFIG_CMD
+    if (cmd_ver == 3) {
+        disableOk = (err == 0 && pkt != NULL &&
+                     !(pkt->hdr.group_id & IWX_CMD_FAILED_MSK));
+    } else
+#endif
+    {
+        disableOk = (err == 0 && pkt != NULL &&
+                     !(pkt->hdr.group_id & IWX_CMD_FAILED_MSK) &&
+                     iwx_rx_packet_payload_len(pkt) >= sizeof(*resp));
+    }
     if (pkt != NULL)
         iwx_free_resp(sc, &disableHcmd);
 
@@ -5799,6 +5870,8 @@ iwx_schedule_protect_session(struct iwx_softc *sc, struct iwx_node *in,
     err = iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_SESSION_PROTECTION_CMD, IWX_MAC_CONF_GROUP, 0), 0, sizeof(cmd), &cmd);
     if (err)
         XYLog("Couldn't send the SESSION_PROTECTION_CMD %d\n", err);
+    else
+        sc->sc_flags |= IWX_FLAG_TE_ACTIVE;
     return err;
 }
 
@@ -11525,8 +11598,17 @@ awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
         awdlCoexRateWindowOK = awdlCoexRateWindowFailed = 0;
     }
     int flushErr = 0;
-    if (txQueue >= 0)
+    int disErr = 0;
+    if (txQueue >= 0) {
         flushErr = iwx_flush_sta_tids(sc, awdlPeer.station, 0xffff);
+        if (gen == sc->sc_generation && !flushErr &&
+            txQueue < int(nitems(sc->txq))) {
+            const int scdVer = iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP,
+                                                  IWX_SCD_QUEUE_CONFIG_CMD);
+            if (scdVer != 0 && scdVer != IWX_FW_CMD_VER_UNKNOWN)
+                disErr = iwx_disable_txq(sc, awdlPeer.station, txQueue, kAwdlBaTxTid);
+        }
+    }
     if (gen != sc->sc_generation)
         return 0;
     struct iwx_rm_sta_cmd rm;
@@ -11536,12 +11618,12 @@ awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
     if (gen != sc->sc_generation)
         return 0;
     // The ring is freed (with its node references) only when the firmware has let go of it.
-    if (txQueue >= 0 && txQueue < int(nitems(sc->txq)) && !flushErr && !rmErr) {
+    if (txQueue >= 0 && txQueue < int(nitems(sc->txq)) && !flushErr && !disErr && !rmErr) {
         awdlCoexBaTxResetting = txQueue;
         iwx_reset_tx_ring(sc, &sc->txq[txQueue]);
         awdlCoexBaTxResetting = -1;
     }
-    if (flushErr || rmErr)
+    if (flushErr || disErr || rmErr)
         awdlCoexBaFail(awdlPeer, gen);
     ++awdlPeerSlotRemoves;
     if (awdlSlotDiag)
@@ -18359,7 +18441,12 @@ iwx_rm_sta(struct iwx_softc *sc, struct iwx_node *in)
             __FUNCTION__, err);
         return err;
     }
+    const int scdVer = iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP,
+                                          IWX_SCD_QUEUE_CONFIG_CMD);
     if (awdlBaStationAdded && awdlBaGeneration == sc->sc_generation) {
+        if (scdVer != 0 && scdVer != IWX_FW_CMD_VER_UNKNOWN &&
+            awdlBaTxQueue >= 0 && awdlBaTxQueue < int(nitems(sc->txq)))
+            (void)iwx_disable_txq(sc, kAwdlBaStationId, awdlBaTxQueue, sc->txq[awdlBaTxQueue].tid);
         struct iwx_rm_sta_cmd removePeer;
         memset(&removePeer, 0, sizeof(removePeer));
         removePeer.sta_id = kAwdlBaStationId;
@@ -18376,6 +18463,36 @@ iwx_rm_sta(struct iwx_softc *sc, struct iwx_node *in)
         awdlBaTxAsks = 0;
         awdlBaTxRestUntilUS = 0;
         ++awdlBaTxToken;
+    }
+    if (scdVer != 0 && scdVer != IWX_FW_CMD_VER_UNKNOWN) {
+        err = iwx_disable_mgmt_queue(sc);
+        if (err)
+            return err;
+        for (i = 0; i < int(nitems(sc->txq)); i++) {
+            struct iwx_tx_ring *ring = &sc->txq[i];
+            uint8_t qstate = (i < int(nitems(sc->sc_tvqm_q_state))) ? sc->sc_tvqm_q_state[i] : IWX_TXQ_FREE;
+            if (qstate == IWX_TXQ_FREE || qstate == IWX_TXQ_QUARANTINED)
+                continue;
+            if (ring->qid == IWX_INVALID_QUEUE || ring->ring_count == 0)
+                continue;
+            if (i == IWX_DQA_CMD_QUEUE || i == sc->first_data_qid)
+                continue;
+            err = iwx_disable_txq(sc, IWX_STATION_ID, ring->qid, ring->tid);
+            if (err) {
+                XYLog("%s: could not disable Tx queue %d (error %d)\n",
+                      DEVNAME(sc), ring->qid, err);
+                if (i < int(nitems(sc->sc_tvqm_q_state)))
+                    sc->sc_tvqm_q_state[i] = IWX_TXQ_QUARANTINED;
+                return err;
+            }
+            iwx_clear_oactive(sc, ring);
+            iwx_free_tx_ring(sc, ring);
+            if (i < int(nitems(sc->sc_tvqm_q_state))) {
+                sc->sc_tvqm_q_state[i] = IWX_TXQ_FREE;
+                sc->sc_tvqm_q_tid[i] = -1;
+                sc->sc_tvqm_q_gen[i] = 0;
+            }
+        }
     }
     err = iwx_rm_sta_cmd(sc, in);
     if (err) {
@@ -18574,7 +18691,7 @@ iwx_umac_scan_fill_channels_v5(struct iwx_softc *sc,
 
         chan->flags = htole32(flags);
         chan->channel_num = channel_num;
-        chan->psd_20 = 0;
+        chan->psd_20 = (uint8_t)-128;
         chan->iter_count = 1;
         chan->iter_interval = 0;
 
@@ -21933,8 +22050,9 @@ iwx_deauth(struct iwx_softc *sc)
      */
     const uint8_t phy_cmdver =
         iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD);
-    if (phy_cmdver != IWX_FW_CMD_VER_UNKNOWN && phy_cmdver >= 4 &&
-        !awdlRx && !awdlCoexAdded && !awdlCoexMultiActive) {
+    if (awdlRx || awdlCoexAdded || awdlCoexMultiActive) {
+        /* Keep primary PHY context untouched while AWDL protects/shares it. */
+    } else if (phy_cmdver != IWX_FW_CMD_VER_UNKNOWN && phy_cmdver >= 4) {
         if (sc->sc_flags & IWX_FLAG_PHY_ACTIVE) {
             err = iwx_phy_ctxt_cmd(sc, &sc->sc_phyctxt[0], 1, 1,
                                    IWX_FW_CTXT_ACTION_REMOVE, 0);
@@ -23533,6 +23651,14 @@ awdlCh6TxTeardown(struct iwx_softc *sc)
         return;
     }
     const int flushErr = iwx_flush_sta_tids(sc, kAwdlCh6TxStaId, 0xffff);
+    int disErr = 0;
+    if (gen == sc->sc_generation && !flushErr &&
+        awdlCh6TxQueue >= 0 && awdlCh6TxQueue < int(nitems(sc->txq))) {
+        const int scdVer = iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP,
+                                              IWX_SCD_QUEUE_CONFIG_CMD);
+        if (scdVer != 0 && scdVer != IWX_FW_CMD_VER_UNKNOWN)
+            disErr = iwx_disable_txq(sc, kAwdlCh6TxStaId, awdlCh6TxQueue, IWX_MGMT_TID);
+    }
     struct iwx_rm_sta_cmd rm;
     memset(&rm, 0, sizeof(rm));
     rm.sta_id = kAwdlCh6TxStaId;
@@ -23542,14 +23668,14 @@ awdlCh6TxTeardown(struct iwx_softc *sc)
         return;
     }
     if (awdlCh6TxQueue >= 0 && awdlCh6TxQueue < int(nitems(sc->txq))) {
-        if (!flushErr && !rmErr) {
+        if (!flushErr && !disErr && !rmErr) {
             iwx_reset_tx_ring(sc, &sc->txq[awdlCh6TxQueue]);
             awdlCh6TxQueue = -1;
         } else {
             // The firmware may still own the queue: keep its number reserved (and its completions handled) and
             // stop sending on 6 until the firmware restarts.
             awdlCh6TxOff = true;
-            awdlCh6TxErr = 0x20000000U | uint32_t(flushErr ? flushErr : rmErr);
+            awdlCh6TxErr = 0x20000000U | uint32_t(flushErr ? flushErr : (disErr ? disErr : rmErr));
         }
     }
     awdlCh6TxTplUS = 0;
@@ -25350,9 +25476,16 @@ awdlCoexTxSetup(struct iwx_softc *sc)
         awdlCoexQueueStage = "aborted";
         if (gen == sc->sc_generation) {
             const int flushErr = iwx_flush_sta_tids(sc, IWX_MONITOR_STA_ID, 0xffff);
+            int disErr = 0;
+            if (gen == sc->sc_generation && !flushErr && queue < int(nitems(sc->txq))) {
+                const int scdVer = iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP,
+                                                      IWX_SCD_QUEUE_CONFIG_CMD);
+                if (scdVer != 0 && scdVer != IWX_FW_CMD_VER_UNKNOWN)
+                    disErr = iwx_disable_txq(sc, IWX_MONITOR_STA_ID, queue, IWX_MGMT_TID);
+            }
             const int rmErr = gen == sc->sc_generation ? iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm) : 0;
             if (gen == sc->sc_generation) {
-                if (flushErr || rmErr) {
+                if (flushErr || disErr || rmErr) {
                     ++awdlCoexTeardownErrors;
                     awdlCoexBrokenGeneration = gen;
                     awdlCoexOrphanQueue = queue;
@@ -25388,6 +25521,14 @@ awdlCoexTxTeardown(struct iwx_softc *sc)
         return 0;
     const int gen = sc->sc_generation;
     const int flushErr = iwx_flush_sta_tids(sc, IWX_MONITOR_STA_ID, 0xffff);
+    int disErr = 0;
+    if (gen == sc->sc_generation && !flushErr &&
+        awdlCoexQueue >= 0 && awdlCoexQueue < int(nitems(sc->txq))) {
+        const int scdVer = iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP,
+                                              IWX_SCD_QUEUE_CONFIG_CMD);
+        if (scdVer != 0 && scdVer != IWX_FW_CMD_VER_UNKNOWN)
+            disErr = iwx_disable_txq(sc, IWX_MONITOR_STA_ID, awdlCoexQueue, IWX_MGMT_TID);
+    }
     struct iwx_rm_sta_cmd rm;
     memset(&rm, 0, sizeof(rm));
     rm.sta_id = IWX_MONITOR_STA_ID;
@@ -25400,7 +25541,7 @@ awdlCoexTxTeardown(struct iwx_softc *sc)
     // Only when the firmware has let go of the queue is the ring freed here, with its node references.
     // Otherwise it is kept as an orphan: a late completion or a later reset still knows it is ours.
     if (awdlCoexQueue >= 0 && awdlCoexQueue < int(nitems(sc->txq))) {
-        if (!flushErr && !rmErr)
+        if (!flushErr && !disErr && !rmErr)
             iwx_reset_tx_ring(sc, &sc->txq[awdlCoexQueue]);
         else {
             awdlCoexOrphanQueue = awdlCoexQueue;
@@ -25413,7 +25554,7 @@ awdlCoexTxTeardown(struct iwx_softc *sc)
     awdlCoexPendingSlot = -1;
     awdlCoexQueue = -1;
     awdlCoexPublish();
-    return flushErr ? flushErr : rmErr;
+    return flushErr ? flushErr : (disErr ? disErr : rmErr);
 }
 
 void ItlIwx::
@@ -27827,6 +27968,7 @@ iwx_stop(struct _ifnet *ifp)
     getMainCommandGate()->commandWakeup(&awdlCoexAddingGen);
     getMainCommandGate()->commandWakeup(&sc->sc_uc.uc_intr);
     getMainCommandGate()->commandWakeup(&sc->sc_init_complete);
+    getMainCommandGate()->commandWakeup(&sc->sc_system_stats_cleared);
     getMainCommandGate()->commandWakeup(&ic->ic_state);
     
     /* Cancel scheduled tasks and let any stale tasks finish up. */
@@ -28767,6 +28909,8 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_REMOVE_STA:
             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP,
                              IWX_SCD_QUEUE_CONFIG_CMD):
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP,
+                             IWX_RX_BAID_ALLOCATION_CONFIG_CMD):
             case IWX_MGMT_MCAST_KEY:
             case IWX_TXPATH_FLUSH:
             case IWX_BT_CONFIG:
@@ -28975,10 +29119,6 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
 
             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_RLC_CONFIG_CMD):
                 break;
-
-            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP,
-                             IWX_RX_BAID_ALLOCATION_CONFIG_CMD):
-                break;
                 
             case IWX_WIDE_ID(IWX_REGULATORY_AND_NVM_GROUP,
                              IWX_NVM_ACCESS_COMPLETE):
@@ -29033,6 +29173,24 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 sc->sc_system_stats_cleared = 1;
                 getMainCommandGate()->commandWakeup(&sc->sc_system_stats_cleared);
                 break;
+
+            case IWX_WIDE_ID(IWX_STATISTICS_GROUP, IWX_STATISTICS_OPER_NOTIF): {
+                struct iwx_system_statistics_notif_oper *notif;
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_system_statistics_notif_oper))
+                    break;
+                SYNC_RESP_STRUCT(notif, pkt, struct iwx_system_statistics_notif_oper *);
+                (void)notif;
+                break;
+            }
+
+            case IWX_WIDE_ID(IWX_STATISTICS_GROUP, IWX_STATISTICS_OPER_PART1_NOTIF): {
+                struct iwx_system_statistics_part1_notif_oper *notif;
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_system_statistics_part1_notif_oper))
+                    break;
+                SYNC_RESP_STRUCT(notif, pkt, struct iwx_system_statistics_part1_notif_oper *);
+                (void)notif;
+                break;
+            }
 
             case IWX_PSM_UAPSD_AP_MISBEHAVING_NOTIFICATION: {
                 struct ieee80211com *ic = &sc->sc_ic;

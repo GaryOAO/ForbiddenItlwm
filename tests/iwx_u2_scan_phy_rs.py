@@ -110,7 +110,7 @@ enum {
     IWX_MAC_CONF_GROUP = 3,
     IWX_PHY_OPS_GROUP = 4,
     IWX_DATA_PATH_GROUP = 5,
-    IWX_FW_CMD_VER_UNKNOWN = 255,
+    IWX_FW_CMD_VER_UNKNOWN = 99,
 
     IWX_STATISTICS_CMD = 0x9c,
     IWX_PHY_CONTEXT_CMD = 0x08,
@@ -159,8 +159,8 @@ enum {
 
     IWX_UCODE_TLV_CAPA_DS_PARAM_SET_IE_SUPPORT = 9,
     IWX_UCODE_TLV_CAPA_WFA_TPC_REP_IE_SUPPORT = 10,
-    IWX_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT = 42,
-    IWX_UCODE_TLV_CAPA_CDB_SUPPORT = 44,
+    IWX_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT = 39,
+    IWX_UCODE_TLV_CAPA_CDB_SUPPORT = 40,
     IWX_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS = 48,
     IWX_UCODE_TLV_CAPA_LAR_MULTI_MCC = 50,
     IWX_UCODE_TLV_CAPA_MCC_UPDATE_11AX_SUPPORT = 89,
@@ -331,11 +331,13 @@ struct iwx_fw_channel_info_v1 {
 } __packed;
 
 struct iwx_fw_channel_info {
-    uint32_t band;
     uint32_t channel;
-    uint32_t width;
-    uint32_t ctrl_pos;
+    uint8_t band;
+    uint8_t width;
+    uint8_t ctrl_pos;
+    uint8_t reserved;
 } __packed;
+static_assert(sizeof(struct iwx_fw_channel_info) == 8, "iwx_fw_channel_info must be 8 bytes");
 
 struct iwx_phy_context_cmd_v1 {
     uint32_t id_and_color;
@@ -858,7 +860,10 @@ static void test_umac_scan_dispatch_and_v17() {
     sc.sc_ic.ic_wcl_scan_requested = 1;
     sc.sc_ic.ic_wcl_scan_active = 1;
     sc.sc_ic.ic_wcl_scan_ssid_length = 4;
-    memcpy(sc.sc_ic.ic_wcl_scan_ssid, "Test", 4);
+    {
+        const uint8_t ssid_bytes[4] = {0x4e, 0x65, 0x74, 0x31};
+        memcpy(sc.sc_ic.ic_wcl_scan_ssid, ssid_bytes, sizeof(ssid_bytes));
+    }
     sc.sc_ic.ic_wcl_scan_away_time_ms = 55;
     assert(drv.iwx_umac_scan(&sc, 0) == 0);
     assert(sc.sc_scan_uid == 1 && sc.sc_wcl_scan_uid == 1);
@@ -869,6 +874,7 @@ static void test_umac_scan_dispatch_and_v17() {
     auto *req17 = (const struct iwx_scan_req_umac_v17 *)drv.cmds[0].payload.data();
     assert(req17->uid == 1);
     assert(req17->scan_params.channel_params.count == 67);
+    assert(req17->scan_params.channel_params.channel_config[0].psd_20 == (uint8_t)-128);
     // Channel 1 (2GHz) vs Channel 36 (5GHz) band encoding in upper bits of flags
     assert((req17->scan_params.channel_params.channel_config[0].flags >> IWX_CHAN_CFG_FLAGS_BAND_POS) == IWX_PHY_BAND_24);
     assert((req17->scan_params.channel_params.channel_config[0].flags & 1U) == 1U);
@@ -891,13 +897,17 @@ static void test_umac_scan_dispatch_and_v17() {
     drv.nativeScan.request.active = true;
     drv.nativeScan.request.count = 1;
     drv.nativeScan.request.ssids[0].length = 3;
-    memcpy(drv.nativeScan.request.ssids[0].bytes, "Mac", 3);
+    {
+        const uint8_t ssid_bytes[3] = {0x4e, 0x65, 0x74};
+        memcpy(drv.nativeScan.request.ssids[0].bytes, ssid_bytes, sizeof(ssid_bytes));
+    }
     drv.nativeScan.request.mask = 0x5;
     drv.nativeScan.request.ch[0] = 36;
     assert(drv.iwx_umac_scan(&sc, 0) == 0);
     auto *req17 = (const struct iwx_scan_req_umac_v17 *)drv.cmds[0].payload.data();
     assert(req17->uid == 42);
     assert(req17->scan_params.channel_params.count == 1);
+    assert(req17->scan_params.channel_params.channel_config[0].psd_20 == (uint8_t)-128);
     assert((req17->scan_params.channel_params.channel_config[0].flags & 0xfffffU) == 0x5);
     assert((req17->scan_params.channel_params.channel_config[0].flags >> IWX_CHAN_CFG_FLAGS_BAND_POS) == IWX_PHY_BAND_5);
 #endif
@@ -911,8 +921,9 @@ static void test_phy_rlc_and_lazy_awdl() {
         sc.sc_ic.ic_channels[i].ic_flags = i <= 11 ? IEEE80211_CHAN_2GHZ : IEEE80211_CHAN_5GHZ;
     }
 
-    // 1. PHY v4 + ULTRA_HB_CHANNELS + RLC v2: UHB size=28, rxchain_info=0 in PHY cmd, RLC sent once per ADD/MODIFY (including AWDL PHY1!)
+    // 1. PHY v4 + ULTRA_HB_CHANNELS + BINDING_CDB + RLC v2: rxchain_info=0 in PHY cmd, RLC sent once per ADD/MODIFY (including AWDL PHY1!)
     setbit(sc.sc_enabled_capa, IWX_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS);
+    setbit(sc.sc_enabled_capa, IWX_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT);
     drv.cmd_vers[((uint32_t)IWX_LONG_GROUP << 8) | IWX_PHY_CONTEXT_CMD] = 4;
     drv.cmd_vers[((uint32_t)IWX_DATA_PATH_GROUP << 8) | IWX_RLC_CONFIG_CMD] = 2;
 
@@ -943,7 +954,7 @@ static void test_phy_rlc_and_lazy_awdl() {
     assert(drv.iwx_phy_ctxt_update(&sc, &sc.sc_phyctxt[0], &sc.sc_ic.ic_channels[36], 1, 2, 0) == 0);
     assert(((const struct iwx_phy_context_cmd *)drv.cmds[0].payload.data())->action == IWX_FW_CTXT_ACTION_MODIFY);
 
-    // 3. iwx_deauth with AWDL active (awdlCoexAdded or awdlCoexMultiActive or awdlRx) MUST NOT REMOVE PHY0!
+    // 3. iwx_deauth on 5 GHz with BINDING_CDB + AWDL active (awdlCoexAdded or awdlCoexMultiActive or awdlRx) MUST NOT REMOVE or REMOVE+ADD PHY0!
     struct iwx_node in{};
     sc.sc_ic.ic_bss = &in.in_ni;
     in.in_phyctxt = &sc.sc_phyctxt[0];
@@ -951,15 +962,25 @@ static void test_phy_rlc_and_lazy_awdl() {
     drv.cmds.clear();
     assert(drv.iwx_deauth(&sc) == 0);
     assert(sc.sc_flags & IWX_FLAG_PHY_ACTIVE);
-    assert(((const struct iwx_phy_context_cmd *)drv.cmds[0].payload.data())->action == IWX_FW_CTXT_ACTION_MODIFY);
+    assert(sc.sc_phyctxt[0].channel == &sc.sc_ic.ic_channels[36]);
+    assert(drv.cmds.empty());
     awdlCoexAdded = false;
 
     awdlCoexMultiActive = true;
     drv.cmds.clear();
     assert(drv.iwx_deauth(&sc) == 0);
     assert(sc.sc_flags & IWX_FLAG_PHY_ACTIVE);
-    assert(((const struct iwx_phy_context_cmd *)drv.cmds[0].payload.data())->action == IWX_FW_CTXT_ACTION_MODIFY);
+    assert(sc.sc_phyctxt[0].channel == &sc.sc_ic.ic_channels[36]);
+    assert(drv.cmds.empty());
     awdlCoexMultiActive = false;
+
+    awdlRx = true;
+    drv.cmds.clear();
+    assert(drv.iwx_deauth(&sc) == 0);
+    assert(sc.sc_flags & IWX_FLAG_PHY_ACTIVE);
+    assert(sc.sc_phyctxt[0].channel == &sc.sc_ic.ic_channels[36]);
+    assert(drv.cmds.empty());
+    awdlRx = false;
 
     // 4. iwx_deauth without AWDL removes PHY0 cleanly and does NOT send RLC for REMOVE!
     drv.cmds.clear();

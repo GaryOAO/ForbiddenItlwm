@@ -644,6 +644,8 @@ public:
     }
 
     int iwx_flush_sta_tids(struct iwx_softc *, int, uint16_t);
+    int iwx_disable_mgmt_queue(struct iwx_softc *) { return 0; }
+    int iwx_disable_txq(struct iwx_softc *, int, int, uint8_t) { return 0; }
     int iwx_tvqm_alloc_txq(struct iwx_softc *, int, int);
     void iwx_tvqm_disable_txq(struct iwx_softc *, int, int, int);
     static void iwx_ba_lock_retry_timeout(void *);

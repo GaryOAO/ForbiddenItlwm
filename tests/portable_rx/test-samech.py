@@ -196,6 +196,8 @@ u1_m2_rx_pkt_hunks = [
     (
         '''            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP,
                              IWX_SCD_QUEUE_CONFIG_CMD):
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP,
+                             IWX_RX_BAID_ALLOCATION_CONFIG_CMD):
             case IWX_MGMT_MCAST_KEY:
             case IWX_TXPATH_FLUSH:''',
         '''            case IWX_TXPATH_FLUSH:''',
@@ -234,6 +236,24 @@ u1_m2_rx_pkt_hunks = [
                 sc->sc_system_stats_cleared = 1;
                 getMainCommandGate()->commandWakeup(&sc->sc_system_stats_cleared);
                 break;
+
+            case IWX_WIDE_ID(IWX_STATISTICS_GROUP, IWX_STATISTICS_OPER_NOTIF): {
+                struct iwx_system_statistics_notif_oper *notif;
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_system_statistics_notif_oper))
+                    break;
+                SYNC_RESP_STRUCT(notif, pkt, struct iwx_system_statistics_notif_oper *);
+                (void)notif;
+                break;
+            }
+
+            case IWX_WIDE_ID(IWX_STATISTICS_GROUP, IWX_STATISTICS_OPER_PART1_NOTIF): {
+                struct iwx_system_statistics_part1_notif_oper *notif;
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_system_statistics_part1_notif_oper))
+                    break;
+                SYNC_RESP_STRUCT(notif, pkt, struct iwx_system_statistics_part1_notif_oper *);
+                (void)notif;
+                break;
+            }
 
             case IWX_PSM_UAPSD_AP_MISBEHAVING_NOTIFICATION: {
                 struct ieee80211com *ic = &sc->sc_ic;
@@ -284,10 +304,6 @@ u1_m2_rx_pkt_hunks = [
                 break;
 
             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_RLC_CONFIG_CMD):
-                break;
-
-            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP,
-                             IWX_RX_BAID_ALLOCATION_CONFIG_CMD):
                 break;''',
         '''            case IWX_WIDE_ID(IWX_SYSTEM_GROUP, IWX_SHARED_MEM_CFG_CMD):
                 break;''',

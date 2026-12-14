@@ -365,6 +365,7 @@ struct iwx_softc {
     struct { int refs = 1; } task_refs;
     struct { int uc_intr = 0; } sc_uc;
     int sc_init_complete = 0;
+    int sc_system_stats_cleared = 0;
     int sc_flags = 0;
     int sc_generation = 1;
     int sc_capa_n_scan_channels = 64;

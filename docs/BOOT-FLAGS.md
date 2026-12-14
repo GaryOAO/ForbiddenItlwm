@@ -137,6 +137,7 @@ These restore earlier behaviour, for A/B testing only. Leave them off.
 | `-itlawdlcoexnoorder` | Lets short frames overtake a paused aggregate queue, as older builds did |
 | `-itlawdlcoexawhold`, `-itlawdlcoexbafilterhyst`, `-itlawdlcoexawsync0` | Older experiments. No gain was measured |
 | `-itlawdlnocoexbarefill` | Turns off Block Ack refill (on by default from 0.7.0-alpha.4), so frames reach the firmware only at the driver's next pass, as before |
+| `itlwm_iwx_api68=1`, `-itlwm_iwx_api68` | Opt-out fallback to API-68 (`-68.ucode`) firmware on adapters that now default to API-77 (`-77.ucode`). Adapters with `-77` capability load `-77.ucode` by default for upstream OpenBSD 1.230 fixes (PHY/RLC/BAID/SCD/scan), and fall back automatically to `-68.ucode` if a `-77` image is not bundled. Set `itlwm_iwx_api68=1` (or `-itlwm_iwx_api68`, or `sudo sysctl kern.itlwm_iwx_api68=1` before next init) to force `-68.ucode` on `--fw-profile all` builds; slim builds made with `--fw-profile iwx77-only` strip `-68.ucode` and cannot honor this fallback |
 
 ## Diagnostics and upstream flags
 

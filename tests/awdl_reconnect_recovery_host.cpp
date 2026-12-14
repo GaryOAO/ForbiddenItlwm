@@ -35,7 +35,7 @@ enum { IWX_FLAG_SHUTDOWN = 1, IWX_FLAG_SCANNING = 2, IWX_FLAG_HW_ERR = 4, IWX_FW
     IEEE80211_F_RSNON = 1 << 21,
     IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA = 0, IWX_UCODE_TLV_CAPA_CDB_SUPPORT = 1,
     IWX_BINDING_CONTEXT_CMD = 10, IWX_REMOVE_STA = 11, IWX_MONITOR_STA_ID = 12,
-    IWX_MAC_CONF_GROUP = 1, IWX_FW_CMD_VER_UNKNOWN = 255, kIwxLowLatencyCmd = 3,
+    IWX_MAC_CONF_GROUP = 1, IWX_DATA_PATH_GROUP = 5, IWX_SCD_QUEUE_CONFIG_CMD = 0x17, IWX_FW_CMD_VER_UNKNOWN = 99, kIwxLowLatencyCmd = 3,
     kAwdlCoexPhyId = 1, kAwdlCoexMacId = 2, kCoexBaTxOff = 0,
     THREAD_UNINT = 0, THREAD_AWAKENED = 0, kSecondScale = 1, kIOReturnSuccess = 0,
     IWX_STA_GENERAL_PURPOSE = 1, IWX_STA_FLG_FAT_EN_20MHZ = 0, IWX_STA_FLG_MIMO_EN_SISO = 0,
@@ -194,7 +194,8 @@ public:
     int iwx_phy_ctxt_cmd(iwx_softc *, iwx_phy_ctxt *, int, int, int, int) { return 0; }
     int iwx_sf_config(iwx_softc *sc, int st) { sc->sc_sf_state = st; return 0; }
     void awdlCoexScheduleStart(iwx_softc *) {}
-    uint8_t iwx_lookup_cmd_ver(iwx_softc *, int, int) { return 1; }
+    uint8_t iwx_lookup_cmd_ver(iwx_softc *, int g, int c) { return (g == IWX_DATA_PATH_GROUP && c == IWX_SCD_QUEUE_CONFIG_CMD) ? IWX_FW_CMD_VER_UNKNOWN : 1; }
+    int iwx_disable_txq(iwx_softc *, int, int, uint8_t) { return 0; }
     int awdlSchedHandleMac(iwx_softc *, uint32_t) { return 0; }   // unreachable here
     void awdlSchedCh6Remove(iwx_softc *) {}   // channel 6's handle, never added here
     int awdlSchedSpCancel(iwx_softc *) { return 0; }   // the follower never runs here
