@@ -319,6 +319,7 @@ struct ieee80211com {
     uint32_t ic_caps = 0;
     int ic_opmode = IEEE80211_M_STA;
     enum ieee80211_cipher ic_rsngroupcipher = IEEE80211_CIPHER_NONE;
+    int ic_igtk_kid = 4;
     struct ieee80211_key ic_nw_keys[IEEE80211_GROUP_NKID] = {};
     struct ieee80211_channel ic_channels[IEEE80211_CHAN_MAX + 1] = {};
     struct ieee80211_node *ic_bss = nullptr;

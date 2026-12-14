@@ -67,6 +67,8 @@ enum {
     kAwdlCh6TxStaId = 15,
     kAwdlSchedCh6MacId = 3,
     IWX_LONG_GROUP = 1,
+    IWX_DATA_PATH_GROUP = 5,
+    IWX_SCD_QUEUE_CONFIG_CMD = 0x17,
     IWX_ADD_STA = 0x18,
     IWX_REMOVE_STA = 0x19,
     IWX_FW_CMD_VER_UNKNOWN = 255,

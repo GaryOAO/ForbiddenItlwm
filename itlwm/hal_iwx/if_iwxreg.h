@@ -2045,6 +2045,7 @@ struct iwx_scd_queue_cfg_cmd {
 #define IWX_PHY_OPS_GROUP    0x4
 #define IWX_DATA_PATH_GROUP    0x5
 #define IWX_STA_HE_CTXT_CMD    0x7
+#define IWX_BT_COEX_GROUP      0x9
 #define IWX_PROT_OFFLOAD_GROUP    0xb
 #define IWX_REGULATORY_AND_NVM_GROUP    0xc
 
@@ -2063,9 +2064,19 @@ struct iwx_scd_queue_cfg_cmd {
 #define IWX_DQA_ENABLE_CMD    0x00
 #define IWX_TLC_MNG_CONFIG_CMD    0x0f
 #define IWX_SCD_QUEUE_CONFIG_CMD	0x17
+#define IWX_MONITOR_NOTIF    0xf4
 #define IWX_RX_NO_DATA_NOTIF    0xf5
 #define IWX_THERMAL_DUAL_CHAIN_REQUEST 0xf6
 #define IWX_TLC_MNG_UPDATE_NOTIF 0xf7
+
+/* BT_COEX group subcommand IDs */
+#define IWX_BT_COEX_PROFILE_NOTIF 0xff
+
+struct iwx_datapath_monitor_notif {
+    uint32_t type;
+    uint8_t link_id;
+    uint8_t reserved[3];
+} __packed;
 
 /* REGULATORY_AND_NVM group subcommand IDs */
 #define IWX_NVM_ACCESS_COMPLETE    0x00

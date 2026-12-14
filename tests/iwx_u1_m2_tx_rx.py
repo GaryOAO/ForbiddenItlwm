@@ -48,6 +48,16 @@ alloc_tx_fn = extract_fn(iwx_src, "int ItlIwx::\niwx_alloc_tx_ring(")
 assert "sizeof(struct iwx_gen3_bc_tbl), 128" in alloc_tx_fn
 assert "sizeof(struct iwx_agn_scd_bc_tbl), 64" in alloc_tx_fn
 
+rx_pkt_fn = extract_fn(iwx_src, "void ItlIwx::\niwx_rx_pkt(")
+mon_start = rx_pkt_fn.index("case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_MONITOR_NOTIF):")
+mon_end = rx_pkt_fn.index("/* undocumented notification from iwx-ty-a0-gf-a0-77 image */", mon_start)
+mon_bt_cases = rx_pkt_fn[mon_start:mon_end]
+
+rs_init_fn = extract_fn(iwx_src, "int ItlIwx::\niwx_rs_init(")
+assert "(!awdlBaTlc && update) ? 0 : IWX_CMD_ASYNC" in rs_init_fn
+run_fn = extract_fn(iwx_src, "int ItlIwx::\niwx_run(")
+assert "iwx_cancel_session_protection(sc, in);" in run_fn
+
 program = r"""
 #define IWX_DEBUG 1
 #include <cassert>
@@ -134,6 +144,10 @@ enum {
     IWX_FW_CMD_VER_UNKNOWN = 255,
     IWX_LONG_GROUP = 1,
     IWX_DATA_PATH_GROUP = 5,
+    IWX_BT_COEX_GROUP = 9,
+    IWX_MONITOR_NOTIF = 0xf4,
+    IWX_BT_PROFILE_NOTIFICATION = 0xce,
+    IWX_BT_COEX_PROFILE_NOTIF = 0xff,
     IWX_SCD_QUEUE_CONFIG_CMD = 0x17,
     IWX_SCD_QUEUE_CFG = 0x1d,
     IWX_SCD_QUEUE_REMOVE = 1,
@@ -146,6 +160,7 @@ enum {
     IWX_FLAG_HW_ERR = 0x200,
     IWX_FLAG_MAC_ACTIVE = 0x01,
     IWX_FLAG_STA_ACTIVE = 0x04,
+    IWX_TX_FLAGS_HIGH_PRI = 1 << 2,
     IWX_TX_FLAGS_CMD_RATE = 1 << 6,
     IWX_TX_FLAGS_ENCRYPT_DIS = 1 << 12,
     IWX_TX_CMD_OFFLD_PAD = 1 << 13,
@@ -647,8 +662,24 @@ public:
     void awdlAirtimeSample(iwx_softc *) {}
     void iwx_nic_error(iwx_softc *) { ++nic_errors; }
     void iwx_reset_tx_ring(iwx_softc *, iwx_tx_ring *r) { r->queued = r->cur = r->tail = r->tid = 0; }
-    int iwx_send_cmd(iwx_softc *, iwx_host_cmd *h) { g_sent_cmd_ids.push_back(h->id); return 0; }
-    void iwx_free_resp(iwx_softc *, iwx_host_cmd *) {}
+    int g_send_cmd_ret = 0;
+    bool g_send_cmd_null_resp = false;
+    bool g_send_cmd_fail_resp = false;
+    int iwx_send_cmd(iwx_softc *, iwx_host_cmd *h) {
+        g_sent_cmd_ids.push_back(h->id);
+        if (g_send_cmd_ret)
+            return g_send_cmd_ret;
+        if ((h->flags & IWX_CMD_WANT_RESP) && !g_send_cmd_null_resp) {
+            auto *pkt = new iwx_rx_packet{};
+            pkt->hdr.group_id = g_send_cmd_fail_resp ? IWX_CMD_FAILED_MSK : 0;
+            h->resp_pkt = pkt;
+        }
+        return 0;
+    }
+    void iwx_free_resp(iwx_softc *, iwx_host_cmd *h) {
+        delete h->resp_pkt;
+        h->resp_pkt = nullptr;
+    }
     void iwx_release_frames(iwx_softc *, ieee80211_node *, iwx_rxba_data *, iwx_reorder_buffer *, uint16_t nssn, mbuf_list *) {
         ++g_release_calls;
         g_last_released_nssn = nssn;
@@ -720,6 +751,29 @@ int main() {
         assert(sc->sc_ic.ic_if.if_timer == 1);
         iwx_tx_cmd_gen3 *tx3 = reinterpret_cast<iwx_tx_cmd_gen3 *>(c5[0].data);
         assert(((le32toh(tx3->offload_assist) >> 8) & IWX_TX_CMD_OFFLD_MH_MASK) == 13);
+        assert((le16toh(tx3->flags) & IWX_TX_FLAGS_HIGH_PRI) == 0);
+
+        // Pre-port_valid non-QoS STA DATA (e.g., EAPOL) gets IWX_TX_FLAGS_HIGH_PRI
+        sc->sc_ic.ic_flags |= IEEE80211_F_RSNON;
+        bss.in_ni.ni_port_valid = 0;
+        mbuf_t eapol_m = alloc_pkt(64, IEEE80211_FC0_TYPE_DATA, 0x00);
+        assert(drv.iwx_tx(sc, eapol_m, &bss.in_ni, 0) == 0);
+        iwx_tx_cmd_gen3 *tx_hi = reinterpret_cast<iwx_tx_cmd_gen3 *>(c1[0].data);
+        assert((le16toh(tx_hi->flags) & IWX_TX_FLAGS_HIGH_PRI) != 0);
+
+        // Once ni_port_valid is set, non-QoS STA DATA does not get HIGH_PRI
+        bss.in_ni.ni_port_valid = 1;
+        mbuf_t data_m = alloc_pkt(64, IEEE80211_FC0_TYPE_DATA, 0x00);
+        assert(drv.iwx_tx(sc, data_m, &bss.in_ni, 0) == 0);
+        iwx_tx_cmd_gen3 *tx_norm = reinterpret_cast<iwx_tx_cmd_gen3 *>(c1[1].data);
+        assert((le16toh(tx_norm->flags) & IWX_TX_FLAGS_HIGH_PRI) == 0);
+        mbuf_freem(q1.data[0].m);
+        q1.data[0].m = nullptr;
+        mbuf_freem(q1.data[1].m);
+        q1.data[1].m = nullptr;
+        q1.queued = 0;
+        q1.cur = 0;
+        sc->sc_tx_timer[1] = 0;
 
         // Sanity: reject frame_count > 1 on cmd/mgmt queue without clearing timer
         sc->sc_tx_timer[1] = 9;
@@ -819,7 +873,8 @@ int main() {
         assert(g_live_mbufs == 0 && bss.in_ni.refcnt == 1);
     }
 
-    // 6. iwx_disable_mgmt_queue uses legacy SCD_QUEUE_CFG on API 68 and v3 only on cmd_ver==3.
+    // 6. iwx_disable_mgmt_queue uses legacy SCD_QUEUE_CFG on API 68 and v3 only on cmd_ver==3,
+    //    and checks resp_pkt / IWX_CMD_FAILED_MSK before resetting the ring.
     {
         g_sent_cmd_ids.clear();
         g_scd_cfg_ver = IWX_FW_CMD_VER_UNKNOWN;
@@ -828,12 +883,58 @@ int main() {
         g_scd_cfg_ver = 3;
         assert(drv.iwx_disable_mgmt_queue(sc) == 0);
         assert(g_sent_cmd_ids.size() == 2 && g_sent_cmd_ids[1] == IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_SCD_QUEUE_CONFIG_CMD));
+
+        sc->first_data_qid = 2;
+        sc->txq[2].queued = 5;
+        drv.g_send_cmd_null_resp = true;
+        assert(drv.iwx_disable_mgmt_queue(sc) == EIO);
+        assert(sc->txq[2].queued == 5);
+        drv.g_send_cmd_null_resp = false;
+
+        drv.g_send_cmd_fail_resp = true;
+        assert(drv.iwx_disable_mgmt_queue(sc) == EIO);
+        assert(sc->txq[2].queued == 5);
+        drv.g_send_cmd_fail_resp = false;
+
+        assert(drv.iwx_disable_mgmt_queue(sc) == 0);
+        assert(sc->txq[2].queued == 0);
+    }
+
+    // 7. iwx_rx_pkt handles IWX_MONITOR_NOTIF (0x5f4) and BT profile notifications.
+    {
+#define IWX_NOTIF_FITS(pkt, T) (iwx_rx_packet_payload_len(pkt) >= sizeof(T))
+#define SYNC_RESP_STRUCT(_var_, _pkt_, t) do { _var_ = (t)((_pkt_)->data); } while (0)
+        struct iwx_datapath_monitor_notif {
+            uint32_t type;
+            uint8_t link_id;
+            uint8_t reserved[3];
+        };
+        auto check_rx_code = [&](uint32_t code, size_t payload_len) -> int {
+            iwx_rx_packet p{};
+            p.payload_len = payload_len;
+            iwx_rx_packet *pkt = &p;
+            int handled = 1;
+            switch (code) {
+            // MONITOR_BT_CASES
+            default:
+                handled = 0;
+                break;
+            }
+            return handled;
+        };
+        assert(check_rx_code(0x5f4, sizeof(iwx_datapath_monitor_notif)) == 1);
+        assert(check_rx_code(0x5f4, 2) == 1); // short notif breaks cleanly as handled
+        assert(check_rx_code(0xce, 0) == 1);
+        assert(check_rx_code(IWX_WIDE_ID(0x9, 0xff), 0) == 1);
+        assert(check_rx_code(0xdead, 0) == 0);
+#undef SYNC_RESP_STRUCT
+#undef IWX_NOTIF_FITS
     }
 
     puts("U1-M2 TX/RX/BA/DMA/per-queue watchdog: passed (ASan/UBSan)");
     return 0;
 }
-""".replace("// EXTRACTED", extracted)
+""".replace("// EXTRACTED", extracted).replace("// MONITOR_BT_CASES", mon_bt_cases)
 
 with tempfile.TemporaryDirectory(prefix="iwx-u1-m2-") as tmpdir:
     cpp = Path(tmpdir) / "test.cpp"

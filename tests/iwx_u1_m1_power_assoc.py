@@ -433,7 +433,8 @@ struct iwx_scd_queue_cfg_cmd {
     } __packed u;
 } __packed;
 struct iwx_tx_queue_cfg_rsp { uint16_t queue_number; uint16_t write_pointer; } __packed;
-struct iwx_rx_packet { uint8_t data[1]; };
+enum { IWX_CMD_FAILED_MSK = 0x40 };
+struct iwx_rx_packet { struct { uint8_t group_id = 0; } hdr; uint8_t data[1]; };
 struct iwx_host_cmd {
     uint32_t id;
     uint16_t len[2];
@@ -487,7 +488,7 @@ static ItlAWDL::ResendState awdlResend;
 static ItlAWDL::AckProbe awdlAckPending = ItlAWDL::AckProbe::None;
 static void *awdlDeferredMulticast = nullptr;
 static bool awdlMacTried = false;
-static uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+static uint8_t kAwdlBssid[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x73};
 static uint8_t awdlBaBssid[6] = {};
 static int dummy;
 #define PE_parse_boot_argn(...) false
@@ -536,9 +537,14 @@ public:
         if (hcmd->data[0] && hcmd->len[0])
             c.payload.assign((const uint8_t *)hcmd->data[0], (const uint8_t *)hcmd->data[0] + hcmd->len[0]);
         cmds.push_back(c);
+        if (hcmd->flags & IWX_CMD_WANT_RESP)
+            hcmd->resp_pkt = new iwx_rx_packet{};
         return 0;
     }
-    void iwx_free_resp(iwx_softc *, iwx_host_cmd *) {}
+    void iwx_free_resp(iwx_softc *, iwx_host_cmd *hcmd) {
+        delete hcmd->resp_pkt;
+        hcmd->resp_pkt = nullptr;
+    }
     int iwx_lookup_cmd_ver(iwx_softc *, int, int) { return IWX_FW_CMD_VER_UNKNOWN; }
     void iwx_reset_tx_ring(iwx_softc *, iwx_tx_ring *) { calls.push_back("reset_tx_ring"); }
     int iwx_update_beacon_abort(iwx_softc *, iwx_node *, int enable) { last_beacon_abort = enable; return 0; }

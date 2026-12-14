@@ -21,6 +21,7 @@ def extract_fn(text: str, signature: str) -> str:
 
 iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "int ItlIwx::\niwx_ctxt_info_init("),
+    extract_fn(iwx_src, "int ItlIwx::\niwx_ctxt_info_gen3_init("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_force_power_gating("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_clear_persistence_bit("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_read_firmware("),
@@ -78,7 +79,7 @@ using IOInterruptEventSource = void;
 #define OSSafeReleaseNULL(x) ((x) = nullptr)
 #define htole16(x) static_cast<uint16_t>(x)
 #define htole32(x) static_cast<uint32_t>(x)
-#define htole64(x) static_cast<uint64_t>(x)
+#define htole64(x) ((uint64_t)(x))
 #define le16toh(x) static_cast<uint16_t>(x)
 #define le32toh(x) static_cast<uint32_t>(x)
 #define malloc(len, t, f) calloc(1, (len))
@@ -89,8 +90,21 @@ enum {
     IWX_FW_STATUS_NONE = 0,
     IWX_FW_STATUS_INPROGRESS = 1,
     IWX_FW_STATUS_DONE = 2,
-    IWX_DEFAULT_SCAN_CHANNELS = 52,
-    IWX_MAX_SCAN_CHANNELS = 52,
+    IWX_DEFAULT_SCAN_CHANNELS = 40,
+    IWX_SCAN_MAX_NUM_CHANS_V3 = 67,
+    IWX_MAX_SCAN_CHANNELS = 67,
+    IWX_IML_MAX_LEN = 64,
+    IWX_CMD_QUEUE_SIZE_GEN3 = 32,
+    PAGE_SIZE = 4096,
+    IWX_PRPH_SCRATCH_RB_SIZE_4K = 0,
+    IWX_PRPH_SCRATCH_MTR_MODE = 1,
+    IWX_PRPH_MTR_FORMAT_256B = 0,
+    IWX_PRPH_SCRATCH_MTR_FORMAT = 0,
+    IWX_CSR_CTXT_INFO_ADDR = 0x110,
+    IWX_CSR_IML_DATA_ADDR = 0x118,
+    IWX_CSR_IML_SIZE_ADDR = 0x120,
+    IWX_CSR_CTXT_INFO_BOOT_CTRL = 0x124,
+    IWX_CSR_AUTO_FUNC_BOOT_ENA = 1,
     IWX_SCAN_OFFLOAD_PROBE_REQ_SIZE = 512,
     IWX_TLV_UCODE_MAGIC = 0x0a4c5749,
     IWX_NUM_UCODE_TLV_API = 128,
@@ -320,6 +334,27 @@ struct iwx_fw_info {
 
 struct iwx_dma_info { void *vaddr = nullptr; uint64_t paddr = 0; size_t size = 0; };
 struct iwx_context_info_rbd_cfg { uint64_t free_rbd_addr; uint64_t used_rbd_addr; uint64_t status_wr_ptr; };
+struct iwx_context_info_gen3 {
+    uint64_t prph_info_base_addr;
+    uint64_t prph_scratch_base_addr;
+    uint32_t prph_scratch_size;
+    uint64_t cr_head_idx_arr_base_addr;
+    uint64_t tr_tail_idx_arr_base_addr;
+    uint64_t cr_tail_idx_arr_base_addr;
+    uint64_t mtr_base_addr;
+    uint64_t mcr_base_addr;
+    uint16_t mtr_size;
+    uint16_t mcr_size;
+};
+struct iwx_prph_scratch_ctrl_cfg {
+    struct { uint16_t version; uint16_t mac_id; uint16_t size; uint16_t res; } version;
+    struct { uint64_t free_rbd_addr; } rbd_cfg;
+    struct { uint32_t control_flags; } control;
+};
+struct iwx_prph_scratch {
+    struct iwx_prph_scratch_ctrl_cfg ctrl_cfg;
+    uint8_t dram[64];
+};
 struct iwx_context_info {
     struct { uint16_t version; uint16_t mac_id; uint16_t size; uint16_t res; } version;
     struct { uint32_t control_flags; uint32_t res[3]; } control;
@@ -327,6 +362,7 @@ struct iwx_context_info {
     struct { uint64_t cmd_queue_addr; uint8_t cmd_queue_size; uint8_t res[7]; } hcmd_cfg;
     uint8_t dram[64];
 };
+struct iwx_prph_scratch_dummy_anchor {};
 
 struct iwx_tx_ring { int qid = 0; int cur = 0; int queued = 0; struct iwx_dma_info desc_dma; };
 struct iwx_rx_ring { int cur = 0; struct iwx_dma_info free_desc_dma; struct iwx_dma_info used_desc_dma; struct iwx_dma_info stat_dma; };
@@ -360,7 +396,10 @@ struct iwx_softc {
     uint32_t sc_iml_len = 0;
     struct iwx_fw_info sc_fw;
     struct iwx_dma_info ctxt_info_dma;
+    struct iwx_dma_info prph_scratch_dma;
+    struct iwx_dma_info prph_info_dma;
     struct iwx_dma_info iml_dma;
+    void *sc_dmat = nullptr;
     struct {
         int uc_intr = 0;
         int uc_ok = 0;
@@ -399,6 +438,8 @@ static int g_disable_intr_calls = 0;
 static int g_hw_ready_ret = 1;
 static int g_wait_notif_ret = 0;
 static int g_uc_ok_on_wait = 1;
+static int g_init_fw_sec_ret = 0;
+static std::vector<struct iwx_dma_info *> g_dma_frees;
 
 static uint32_t IWX_READ(struct iwx_softc *, uint32_t reg) { return g_csr[reg]; }
 static void IWX_WRITE(struct iwx_softc *, uint32_t reg, uint32_t val) { g_csr[reg] = val; }
@@ -422,7 +463,12 @@ class ItlIwx {
 public:
     struct iwx_softc com;
     struct iwx_context_info ctxt_buf;
-    ItlIwx() { com.ctxt_info_dma.vaddr = &ctxt_buf; com.ctxt_info_dma.size = sizeof(ctxt_buf); }
+    struct iwx_prph_scratch scratch_buf;
+    struct iwx_context_info_gen3 ctxt_gen3_buf;
+    ItlIwx() {
+        com.ctxt_info_dma.vaddr = &ctxt_buf;
+        com.ctxt_info_dma.size = sizeof(ctxt_buf);
+    }
 
     int iwx_nic_lock(struct iwx_softc *) { if (!g_nic_lock_ok) return 0; ++g_nic_locks; return 1; }
     void iwx_nic_unlock(struct iwx_softc *) { --g_nic_locks; }
@@ -433,10 +479,18 @@ public:
     uint32_t iwx_read_umac_prph(struct iwx_softc *, uint32_t r) { return g_prph[r]; }
     void iwx_write_umac_prph(struct iwx_softc *, uint32_t r, uint32_t v) { g_prph[r] = v; }
     int iwx_poll_bit(struct iwx_softc *, int, uint32_t, uint32_t, int) { return 1; }
-    int iwx_init_fw_sec(struct iwx_softc *, const struct iwx_fw_sects *, void *) { return 0; }
+    int iwx_init_fw_sec(struct iwx_softc *, const struct iwx_fw_sects *, void *) { return g_init_fw_sec_ret; }
     void iwx_ctxt_info_free_fw_img(struct iwx_softc *) { ++g_free_fw_img_calls; }
     void iwx_ctxt_info_free_paging(struct iwx_softc *) { ++g_free_paging_calls; }
-    void iwx_dma_contig_free(struct iwx_dma_info *) {}
+    int iwx_dma_contig_alloc(void *, struct iwx_dma_info *d, size_t sz, size_t) {
+        d->size = sz;
+        if (sz == sizeof(struct iwx_prph_scratch))
+            d->vaddr = &scratch_buf;
+        else
+            d->vaddr = &ctxt_gen3_buf;
+        return 0;
+    }
+    void iwx_dma_contig_free(struct iwx_dma_info *d) { g_dma_frees.push_back(d); }
     void iwx_enable_fwload_interrupt(struct iwx_softc *) {}
     void iwx_set_ltr(struct iwx_softc *) {}
     void iwx_fw_info_free(struct iwx_fw_info *fw) { free(fw->fw_rawdata); fw->fw_rawdata = nullptr; fw->fw_rawsize = 0; }
@@ -452,7 +506,7 @@ public:
     int iwx_check_rfkill(struct iwx_softc *) { return 0; }
     void iwx_nic_config(struct iwx_softc *) { ++g_nic_config_calls; }
     int iwx_nic_rx_init(struct iwx_softc *) { return 0; }
-    int iwx_ctxt_info_gen3_init(struct iwx_softc *, const struct iwx_fw_sects *) { return 0; }
+    int iwx_ctxt_info_gen3_init(struct iwx_softc *, const struct iwx_fw_sects *);
     int iwx_wait_notification(struct iwx_softc *sc, int *, int, int) { sc->sc_uc.uc_ok = g_uc_ok_on_wait; return g_wait_notif_ret; }
     void iwx_notif_intr(struct iwx_softc *) {}
     void iwx_nic_error(struct iwx_softc *) {}
@@ -545,6 +599,17 @@ int main() {
         drv.com.sc_fw.fw_status = IWX_FW_STATUS_NONE;
         assert(drv.iwx_read_firmware(&drv.com) == EINVAL);
 
+        // N_SCAN_CHANNELS > IWX_MAX_SCAN_CHANNELS (67) rejected with ERANGE.
+        d.bytes.assign(sizeof(struct iwx_tlv_ucode_header) + sizeof(struct iwx_ucode_tlv) + sizeof(uint32_t), 0);
+        uh = reinterpret_cast<struct iwx_tlv_ucode_header *>(d.bytes.data());
+        uh->magic = htole32(IWX_TLV_UCODE_MAGIC);
+        tlv = reinterpret_cast<struct iwx_ucode_tlv *>(d.bytes.data() + sizeof(*uh));
+        tlv->type = htole32(IWX_UCODE_TLV_N_SCAN_CHANNELS);
+        tlv->length = htole32(sizeof(uint32_t));
+        *reinterpret_cast<uint32_t *>(d.bytes.data() + sizeof(*uh) + sizeof(*tlv)) = htole32(IWX_SCAN_MAX_NUM_CHANS_V3 + 1);
+        drv.com.sc_fw.fw_status = IWX_FW_STATUS_NONE;
+        assert(drv.iwx_read_firmware(&drv.com) == ERANGE);
+
         // Newer TLV placeholder (IWX_UCODE_TLV_PNVM_DATA) passes cleanly.
         d.bytes.assign(sizeof(struct iwx_tlv_ucode_header) + sizeof(struct iwx_ucode_tlv) + 4, 0);
         uh = reinterpret_cast<struct iwx_tlv_ucode_header *>(d.bytes.data());
@@ -576,6 +641,17 @@ int main() {
         assert(g_free_paging_calls == 1);
         assert(g_free_fw_img_calls == 1);
         assert(drv.com.sc_uc.uc_ok == 0);
+
+        // iwx_ctxt_info_gen3_init frees paging, prph_scratch_dma, and fw_img if iwx_init_fw_sec fails.
+        g_free_paging_calls = 0;
+        g_free_fw_img_calls = 0;
+        g_dma_frees.clear();
+        g_init_fw_sec_ret = ENOMEM;
+        assert(drv.iwx_ctxt_info_gen3_init(&drv.com, &drv.com.sc_fw.fw_sects[0]) == ENOMEM);
+        assert(g_free_paging_calls == 1);
+        assert(g_free_fw_img_calls == 1);
+        assert(g_dma_frees.size() == 1 && g_dma_frees[0] == &drv.com.prph_scratch_dma);
+        g_init_fw_sec_ret = 0;
     }
 
     // 5. iwx_umac_scan_fill_channels_bounded respects chan_nitems & non-WCL bgscan SSID flags.

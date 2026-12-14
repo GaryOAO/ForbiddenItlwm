@@ -208,6 +208,20 @@ u1_m2_rx_pkt_hunks = [
                          DEVNAME(sc)));
                 break;
 
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_MONITOR_NOTIF): {
+                struct iwx_datapath_monitor_notif *notif;
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_datapath_monitor_notif))
+                    break;
+                SYNC_RESP_STRUCT(notif, pkt, struct iwx_datapath_monitor_notif *);
+                DPRINTF(("%s: datapath monitor notif type=%u link=%u\\n",
+                         DEVNAME(sc), le32toh(notif->type), notif->link_id));
+                break;
+            }
+
+            case IWX_BT_PROFILE_NOTIFICATION:
+            case IWX_WIDE_ID(IWX_BT_COEX_GROUP, IWX_BT_COEX_PROFILE_NOTIF):
+                break;
+
             /* undocumented notification from iwx-ty-a0-gf-a0-77 image */
             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, 0xf8):
                 break;

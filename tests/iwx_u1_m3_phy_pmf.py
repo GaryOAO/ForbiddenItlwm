@@ -131,6 +131,8 @@ enum {
     IEEE80211_NODE_VHT = 1 << 1,
     IEEE80211_NODE_HE = 1 << 2,
     IEEE80211_NODE_MFP = 1 << 3,
+    IEEE80211_NODE_TXMGMTPROT = 1 << 4,
+    IEEE80211_NODE_RXMGMTPROT = 1 << 5,
     IEEE80211_RATE_VAL = 0x7f,
     IEEE80211_TX_MCS_SET_DEFINED = 0x01,
     IEEE80211_HTCAP_CBW20_40 = 0x0002,
@@ -333,6 +335,7 @@ struct ieee80211com {
     enum ieee80211_state ic_state = IEEE80211_S_INIT;
     uint32_t ic_flags = 0;
     uint32_t ic_userflags = 0;
+    int ic_igtk_kid = 4;
     uint16_t ic_htcaps = 0;
     uint8_t ic_tx_mcs_set = 0;
     uint8_t ic_sup_mcs[16] = {};
@@ -493,6 +496,7 @@ static std::vector<std::string> g_order;
 static std::vector<struct iwx_tlc_config_cmd_v4> g_tlc_cmds;
 static std::vector<struct iwx_mgmt_mcast_key_cmd_v1> g_igtk_v1_cmds;
 static std::vector<struct iwx_mgmt_mcast_key_cmd> g_igtk_v2_cmds;
+static std::vector<uint32_t> g_igtk_cmd_flags;
 static std::vector<std::pair<uint32_t, uint16_t>> g_cmds;
 static int g_phy_update_calls = 0;
 static bool g_added_chan_task = false;
@@ -537,7 +541,7 @@ public:
         ctxt->chw = iwx_get_channel_width(&com.sc_ic, ch);
         return 0;
     }
-    int iwx_send_cmd_pdu(struct iwx_softc *, uint32_t id, uint32_t, uint16_t len, const void *data) {
+    int iwx_send_cmd_pdu(struct iwx_softc *, uint32_t id, uint32_t flags, uint16_t len, const void *data) {
         g_cmds.push_back({id, len});
         if (id == iwx_cmd_id(IWX_TLC_MNG_CONFIG_CMD, IWX_DATA_PATH_GROUP, 0)) {
             g_order.push_back("tlc");
@@ -545,6 +549,7 @@ public:
             memcpy(&cmd, data, sizeof(cmd));
             g_tlc_cmds.push_back(cmd);
         } else if (id == IWX_MGMT_MCAST_KEY) {
+            g_igtk_cmd_flags.push_back(flags);
             if (len == sizeof(struct iwx_mgmt_mcast_key_cmd_v1)) {
                 struct iwx_mgmt_mcast_key_cmd_v1 v1;
                 memcpy(&v1, data, sizeof(v1));
@@ -743,39 +748,59 @@ int main() {
         assert(ItlIwx::iwx_set_key(&drv.com.sc_ic, &bss.in_ni, &igtk) == EBUSY);
         assert(g_added_setkey_task);
 
-        // Drain queued items: verify BOTH PTK and IGTK stay distinct in sc_setkey_q.
+        // Drain queued items: verify BOTH PTK and IGTK stay distinct in sc_setkey_q,
+        // and installing deferred IGTK via iwx_install_key_sync activates TXMGMTPROT|RXMGMTPROT & ic_igtk_kid.
         int count = 0;
         struct iwx_setkey_item *it, *tmp;
         TAILQ_FOREACH(it, &drv.com.sc_setkey_q, next) { ++count; }
         assert(count == 2);
-        TAILQ_FOREACH_SAFE(it, &drv.com.sc_setkey_q, next, tmp) {
-            TAILQ_REMOVE(&drv.com.sc_setkey_q, it, next);
-            free(it);
-        }
-
-        // Install IGTK synchronously on v1 (no MULTI_QUEUE_RX_SUPPORT) then v2 (MULTI_QUEUE_RX_SUPPORT).
         drv.com.sc_in_rx_intr = 0;
         g_igtk_v1_cmds.clear();
+        g_igtk_cmd_flags.clear();
+        bss.in_ni.ni_flags = 0;
+        drv.com.sc_ic.ic_igtk_kid = 0;
+        TAILQ_FOREACH_SAFE(it, &drv.com.sc_setkey_q, next, tmp) {
+            TAILQ_REMOVE(&drv.com.sc_setkey_q, it, next);
+            if (it->k.k_flags & IEEE80211_KEY_IGTK)
+                assert(drv.iwx_install_key_sync(&drv.com, it) == 0);
+            free(it);
+        }
+        assert((bss.in_ni.ni_flags & (IEEE80211_NODE_TXMGMTPROT | IEEE80211_NODE_RXMGMTPROT)) ==
+               (IEEE80211_NODE_TXMGMTPROT | IEEE80211_NODE_RXMGMTPROT));
+        assert(drv.com.sc_ic.ic_igtk_kid == 4);
+        assert(g_igtk_v1_cmds.size() == 1);
+        assert(g_igtk_v1_cmds[0].ctrl_flags == IWX_STA_KEY_FLG_CCM);
+        assert(g_igtk_cmd_flags.size() == 1 && g_igtk_cmd_flags[0] == 0);
+
+        // Install IGTK synchronously on v1 (no MULTI_QUEUE_RX_SUPPORT) then v2 (MULTI_QUEUE_RX_SUPPORT).
+        g_igtk_v1_cmds.clear();
         g_igtk_v2_cmds.clear();
+        g_igtk_cmd_flags.clear();
         assert(ItlIwx::iwx_set_key(&drv.com.sc_ic, &bss.in_ni, &igtk) == 0);
         assert(g_igtk_v1_cmds.size() == 1);
         assert(g_igtk_v1_cmds[0].key_id == 4);
         assert(g_igtk_v1_cmds[0].receive_seq_cnt == 0x112233445566ULL);
-        assert((g_igtk_v1_cmds[0].ctrl_flags & (IWX_STA_KEY_FLG_CMAC | IWX_STA_KEY_MULTICAST | IWX_STA_KEY_MFP)) ==
-               (IWX_STA_KEY_FLG_CMAC | IWX_STA_KEY_MULTICAST | IWX_STA_KEY_MFP));
+        assert(g_igtk_v1_cmds[0].ctrl_flags == IWX_STA_KEY_FLG_CCM);
+        assert(g_igtk_cmd_flags.size() == 1 && g_igtk_cmd_flags[0] == 0);
         assert(drv.com.sc_fw_key_table == 1U); // PTK slot 0 untouched
 
         setbit(drv.com.sc_enabled_capa, IWX_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT);
         igtk.k_id = 5;
+        g_igtk_cmd_flags.clear();
         assert(ItlIwx::iwx_set_key(&drv.com.sc_ic, &bss.in_ni, &igtk) == 0);
         assert(g_igtk_v2_cmds.size() == 1);
         assert(g_igtk_v2_cmds[0].key_id == 5);
+        assert(g_igtk_v2_cmds[0].ctrl_flags == IWX_STA_KEY_FLG_CCM);
+        assert(drv.com.sc_ic.ic_igtk_kid == 5);
+        assert(g_igtk_cmd_flags.size() == 1 && g_igtk_cmd_flags[0] == 0);
 
-        // iwx_delete_key removes IGTK via IWX_MGMT_MCAST_KEY with IWX_STA_KEY_NOT_VALID and leaves PTK slot 0 intact!
+        // iwx_delete_key removes IGTK async via IWX_MGMT_MCAST_KEY with IWX_STA_KEY_NOT_VALID and leaves PTK slot 0 intact!
         g_igtk_v2_cmds.clear();
+        g_igtk_cmd_flags.clear();
         ItlIwx::iwx_delete_key(&drv.com.sc_ic, &bss.in_ni, &igtk);
         assert(g_igtk_v2_cmds.size() == 1);
-        assert((g_igtk_v2_cmds[0].ctrl_flags & IWX_STA_KEY_NOT_VALID) != 0);
+        assert(g_igtk_v2_cmds[0].ctrl_flags == IWX_STA_KEY_NOT_VALID);
+        assert(g_igtk_cmd_flags.size() == 1 && g_igtk_cmd_flags[0] == IWX_CMD_ASYNC);
         assert(drv.com.sc_fw_key_table == 1U);
     }
 
