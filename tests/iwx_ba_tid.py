@@ -126,6 +126,10 @@ enum {
     IWX_QID_MGMT = 2,
     IWX_FW_CMD_VER_UNKNOWN = 0xff,
     IWX_LONG_GROUP = 1,
+    IWX_DATA_PATH_GROUP = 5,
+    IWX_SCD_QUEUE_CONFIG_CMD = 0x17,
+    IWX_SCD_QUEUE_ADD = 0,
+    IWX_SCD_QUEUE_REMOVE = 1,
     kAwdlCh6TxStaId = 9,
     kAwdlBaStationId = 3,
     IWX_FLAG_STA_ACTIVE = 0x20,
@@ -242,6 +246,27 @@ static const char *awdlCoexQueueStage = nullptr;
 static void awdlLog(...) {}
 struct iwx_rm_sta_cmd { uint8_t sta_id; };
 enum { IWX_REMOVE_STA = 0x19 };
+struct iwx_scd_queue_cfg_cmd {
+    uint32_t operation;
+    union {
+        struct {
+            uint32_t sta_mask;
+            uint8_t tid;
+            uint8_t reserved[3];
+            uint32_t flags;
+            uint32_t cb_size;
+            uint64_t bc_dram_addr;
+            uint64_t tfdq_dram_addr;
+        } add;
+        struct {
+            uint32_t sta_mask;
+            uint32_t tid;
+        } remove;
+    } u;
+};
+#ifndef IWX_WIDE_ID
+#define IWX_WIDE_ID(g, c) (((uint32_t)(g) << 8) | ((uint32_t)(c) & 0xff))
+#endif
 
 struct task {};
 struct taskq {};
@@ -503,7 +528,9 @@ public:
         d->size = sz;
         return d->vaddr ? 0 : ENOMEM;
     }
-    uint8_t iwx_lookup_cmd_ver(struct iwx_softc *, int, int) { return 12; }
+    uint8_t iwx_lookup_cmd_ver(struct iwx_softc *, int g, int c) {
+        return (g == IWX_LONG_GROUP && c == IWX_ADD_STA) ? 12 : IWX_FW_CMD_VER_UNKNOWN;
+    }
     int iwx_send_cmd_pdu(struct iwx_softc *, uint32_t, uint32_t, uint16_t, const void *) { return 0; }
     int iwx_flush_sta(struct iwx_softc *, struct iwx_node *) { return rm_sta_flush_err; }
     int iwx_rm_sta_cmd(struct iwx_softc *, struct iwx_node *) { return rm_sta_cmd_err; }

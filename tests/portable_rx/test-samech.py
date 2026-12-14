@@ -230,6 +230,11 @@ u1_m2_rx_pkt_hunks = [
             case IWX_WIDE_ID(IWX_SYSTEM_GROUP, 0xfc):
                 break;
 
+            case IWX_WIDE_ID(IWX_SYSTEM_GROUP, IWX_SYSTEM_STATISTICS_END_NOTIF):
+                sc->sc_system_stats_cleared = 1;
+                getMainCommandGate()->commandWakeup(&sc->sc_system_stats_cleared);
+                break;
+
             case IWX_PSM_UAPSD_AP_MISBEHAVING_NOTIFICATION: {
                 struct ieee80211com *ic = &sc->sc_ic;
                 struct ieee80211_node *ni = ic->ic_bss;
@@ -270,6 +275,22 @@ u1_m2_rx_pkt_hunks = [
             }
 ''',
         '',
+    ),
+    (
+        '''            case IWX_WIDE_ID(IWX_SYSTEM_GROUP, IWX_SHARED_MEM_CFG_CMD):
+                break;
+
+            case IWX_WIDE_ID(IWX_SYSTEM_GROUP, IWX_SYSTEM_STATISTICS_CMD):
+                break;
+
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_RLC_CONFIG_CMD):
+                break;
+
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP,
+                             IWX_RX_BAID_ALLOCATION_CONFIG_CMD):
+                break;''',
+        '''            case IWX_WIDE_ID(IWX_SYSTEM_GROUP, IWX_SHARED_MEM_CFG_CMD):
+                break;''',
     ),
     (
         '''            case IWX_WIDE_ID(IWX_LEGACY_GROUP, IWX_BAR_FRAME_RELEASE):

@@ -69,6 +69,8 @@ enum {
     IWX_LONG_GROUP = 1,
     IWX_DATA_PATH_GROUP = 5,
     IWX_SCD_QUEUE_CONFIG_CMD = 0x17,
+    IWX_SCD_QUEUE_ADD = 0,
+    IWX_SCD_QUEUE_REMOVE = 1,
     IWX_ADD_STA = 0x18,
     IWX_REMOVE_STA = 0x19,
     IWX_FW_CMD_VER_UNKNOWN = 255,
@@ -107,6 +109,24 @@ struct iwx_tx_queue_cfg_cmd {
     uint32_t cb_size;
     uint64_t byte_cnt_addr;
     uint64_t tfdq_addr;
+};
+struct iwx_scd_queue_cfg_cmd {
+    uint32_t operation;
+    union {
+        struct {
+            uint32_t sta_mask;
+            uint8_t tid;
+            uint8_t reserved[3];
+            uint32_t flags;
+            uint32_t cb_size;
+            uint64_t bc_dram_addr;
+            uint64_t tfdq_dram_addr;
+        } add;
+        struct {
+            uint32_t sta_mask;
+            uint32_t tid;
+        } remove;
+    } u;
 };
 struct iwx_tx_queue_cfg_rsp {
     uint16_t queue_number;
@@ -269,7 +289,9 @@ public:
         delete[] static_cast<uint8_t *>(r->bc_tbl.vaddr); r->bc_tbl.vaddr = nullptr;
         delete[] static_cast<uint8_t *>(r->cmd_dma.vaddr); r->cmd_dma.vaddr = nullptr;
     }
-    uint8_t iwx_lookup_cmd_ver(iwx_softc *, int, int) { return 12; }
+    uint8_t iwx_lookup_cmd_ver(iwx_softc *, int g, int c) {
+        return (g == IWX_LONG_GROUP && c == IWX_ADD_STA) ? 12 : IWX_FW_CMD_VER_UNKNOWN;
+    }
     size_t iwx_rx_packet_payload_len(iwx_rx_packet *) { return sizeof(iwx_tx_queue_cfg_rsp); }
     void iwx_free_resp(iwx_softc *, iwx_host_cmd *h) {
         if (h->resp_pkt) { events.push_back("free-resp"); h->resp_pkt = nullptr; }

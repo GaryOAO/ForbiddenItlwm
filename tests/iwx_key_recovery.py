@@ -199,6 +199,10 @@ enum {
     IWX_FLAG_SHUTDOWN = 0x100,
     IWX_FLAG_BGSCAN = 0x200,
     IWX_FLAG_TXFLUSH = 0x400,
+    IWX_FLAG_PHY_ACTIVE = 0x1000,
+    IWX_LONG_GROUP = 0x1,
+    IWX_PHY_CONTEXT_CMD = 0x08,
+    IWX_FW_CMD_VER_UNKNOWN = 255,
     IWX_MAX_TID_COUNT = 8,
     IWX_MAX_TVQM_QUEUES = 32,
     IWX_MAX_BAID = 32,
@@ -529,6 +533,7 @@ static uint32_t awdlCoexStationTransitionOwner = 0;
 static int awdlCoexStationTransitionGen = -1;
 static int awdlCoexStationReadyGen = -1;
 static bool awdlCoexAdded = false;
+static bool awdlCoexMultiActive = false;
 static int awdlCoexAddingGen = -1;
 static bool awdlCoexTxStaAdded = false;
 static int awdlCoexRemovingGen = -1;
@@ -720,6 +725,8 @@ public:
     int iwx_binding_cmd(struct iwx_softc *, struct iwx_node *, uint32_t) { return 0; }
     int iwx_mac_ctxt_cmd(struct iwx_softc *, struct iwx_node *, uint32_t, int) { return 0; }
     int iwx_phy_ctxt_update(struct iwx_softc *, struct iwx_phy_ctxt *, struct ieee80211_channel *, uint8_t, uint8_t, uint32_t) { return 0; }
+    uint8_t iwx_lookup_cmd_ver(struct iwx_softc *, uint8_t, uint8_t) { return 3; }
+    int iwx_phy_ctxt_cmd(struct iwx_softc *, struct iwx_phy_ctxt *, uint8_t, uint8_t, uint32_t, uint32_t) { return 0; }
     int awdlSchedSpCancel(struct iwx_softc *) { return 0; }
     int awdlCoexListener(struct iwx_softc *, bool) { return 0; }
     int iwx_run_stop(struct iwx_softc *) { return 0; }

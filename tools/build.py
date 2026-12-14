@@ -34,10 +34,20 @@ def sources():
     return [R/n for n in names]
 def main():
     a=argparse.ArgumentParser();a.add_argument('--out',type=Path,default=R/'build');a.add_argument('-j',type=int,default=8)
-    a.add_argument('--target',choices=sorted(TARGETS),default='tahoe');a=a.parse_args();T=TARGETS[a.target]
+    a.add_argument('--target',choices=sorted(TARGETS),default='tahoe')
+    a.add_argument('--fw-profile',choices=['all','iwx77-only'],default='all')
+    a=a.parse_args();T=TARGETS[a.target]
     out=a.out;obj=out/'obj';obj.mkdir(parents=True,exist_ok=True)
     fw=R/'include/FwBinary.cpp'
-    if not fw.exists():subprocess.run([sys.executable,R/'scripts/zlib_compress_fw.py',fw,str(R/'itlwm/firmware')+'/'],check=True)
+    fw_dir=R/'itlwm/firmware'
+    need_fw=not fw.exists()
+    if not need_fw:
+        first_line=fw.open('r',errors='ignore').readline().strip()
+        fw_mtime=fw.stat().st_mtime
+        newest_src=max((p.stat().st_mtime for p in fw_dir.iterdir() if p.is_file()),default=0)
+        if first_line!=f'// fw-profile: {a.fw_profile}' or newest_src>fw_mtime:
+            need_fw=True
+    if need_fw:subprocess.run([sys.executable,R/'scripts/zlib_compress_fw.py',fw,str(fw_dir)+'/', '--fw-profile', a.fw_profile],check=True)
     sdk=R/'MacKernelSDK'
     dirs=sorted({p.parent for p in R.rglob('*.h') if 'MacKernelSDK' not in p.parts and 'build' not in p.parts and not set(T['skip'])&set(p.parts)})
     info=obj/'_info.cpp'

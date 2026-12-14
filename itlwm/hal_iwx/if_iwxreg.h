@@ -73,6 +73,8 @@
 
 /* maximmum number of DRAM map entries supported by FW */
 #define IWX_MAX_DRAM_ENTRY    64
+#define IWX_UCODE_API_MAX     77
+#define IWX_UCODE_API_MIN     68
 #define IWX_CSR_CTXT_INFO_BA    0x40
 
 #define IWX_CSR_CTXT_INFO_BOOT_CTRL         0x0
@@ -162,6 +164,15 @@ struct iwx_context_info_dram {
     uint64_t umac_img[IWX_MAX_DRAM_ENTRY];
     uint64_t lmac_img[IWX_MAX_DRAM_ENTRY];
     uint64_t virtual_img[IWX_MAX_DRAM_ENTRY];
+} __packed;
+
+struct iwx_pnvm_info_dram {
+    uint64_t pnvm_img[IWX_MAX_DRAM_ENTRY];
+} __packed;
+
+struct iwx_pnvm_section {
+    uint32_t offset;
+    const uint8_t data[];
 } __packed;
 
 /*
@@ -763,12 +774,18 @@ enum iwx_fw_ini_allocation_id {
 #define IWX_CSR_GP_CNTRL_REG_FLAG_INIT_DONE              (0x00000004)
 #define IWX_CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ         (0x00000008)
 #define IWX_CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP         (0x00000010)
+#define IWX_CSR_GP_CNTRL_REG_FLAG_MAC_INIT               (1 << 6)
+#define IWX_CSR_GP_CNTRL_REG_FLAG_MAC_STATUS             (1 << 20)
+#define IWX_CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ      (1 << 21)
 
 #define IWX_CSR_GP_CNTRL_REG_VAL_MAC_ACCESS_EN           (0x00000001)
 
 #define IWX_CSR_GP_CNTRL_REG_MSK_POWER_SAVE_TYPE         (0x07000000)
 #define IWX_CSR_GP_CNTRL_REG_FLAG_RFKILL_WAKE_L1A_EN     (0x04000000)
 #define IWX_CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW          (0x08000000)
+#define IWX_CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_STATUS (1 << 28)
+#define IWX_CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_REQ    (1 << 29)
+#define IWX_CSR_GP_CNTRL_REG_FLAG_SW_RESET                  (1U << 31)
 
 
 /* HW REV */
@@ -1054,6 +1071,15 @@ enum iwx_fw_ini_allocation_id {
 #define IWX_WFPM_CTRL_REG            0xa03030
 #define IWX_WFPM_AUX_CTL_AUX_IF_MAC_OWNER_MSK    0x08000000
 #define IWX_ENABLE_WFPM                0x80000000
+#define IWX_CNVI_AUX_MISC_CHIP         0xa200b0
+#define IWX_CNVI_AUX_MISC_CHIP_MAC_STEP(_val) (((_val) & 0xf000000) >> 24)
+#define IWX_CNVI_AUX_MISC_CHIP_PROD_TYPE(_val) ((_val) & 0xfff)
+#define IWX_CNVI_AUX_MISC_CHIP_PROD_TYPE_GL    0x910
+#define IWX_CNVI_AUX_MISC_CHIP_PROD_TYPE_BZ_U  0x930
+#define IWX_CNVI_AUX_MISC_CHIP_PROD_TYPE_BZ_I  0x900
+#define IWX_CNVI_AUX_MISC_CHIP_PROD_TYPE_BZ_W  0x901
+#define IWX_SD_REG_VER                 0x00a29600
+#define IWX_SD_REG_VER_GEN2            0x00a2b800
 
 #define IWX_AUX_MISC_MASTER1_EN            0xa20818
 #define IWX_AUX_MISC_MASTER1_EN_SBE_MSK        0x1
@@ -1197,10 +1223,15 @@ enum iwx_msix_ivar_for_cause {
  *****************************************************************************/
 
 #define IWX_CSR_ADDR_BASE            (0x380)
+#define IWX_CSR_ADDR_BASE_BZ         (0x30)
 #define IWX_CSR_MAC_ADDR0_OTP        (IWX_CSR_ADDR_BASE)
 #define IWX_CSR_MAC_ADDR1_OTP        (IWX_CSR_ADDR_BASE + 4)
 #define IWX_CSR_MAC_ADDR0_STRAP        (IWX_CSR_ADDR_BASE + 8)
 #define IWX_CSR_MAC_ADDR1_STRAP        (IWX_CSR_ADDR_BASE + 0xC)
+#define IWX_CSR_MAC_ADDR0_OTP_AT(_b)   ((_b) + 0x00)
+#define IWX_CSR_MAC_ADDR1_OTP_AT(_b)   ((_b) + 0x04)
+#define IWX_CSR_MAC_ADDR0_STRAP_AT(_b) ((_b) + 0x08)
+#define IWX_CSR_MAC_ADDR1_STRAP_AT(_b) ((_b) + 0x0c)
 
 /**
  * uCode API flags
@@ -1391,6 +1422,7 @@ enum iwx_msix_ivar_for_cause {
 #define IWX_UCODE_TLV_CAPA_LAR_MULTI_MCC        29
 #define IWX_UCODE_TLV_CAPA_BT_COEX_RRC            30
 #define IWX_UCODE_TLV_CAPA_GSCAN_SUPPORT        31
+#define IWX_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG  32
 #define IWX_UCODE_TLV_CAPA_NAN_SUPPORT            34
 #define IWX_UCODE_TLV_CAPA_UMAC_UPLOAD            35
 #define IWX_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT        39
@@ -1402,6 +1434,7 @@ enum iwx_msix_ivar_for_cause {
 #define IWX_UCODE_TLV_CAPA_SET_LTR_GEN2             50
 #define IWX_UCODE_TLV_CAPA_SET_PPAG                 52
 #define IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD         54
+#define IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT          63
 #define IWX_UCODE_TLV_CAPA_EXTENDED_DTS_MEASURE        64
 #define IWX_UCODE_TLV_CAPA_SHORT_PM_TIMEOUTS        65
 #define IWX_UCODE_TLV_CAPA_BT_MPLUT_SUPPORT        67
@@ -1417,6 +1450,7 @@ enum iwx_msix_ivar_for_cause {
 #define IWX_UCODE_TLV_CAPA_EXTEND_SHARED_MEM_CFG    80
 #define IWX_UCODE_TLV_CAPA_LQM_SUPPORT            81
 #define IWX_UCODE_TLV_CAPA_LED_CMD_SUPPORT        88
+#define IWX_UCODE_TLV_CAPA_MCC_UPDATE_11AX_SUPPORT 89
 
 #define IWX_NUM_UCODE_TLV_CAPA 128
 
@@ -2055,6 +2089,8 @@ struct iwx_scd_queue_cfg_cmd {
 #define IWX_SOC_CONFIGURATION_CMD    0x01
 #define IWX_INIT_EXTENDED_CFG_CMD    0x03
 #define IWX_FW_ERROR_RECOVERY_CMD    0x07
+#define IWX_SYSTEM_STATISTICS_CMD    0x0f
+#define IWX_SYSTEM_STATISTICS_END_NOTIF 0xfd
 
 /* MAC_CONF_GROUP group subcommand IDs */
 #define IWX_MISSED_BEACONS_NOTIF	0xf6
@@ -2062,7 +2098,9 @@ struct iwx_scd_queue_cfg_cmd {
 
 /* DATA_PATH group subcommand IDs */
 #define IWX_DQA_ENABLE_CMD    0x00
+#define IWX_RLC_CONFIG_CMD    0x08
 #define IWX_TLC_MNG_CONFIG_CMD    0x0f
+#define IWX_RX_BAID_ALLOCATION_CONFIG_CMD 0x16
 #define IWX_SCD_QUEUE_CONFIG_CMD	0x17
 #define IWX_MONITOR_NOTIF    0xf4
 #define IWX_RX_NO_DATA_NOTIF    0xf5
@@ -3535,6 +3573,18 @@ struct iwx_phy_context_cmd {
     uint32_t reserved;
 } __packed; /* PHY_CONTEXT_CMD_API_VER_3 */
 
+struct iwx_phy_context_cmd_non_uhb {
+    /* COMMON_INDEX_HDR_API_S_VER_1 */
+    uint32_t id_and_color;
+    uint32_t action;
+    /* PHY_CONTEXT_DATA_API_S_VER_3 (non-UHB fw_channel_info_v1) */
+    struct iwx_fw_channel_info_v1 ci;
+    uint32_t lmac_id;
+    uint32_t rxchain_info;
+    uint32_t dsp_cfg_flags;
+    uint32_t reserved;
+} __packed; /* PHY_CONTEXT_CMD_API_VER_3/4 non-UHB */
+
 
 #define IWX_RX_INFO_PHY_CNT 8
 #define IWX_RX_INFO_ENERGY_ANT_ABC_IDX 1
@@ -4218,6 +4268,26 @@ struct iwx_statistics_rx_phy_v2 {
     uint32_t re_acq_main_rssi_sum;
     uint32_t reserved;
 } __packed; /* IWX_STATISTICS_RX_PHY_API_S_VER_2 */
+
+enum iwx_statistics_notify_type_id {
+    IWX_STATS_NTFY_TYPE_ID_OPER       = (1 << 0),
+    IWX_STATS_NTFY_TYPE_ID_OPER_PART1 = (1 << 1),
+    IWX_STATS_NTFY_TYPE_ID_OPER_PART2 = (1 << 2),
+    IWX_STATS_NTFY_TYPE_ID_OPER_PART3 = (1 << 3),
+    IWX_STATS_NTFY_TYPE_ID_OPER_PART4 = (1 << 4),
+};
+
+enum iwx_statistics_cfg_flags {
+    IWX_STATS_CFG_FLG_DISABLE_NTFY_MSK   = (1 << 0),
+    IWX_STATS_CFG_FLG_ON_DEMAND_NTFY_MSK = (1 << 1),
+    IWX_STATS_CFG_FLG_RESET_MSK          = (1 << 2),
+};
+
+struct iwx_system_statistics_cmd {
+    uint32_t cfg_mask;
+    uint32_t config_time_sec;
+    uint32_t type_id_mask;
+} __packed; /* STATISTICS_FW_CMD_API_S_VER_1 */
 
 struct iwx_statistics_rx_ht_phy_v1 {
     uint32_t plcp_err;
@@ -6102,6 +6172,80 @@ struct iwx_tx_cmd_gen3 {
     struct ieee80211_frame hdr[0];
 } __packed; /* TX_CMD_API_S_VER_8 */
 
+#define IWX_RLC_CHAIN_INFO_DRIVER_FORCE (1 << 0)
+#define IWL_RLC_CHAIN_INFO_VALID        0x000e
+#define IWL_RLC_CHAIN_INFO_FORCE        0x0070
+#define IWL_RLC_CHAIN_INFO_FORCE_MIMO   0x0380
+#define IWL_RLC_CHAIN_INFO_COUNT        0x0c00
+#define IWL_RLC_CHAIN_INFO_MIMO_COUNT   0x3000
+
+struct iwx_rlc_properties {
+    uint32_t rx_chain_info;
+    uint32_t reserved;
+} __packed; /* RLC_PROPERTIES_S_VER_1 */
+
+#define IWX_SAD_MODE_ENABLED        (1 << 0)
+#define IWX_SAD_MODE_DEFAULT_ANT_MSK 0x6
+#define IWX_SAD_MODE_DEFAULT_ANT_FW  0x0
+#define IWX_SAD_MODE_DEFAULT_ANT_A   0x2
+#define IWX_SAD_MODE_DEFAULT_ANT_B   0x4
+
+struct iwx_sad_properties {
+    uint32_t chain_a_sad_mode;
+    uint32_t chain_b_sad_mode;
+    uint32_t mac_id;
+    uint32_t reserved;
+} __packed;
+
+struct iwx_rlc_config_cmd {
+    uint32_t phy_id;
+    struct iwx_rlc_properties rlc;
+    struct iwx_sad_properties sad;
+    uint8_t flags;
+    uint8_t reserved[3];
+} __packed; /* RLC_CONFIG_CMD_API_S_VER_2 */
+
+#define IWX_RX_BAID_ACTION_ADD    0
+#define IWX_RX_BAID_ACTION_MODIFY 1
+#define IWX_RX_BAID_ACTION_REMOVE 2
+
+struct iwx_rx_baid_cfg_cmd_alloc {
+    uint32_t sta_id_mask;
+    uint8_t tid;
+    uint8_t reserved[3];
+    uint16_t ssn;
+    uint16_t win_size;
+} __packed; /* RX_BAID_ALLOCATION_ADD_CMD_API_S_VER_1 */
+
+struct iwx_rx_baid_cfg_cmd_modify {
+    uint32_t old_sta_id_mask;
+    uint32_t new_sta_id_mask;
+    uint32_t tid;
+} __packed; /* RX_BAID_ALLOCATION_MODIFY_CMD_API_S_VER_2 */
+
+struct iwx_rx_baid_cfg_cmd_remove_v1 {
+    uint32_t baid;
+} __packed; /* RX_BAID_ALLOCATION_REMOVE_CMD_API_S_VER_1 */
+
+struct iwx_rx_baid_cfg_cmd_remove {
+    uint32_t sta_id_mask;
+    uint32_t tid;
+} __packed; /* RX_BAID_ALLOCATION_REMOVE_CMD_API_S_VER_2 */
+
+struct iwx_rx_baid_cfg_cmd {
+    uint32_t action;
+    union {
+        struct iwx_rx_baid_cfg_cmd_alloc alloc;
+        struct iwx_rx_baid_cfg_cmd_modify modify;
+        struct iwx_rx_baid_cfg_cmd_remove_v1 remove_v1;
+        struct iwx_rx_baid_cfg_cmd_remove remove;
+    }; /* RX_BAID_ALLOCATION_OPERATION_API_U_VER_2 */
+} __packed; /* RX_BAID_ALLOCATION_CONFIG_CMD_API_S_VER_2 */
+
+struct iwx_rx_baid_cfg_resp {
+    uint32_t baid;
+} __packed; /* RX_BAID_ALLOCATION_RESPONSE_API_S_VER_1 */
+
 /* For aggregation queues, index must be aligned to frame sequence number. */
 #define IWX_AGG_SSN_TO_TXQ_IDX(x, a)    ((x) & ((a) - 1))
 
@@ -7411,6 +7555,53 @@ struct iwx_scan_req_umac_v14 {
     uint32_t ooc_priority;
     struct iwx_scan_req_params_v14 scan_params;
 } __packed; /* SCAN_REQUEST_CMD_UMAC_API_S_VER_14 */
+
+#define IWX_CHAN_CFG_FLAGS_BAND_POS 30
+
+struct iwx_scan_channel_cfg_umac_v5 {
+    uint32_t flags;
+    uint8_t channel_num;
+    uint8_t psd_20;
+    uint8_t iter_count;
+    uint8_t iter_interval;
+} __packed; /* SCAN_CHANNEL_CONFIG_API_S_VER_5 */
+
+struct iwx_scan_general_params_v11 {
+    uint16_t flags;
+    uint8_t reserved;
+    uint8_t scan_start_mac_or_link_id;
+    uint8_t active_dwell[IWX_SCAN_TWO_LMACS];
+    uint8_t adwell_default_2g;
+    uint8_t adwell_default_5g;
+    uint8_t adwell_default_social_chn;
+    uint8_t flags2;
+    uint16_t adwell_max_budget;
+    uint32_t max_out_of_time[IWX_SCAN_TWO_LMACS];
+    uint32_t suspend_time[IWX_SCAN_TWO_LMACS];
+    uint32_t scan_priority;
+    uint8_t passive_dwell[IWX_SCAN_TWO_LMACS];
+    uint8_t num_of_fragments[IWX_SCAN_TWO_LMACS];
+} __packed; /* SCAN_GENERAL_PARAMS_API_S_VER_12, *_VER_11 and *_VER_10 */
+
+struct iwx_scan_channel_params_v7 {
+    uint8_t flags;
+    uint8_t count;
+    uint8_t n_aps_override[2];
+    struct iwx_scan_channel_cfg_umac_v5 channel_config[IWX_SCAN_MAX_NUM_CHANS_V3];
+} __packed; /* SCAN_CHANNEL_PARAMS_API_S_VER_7 */
+
+struct iwx_scan_req_params_v17 {
+    struct iwx_scan_general_params_v11 general_params;
+    struct iwx_scan_channel_params_v7 channel_params;
+    struct iwx_scan_periodic_parms_v1 periodic_params;
+    struct iwx_scan_probe_params_v4 probe_params;
+} __packed; /* SCAN_REQUEST_PARAMS_API_S_VER_17 - 14 */
+
+struct iwx_scan_req_umac_v17 {
+    uint32_t uid;
+    uint32_t ooc_priority;
+    struct iwx_scan_req_params_v17 scan_params;
+} __packed; /* SCAN_REQUEST_CMD_UMAC_API_S_VER_17 - 14 */
 
 /**
  * struct iwx_umac_scan_abort

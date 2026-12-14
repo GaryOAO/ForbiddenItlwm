@@ -235,15 +235,23 @@ public:
     int    iwx_set_default_calib(struct iwx_softc *, const void *);
     void    iwx_fw_info_free(struct iwx_fw_info *);
     void    iwx_pnvm_free(struct iwx_fw_info *);
+    void    iwx_pnvm_free_dma(struct iwx_softc *);
     int    iwx_read_firmware(struct iwx_softc *);
     int    iwx_read_pnvm(struct iwx_softc *);
+    int    iwx_pnvm_setup_fragmented(struct iwx_softc *, uint8_t **, size_t *, int);
+    int    iwx_pnvm_setup(struct iwx_softc *, uint8_t **, size_t *, int);
+    int    iwx_pnvm_handle_section(struct iwx_softc *, const uint8_t *, size_t);
+    int    iwx_pnvm_parse(struct iwx_softc *, const uint8_t *, size_t);
+    void   iwx_ctxt_info_gen3_set_pnvm(struct iwx_softc *);
     int     iwx_load_pnvm(struct iwx_softc *);
-    int     iwx_pnvm_handle_section(struct iwx_softc *, const uint8_t *, size_t);
+    uint32_t iwx_prph_addr_mask(struct iwx_softc *);
     uint32_t iwx_read_prph_unlocked(struct iwx_softc *, uint32_t);
     uint32_t iwx_read_prph(struct iwx_softc *, uint32_t);
+    uint32_t iwx_read_umac_prph_unlocked(struct iwx_softc *, uint32_t);
     uint32_t iwx_read_umac_prph(struct iwx_softc *, uint32_t);
     void    iwx_write_prph(struct iwx_softc *, uint32_t, uint32_t);
     void    iwx_write_prph_unlocked(struct iwx_softc *, uint32_t, uint32_t);
+    void    iwx_write_umac_prph_unlocked(struct iwx_softc *, uint32_t, uint32_t);
     void    iwx_write_umac_prph(struct iwx_softc *, uint32_t, uint32_t);
     void iwx_write_prph64(struct iwx_softc *sc, uint64_t addr, uint64_t val);
     int    iwx_read_mem(struct iwx_softc *, uint32_t, void *, int);
@@ -285,12 +293,14 @@ public:
     int    iwx_allow_mcast(struct iwx_softc *);
     void    iwx_init_msix_hw(struct iwx_softc *);
     void    iwx_conf_msix_hw(struct iwx_softc *, int);
+    void    iwx_sw_reset(struct iwx_softc *);
     int    iwx_start_hw(struct iwx_softc *);
     void    iwx_stop_device(struct iwx_softc *);
     void    iwx_nic_config(struct iwx_softc *);
     int    iwx_nic_rx_init(struct iwx_softc *);
     int    iwx_nic_init(struct iwx_softc *);
     int    iwx_enable_txq(struct iwx_softc *, int, int, int, int);
+    int    iwx_disable_txq(struct iwx_softc *, int, int, uint8_t);
     int     iwx_tvqm_alloc_txq(struct iwx_softc *, int, int);
     struct CoexBaQueueOwner { int generation; uint32_t listener, peer; uint8_t slot; };
     int     iwx_tvqm_enable_txq(struct iwx_softc *, int, int, uint32_t, int = IWX_STATION_ID,
@@ -320,6 +330,7 @@ public:
                             const struct iwx_time_event_cmd *cmd);
     void    iwx_protect_session(struct iwx_softc *, struct iwx_node *, uint32_t,
             uint32_t);
+    int    iwx_schedule_session_protection(struct iwx_softc *, struct iwx_node *, uint32_t);
     int    iwx_schedule_protect_session(struct iwx_softc *, struct iwx_node *, uint32_t);
     int     iwx_cancel_session_protection(struct iwx_softc *, struct iwx_node *);
     void    iwx_unprotect_session(struct iwx_softc *, struct iwx_node *);
@@ -347,6 +358,10 @@ public:
     static void    iwx_rx_ba_session_expired(void *);
     static void    iwx_reorder_timer_expired(void *);
     static void    iwx_update_chw(struct ieee80211com *);
+    int     iwx_sta_rx_agg_baid_cfg_cmd(struct iwx_softc *, struct ieee80211_node *,
+            uint8_t, uint16_t, uint16_t, int, int, uint8_t *, uint8_t = IWX_STATION_ID);
+    int     iwx_sta_rx_agg_sta_cmd(struct iwx_softc *, struct ieee80211_node *,
+            uint8_t, uint16_t, uint16_t, int, int, uint8_t *, uint8_t = IWX_STATION_ID);
     int     iwx_sta_rx_agg(struct iwx_softc *, struct ieee80211_node *, uint8_t,
                            uint16_t, uint16_t, int, int);
     static int    iwx_ampdu_tx_start(struct ieee80211com *, struct ieee80211_node *,
@@ -395,6 +410,8 @@ public:
     void iwx_txd_done(struct iwx_softc *sc, struct iwx_tx_data *txd);
     void iwx_clear_oactive(struct iwx_softc *sc, struct iwx_tx_ring *ring);
     void iwx_ampdu_txq_advance(struct iwx_softc *sc, struct iwx_tx_ring *ring, int idx);
+    void iwx_txq_advance(struct iwx_softc *sc, struct iwx_tx_ring *ring, uint16_t idx);
+    void iwx_rx_compressed_ba(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_rx_data *data);
     void iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_rx_data *data);
     void    iwx_rx_tx_cmd(struct iwx_softc *, struct iwx_rx_packet *,
             struct iwx_rx_data *);
@@ -403,8 +420,11 @@ public:
     int    iwx_binding_cmd(struct iwx_softc *, struct iwx_node *, uint32_t);
     int    iwx_phy_ctxt_cmd_uhb(struct iwx_softc *, struct iwx_phy_ctxt *, uint8_t,
                                 uint8_t, uint32_t, uint32_t);
-    int    iwx_phy_ctxt_cmd_v3(struct iwx_softc *, struct iwx_phy_ctxt *, uint8_t,
-                                uint8_t, uint32_t, uint32_t);
+    int    iwx_phy_ctxt_cmd_uhb_v3_v4(struct iwx_softc *, struct iwx_phy_ctxt *, uint8_t,
+                                      uint8_t, uint32_t, uint32_t);
+    int    iwx_phy_ctxt_cmd_v3_v4(struct iwx_softc *, struct iwx_phy_ctxt *, uint8_t,
+                                  uint8_t, uint32_t, uint32_t);
+    int    iwx_phy_send_rlc(struct iwx_softc *, struct iwx_phy_ctxt *, uint8_t, uint8_t);
     int    iwx_phy_ctxt_cmd(struct iwx_softc *, struct iwx_phy_ctxt *, uint8_t,
             uint8_t, uint32_t, uint32_t);
     int    iwx_send_cmd(struct iwx_softc *, struct iwx_host_cmd *);
@@ -457,16 +477,28 @@ public:
                                 size_t chan_nitems, int n_ssids, int bgscan);
     uint8_t iwx_umac_scan_fill_channels(struct iwx_softc *sc,
                                 struct iwx_scan_channel_cfg_umac *chan, int n_ssids, int bgscan);
+    uint8_t iwx_umac_scan_fill_channels_v5(struct iwx_softc *sc,
+                                struct iwx_scan_channel_cfg_umac_v5 *chan,
+                                size_t chan_nitems, int n_ssids, int bgscan);
     int iwx_fill_probe_req_v1(struct iwx_softc *sc, struct iwx_scan_probe_req_v1 *preq1);
     int    iwx_fill_probe_req(struct iwx_softc *, struct iwx_scan_probe_req *);
+    int    iwx_config_umac_scan_reduced(struct iwx_softc *);
     int    iwx_config_umac_scan(struct iwx_softc *);
     int    iwx_config_legacy_umac_scan(struct iwx_softc *);
     int iwx_umac_scan_size(struct iwx_softc *sc);
     struct iwx_scan_umac_chan_param *iwx_get_scan_req_umac_chan_param(struct iwx_softc *sc, struct iwx_scan_req_umac *req);
     void *iwx_get_scan_req_umac_data(struct iwx_softc *sc, struct iwx_scan_req_umac *req);
+    uint16_t iwx_scan_umac_flags_v2(struct iwx_softc *, int);
+    void iwx_scan_umac_dwell_v10(struct iwx_softc *, struct iwx_scan_general_params_v10 *, int);
+    void iwx_scan_umac_dwell_v11(struct iwx_softc *, struct iwx_scan_general_params_v11 *, int);
+    void iwx_scan_umac_fill_general_p_v10(struct iwx_softc *, struct iwx_scan_general_params_v10 *, uint16_t, int);
+    void iwx_scan_umac_fill_general_p_v11(struct iwx_softc *, struct iwx_scan_general_params_v11 *, uint16_t, int);
+    void iwx_scan_umac_fill_ch_p_v6(struct iwx_softc *, struct iwx_scan_channel_params_v6 *, uint32_t, int);
+    void iwx_scan_umac_fill_ch_p_v7(struct iwx_softc *, struct iwx_scan_channel_params_v7 *, uint32_t, int);
     int    iwx_umac_scan(struct iwx_softc *, int);
     int    iwx_umac_scan_v12(struct iwx_softc *, int);
     int    iwx_umac_scan_v14(struct iwx_softc *, int);
+    int    iwx_umac_scan_v17(struct iwx_softc *, int);
     void    iwx_mcc_update(struct iwx_softc *, struct iwx_mcc_chub_notif *);
     uint8_t    iwx_ridx2rate(struct ieee80211_rateset *, int);
     int    iwx_rval2ridx(int);
@@ -477,6 +509,8 @@ public:
     void    iwx_mac_ctxt_cmd_fill_sta(struct iwx_softc *, struct iwx_node *,
             struct iwx_mac_data_sta *, int);
     int    iwx_mac_ctxt_cmd(struct iwx_softc *, struct iwx_node *, uint32_t, int);
+    int    iwx_send_statistics_cmd_clear(struct iwx_softc *);
+    int    iwx_send_system_statistics_cmd_clear(struct iwx_softc *);
     int    iwx_clear_statistics(struct iwx_softc *);
     int    iwx_update_quotas(struct iwx_softc *, struct iwx_node *, int);
     void    iwx_add_task(struct iwx_softc *, struct taskq *, struct task *);
@@ -613,6 +647,8 @@ public:
     static int    iwx_intr(OSObject *object, IOInterruptEventSource* sender, int count);
     static int    iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count);
     static int    iwx_match(IOPCIDevice *);
+    void   iwx_get_crf_id(struct iwx_softc *);
+    const struct iwl_cfg *iwx_find_device_cfg(struct iwx_softc *, uint16_t, uint16_t);
     int    iwx_preinit(struct iwx_softc *);
     void    iwx_attach_hook(struct device *);
     bool    iwx_attach(struct iwx_softc *, struct pci_attach_args *);

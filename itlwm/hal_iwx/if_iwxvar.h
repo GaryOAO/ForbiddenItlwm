@@ -261,6 +261,10 @@ struct iwx_fw_info {
 	size_t fw_rawsize;
     void *pnvm_rawdata;
     size_t pnvm_rawsize;
+    uint8_t *iml;
+    size_t iml_len;
+    uint8_t *pnvm;
+    size_t pnvm_len;
 	int fw_status;
 
 	struct iwx_fw_sects fw_sects[IWX_UCODE_TYPE_MAX];
@@ -395,6 +399,7 @@ struct iwx_rx_ring {
 #define IWX_FLAG_SHUTDOWN	0x100	/* shutting down; new tasks forbidden */
 #define IWX_FLAG_BGSCAN		0x200	/* background scan in progress */
 #define IWX_FLAG_TXFLUSH    0x400   /* Tx queue flushing in progress */
+#define IWX_FLAG_PHY_ACTIVE 0x1000  /* primary PHY context 0 active in FW */
 
 struct iwx_ucode_status {
 	uint32_t uc_lmac_error_event_table[2];
@@ -503,6 +508,7 @@ struct iwl_cfg {
     struct iwl_cfg_trans_params trans;
     const char *name;
     const char *fwname;
+    const char *pnvm_name;
     int device_family;
     int tx_with_siso_diversity;
     int uhb_supported;
@@ -714,13 +720,22 @@ struct iwx_softc {
 #define IWX_SILICON_B_STEP	1
 #define IWX_SILICON_C_STEP	2
 #define IWX_SILICON_D_STEP	3
+#define IWX_SILICON_Z_STEP	0xf
+#define IWX_CFG_MAC_TYPE_BZ	0x46
+#define IWX_CFG_MAC_TYPE_BZ_W	0x4B
     int sc_hw_rf_id;
 	int sc_hw_id;
+    uint32_t sc_hw_crf_id;
+    uint32_t sc_hw_cnv_id;
     const struct iwl_cfg_trans_params *sc_cfg_params;
     const struct iwl_cfg *sc_cfg;
 	int sc_device_family;
 #define IWX_DEVICE_FAMILY_22000	1
 #define IWX_DEVICE_FAMILY_AX210	2
+#define IWX_DEVICE_FAMILY_BZ	3
+    int sc_umac_prph_offset;
+    uint32_t mac_addr_from_csr;
+    bool sc_use_mld_api;
 
 	struct iwx_dma_info ctxt_info_dma;
 	struct iwx_self_init_dram init_dram;
@@ -728,13 +743,17 @@ struct iwx_softc {
     struct iwx_dma_info prph_scratch_dma;
     struct iwx_dma_info prph_info_dma;
     struct iwx_dma_info iml_dma;
-    struct iwx_dma_info pnvm_dram;
+    struct iwx_dma_info pnvm_dma;
+    struct iwx_dma_info pnvm_seg_dma[IWX_MAX_DRAM_ENTRY];
+    int pnvm_segs;
+    size_t pnvm_size;
 
 	int sc_fw_chunk_done;
 	int sc_init_complete;
 #define IWX_INIT_COMPLETE	0x01
 #define IWX_CALIB_COMPLETE	0x02
 #define IWX_PNVM_COMPLETE    0x04
+	int sc_system_stats_cleared;
 
 	struct iwx_ucode_status sc_uc;
 	char sc_fwver[32];
@@ -750,9 +769,8 @@ struct iwx_softc {
 	int n_cmd_versions;
     char sc_fw_mcc[3];
     uint16_t sc_fw_mcc_int;
-#define IWX_IML_MAX_LEN 2048*10
-    uint32_t sc_iml_len;
-    uint8_t sc_iml[IWX_IML_MAX_LEN];
+    const char *sc_pnvm_name;
+    uint32_t sc_pnvm_ver;
 
 	int sc_intmask;
 	int sc_flags;
@@ -770,6 +788,7 @@ struct iwx_softc {
 	int sc_cap_off; /* PCIe caps */
 
 	const char *sc_fwname;
+	char sc_fwname_buf[64];
 	struct iwx_fw_info sc_fw;
 	struct iwx_dma_info fw_mon;
 	int sc_fw_phy_config;

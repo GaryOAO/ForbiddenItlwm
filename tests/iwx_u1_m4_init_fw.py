@@ -87,6 +87,8 @@ using IOInterruptEventSource = void;
 enum {
     IWX_DEVICE_FAMILY_22000 = 1,
     IWX_DEVICE_FAMILY_AX210 = 2,
+    IWX_UCODE_API_MAX = 77,
+    IWX_UCODE_API_MIN = 68,
     IWX_FW_STATUS_NONE = 0,
     IWX_FW_STATUS_INPROGRESS = 1,
     IWX_FW_STATUS_DONE = 2,
@@ -323,6 +325,10 @@ struct iwx_fw_info {
     int fw_status = IWX_FW_STATUS_NONE;
     void *fw_rawdata = nullptr;
     size_t fw_rawsize = 0;
+    uint8_t *iml = nullptr;
+    size_t iml_len = 0;
+    uint8_t *pnvm = nullptr;
+    size_t pnvm_len = 0;
     uint8_t *dbg_dest_ver = nullptr;
     bool dbg_dest_tlv_init = false;
     struct iwx_fw_dbg_dest_tlv_v1 *dbg_dest_tlv_v1 = nullptr;
@@ -370,7 +376,9 @@ struct iwx_rx_ring { int cur = 0; struct iwx_dma_info free_desc_dma; struct iwx_
 struct iwx_softc {
     struct ieee80211com sc_ic;
     struct task init_task;
+    const struct { const char *fwname; } *sc_cfg = nullptr;
     const char *sc_fwname = "test.ucode";
+    char sc_fwname_buf[64] = {};
     char sc_fwver[64] = {};
     char sc_fw_mcc[3] = {};
     uint16_t sc_fw_mcc_int = 0;
@@ -420,10 +428,12 @@ struct OSData {
 };
 static OSData *g_fw_data = nullptr;
 static OSData *getFWDescByName(const char *) { return g_fw_data; }
-static void uncompressFirmware(u_char *dst, uint *dstlen, u_char *src, uint srclen) {
+static bool uncompressFirmware(u_char *dst, uint *dstlen, u_char *src, uint srclen) {
     memcpy(dst, src, srclen);
     *dstlen = srclen;
+    return true;
 }
+static int itlwmIwxApi68 = 0;
 static unsigned awdlFirmwareStations = 0;
 
 static std::map<uint32_t, uint32_t> g_csr, g_prph;
@@ -493,13 +503,18 @@ public:
     void iwx_dma_contig_free(struct iwx_dma_info *d) { g_dma_frees.push_back(d); }
     void iwx_enable_fwload_interrupt(struct iwx_softc *) {}
     void iwx_set_ltr(struct iwx_softc *) {}
-    void iwx_fw_info_free(struct iwx_fw_info *fw) { free(fw->fw_rawdata); fw->fw_rawdata = nullptr; fw->fw_rawsize = 0; }
+    void iwx_fw_info_free(struct iwx_fw_info *fw) {
+        free(fw->fw_rawdata); fw->fw_rawdata = nullptr; fw->fw_rawsize = 0;
+        free(fw->iml); fw->iml = nullptr; fw->iml_len = 0;
+        free(fw->pnvm); fw->pnvm = nullptr; fw->pnvm_len = 0;
+    }
     void iwx_fw_version_str(char *buf, size_t len, uint32_t maj, uint32_t min, uint32_t api) { snprintf(buf, len, "%u.%u.%u", maj, min, api); }
     int iwx_store_cscheme(struct iwx_softc *, uint8_t *, size_t) { return 0; }
     int iwx_firmware_store_section(struct iwx_softc *, int, uint8_t *, size_t) { return 0; }
     int iwx_set_default_calib(struct iwx_softc *, void *) { return 0; }
     void wakeupOn(void *) {}
     int iwx_prepare_card_hw(struct iwx_softc *) { return 0; }
+    void iwx_sw_reset(struct iwx_softc *sc) { IWX_SETBITS(sc, IWX_CSR_RESET, IWX_CSR_RESET_REG_FLAG_SW_RESET); }
     int iwx_apm_init(struct iwx_softc *) { return 0; }
     void iwx_init_msix_hw(struct iwx_softc *) {}
     void iwx_enable_rfkill_int(struct iwx_softc *) {}
