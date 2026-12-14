@@ -25,7 +25,12 @@ public:
 #if defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_15_2
     IOReturn setMacAddress(ether_addr &addr) override { updateMacAddress(addr); return kIOReturnSuccess; }
 #elif defined(AIRPORT_WCL)
-    IOReturn setMacAddress(mloAddrArray &) override { return kIOReturnSuccess; }
+    IOReturn setMacAddress(mloAddrArray &addrs) override {
+        ether_addr addr = {};
+        memcpy(&addr, &addrs, sizeof(addr));
+        updateMacAddress(addr);
+        return kIOReturnSuccess;
+    }
 #endif
 
     IOReturn initializeNetwork(IO80211Controller *controller,
@@ -34,6 +39,7 @@ public:
                                const ether_addr &address);
     bool deliverDataFrame(const ItlAWDL::DataFrameView &view);
     bool serviceTransmit();
+    void prepareForTeardown();
     void releaseNetworkResources();
     void updateMacAddress(const ether_addr &address);
 
@@ -56,6 +62,7 @@ private:
     bool nativeStarted = false;
     bool registrationAttempted = false;
     bool dataTransmitEnabled = false;
+    volatile bool stopping = false;
     uint8_t localFrameAddress[6] = {};
     uint8_t uniqueId[8] = {};
 

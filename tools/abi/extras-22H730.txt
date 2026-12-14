@@ -16,3 +16,10 @@ IO80211VirtualInterface|    using IO80211SkywalkInterface::postMessage;
 # Non-virtual, exported (22H730 0xffffff8002001a02). processBSDCommand sends SIOCGA80211/SIOCSA80211 here; it takes the
 # userland apple80211req and returns an errno.
 IO80211SkywalkInterface|    int performGatedCommandIOCTL(unsigned int cmd, void *data);
+# Non-virtual LLW / Skywalk helpers exported on 22H730 (called via extern __asm__ in AirportItlwmV2.cpp;
+# setInterfaceId(unsigned int) is already inherited from the macOS26 IO80211SkywalkInterface template).
+IO80211SkywalkInterface|    void setLowLatencyEnabled(bool);
+IO80211SkywalkInterface|    void setParentInterface(class IO80211VirtualInterface *);
+IO80211SkywalkInterface|    UInt32 getInterfaceId();
+IO80211SkywalkInterface|    void setCompanionInterfaceId(unsigned int);
+IO80211VirtualInterface|    void setCompanionLowLatencySkywalkInterface(IO80211SkywalkInterface *);

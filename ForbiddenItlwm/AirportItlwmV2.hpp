@@ -82,6 +82,21 @@ public:
     IOReturn receiveAWDLActionFrame(mbuf_t, size_t, uint32_t, int32_t);
     void observeAWDLDataFrame(const uint8_t*, size_t);
     void postAWDLUmiStatus();   // watchdog work loop: posts queued unicast MI statuses (event 0x45)
+#if defined(ITL_AWDL_NATIVE)
+    struct UmiTxResult { uint8_t peer[6]; bool acked; };
+    IOSimpleLock *umiTxLock = nullptr;
+    UmiTxResult umiTxQueue[8] = {};
+    unsigned umiTxHead = 0, umiTxCount = 0, umiTxDropped = 0;
+    IOTimerEventSource * volatile umiStatusTimer = nullptr;
+    IOTimerEventSource * volatile peerCacheTimer = nullptr;
+    volatile bool awdlTimersStopping = false;
+    volatile SInt32 awdlTimerUsers = 0;
+    void kickAwdlTimer(IOTimerEventSource * volatile *slot);
+    void stopAwdlTimers();
+    void enqueueAwdlUmiTxResult(const uint8_t *peer, bool acked);
+    void kickAwdlUmiStatus();
+    void kickAwdlPeerCache();
+#endif
     IOReturn buildAWDLSyncProbe(mbuf_t*, uint64_t);
     IOReturn buildAWDLTransmit(mbuf_t*, const uint8_t *holdPayloadFor = nullptr, bool holdEverySize = false,
                                const ItlAWDL::TxPassList *pass = nullptr, const ItlAWDL::TxPassList *holdList = nullptr);
@@ -233,8 +248,12 @@ public:
     bool createMediumTables(const IONetworkMedium **primary);
     UInt64 resolveLinkSpeed() const;
     bool hasConfiguredIpv4() const;
+    void stopWatchdogTimers();
     void releaseAll();
     void watchdogAction(IOTimerEventSource *timer);
+#ifdef AIRPORT_VTD
+    void updateDmaTelemetry();
+#endif
     void publishRxErrors();
     uint32_t rxErrorsTick = 0;
     uint32_t rxErrorsLastSum = 0;

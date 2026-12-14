@@ -35,6 +35,12 @@ public:
     void deferRecycling();
     void reclaim();
     void destroy();
+    uint32_t poolTotalBytes() const { return BlockCount * BlockSize; }
+    uint32_t highWaterBytes() const;
+    uint32_t failureCount() const;
+    void snapshotStats(uint32_t &outPoolBytes, uint32_t &outHighWaterBytes, uint32_t &outFailures) const;
+    void publishTelemetry() const;
+    static void publishForOwner(IOService *owner);
 
 private:
     enum : uint32_t {

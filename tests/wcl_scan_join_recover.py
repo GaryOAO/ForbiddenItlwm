@@ -428,6 +428,7 @@ static bool g_cancel_during_abort = false;
 static int g_abort_cmd_ret = 0;
 static int g_scan_ret = 0;
 static uint32_t g_last_abort_uid = 0;
+static void awdlUmiInFlightDone(bool) {}
 static std::vector<uint8_t> g_last_filled_channels;
 static std::vector<std::pair<enum ieee80211_state, int>> g_sc_newstate_calls;
 

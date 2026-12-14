@@ -17,6 +17,26 @@ void itlLogRing(const char *fmt, ...) __printflike(1, 2);
 #define DMA_LOG(fmt, ...) do { IOLog("AirportItlwm: " fmt, ##__VA_ARGS__); \
     if (itlLogOn || itlLogStartup) itlLogRing("DMA: " fmt, ##__VA_ARGS__); } while (0)
 
+namespace {
+struct ActiveDmaArena {
+    IOService *owner;
+    ItlDmaArena *arena;
+};
+constexpr uint32_t kMaxActiveDmaArenas = 8;
+ActiveDmaArena activeDmaArenas[kMaxActiveDmaArenas] = {};
+IOSimpleLock *activeDmaArenasLock = nullptr;
+
+IOSimpleLock *ensureDmaRegistryLock()
+{
+    if (!activeDmaArenasLock) {
+        IOSimpleLock *fresh = IOSimpleLockAlloc();
+        if (fresh && !OSCompareAndSwapPtr(nullptr, fresh, reinterpret_cast<void * volatile *>(&activeDmaArenasLock)))
+            IOSimpleLockFree(fresh);
+    }
+    return activeDmaArenasLock;
+}
+} // namespace
+
 ItlDmaArena *ItlDmaArena::create(IOPCIDevice *device, IOService *owner, uint8_t bits)
 {
     auto arena = new ItlDmaArena();
@@ -105,9 +125,87 @@ bool ItlDmaArena::initialize(IOPCIDevice *pci, IOService *controller, uint8_t bi
 #endif
     owner->setProperty("ItlwmDMAMapper", mode);
     owner->setProperty("ItlwmDMAAddressBits", bits, 32);
-    owner->setProperty("ItlwmDMAPoolBytes", BlockCount * BlockSize, 32);
+    if (IOSimpleLock *regLock = ensureDmaRegistryLock()) {
+        IOSimpleLockLock(regLock);
+        for (uint32_t i = 0; i < kMaxActiveDmaArenas; i++) {
+            if (!activeDmaArenas[i].arena) {
+                activeDmaArenas[i].owner = owner;
+                activeDmaArenas[i].arena = this;
+                break;
+            }
+        }
+        IOSimpleLockUnlock(regLock);
+    }
+    publishTelemetry();
     IOLog("AirportItlwm: DMA mapper=%s bits=%u pool=%u MiB\n", mode, bits, BlockCount);
     return true;
+}
+
+uint32_t ItlDmaArena::highWaterBytes() const
+{
+    if (!lock)
+        return highWaterPages * PageSize;
+    IOSimpleLockLock(lock);
+    const uint32_t hw = highWaterPages * PageSize;
+    IOSimpleLockUnlock(lock);
+    return hw;
+}
+
+uint32_t ItlDmaArena::failureCount() const
+{
+    if (!lock)
+        return failures;
+    IOSimpleLockLock(lock);
+    const uint32_t fail = failures;
+    IOSimpleLockUnlock(lock);
+    return fail;
+}
+
+void ItlDmaArena::snapshotStats(uint32_t &outPoolBytes, uint32_t &outHighWaterBytes, uint32_t &outFailures) const
+{
+    outPoolBytes = poolTotalBytes();
+    if (!lock) {
+        outHighWaterBytes = highWaterPages * PageSize;
+        outFailures = failures;
+        return;
+    }
+    IOSimpleLockLock(lock);
+    outHighWaterBytes = highWaterPages * PageSize;
+    outFailures = failures;
+    IOSimpleLockUnlock(lock);
+}
+
+void ItlDmaArena::publishTelemetry() const
+{
+    if (!owner)
+        return;
+    uint32_t pool = 0, hw = 0, fail = 0;
+    snapshotStats(pool, hw, fail);
+    owner->setProperty("ItlwmDMAPoolBytes", pool, 32);
+    owner->setProperty("ItlwmDMAHighWaterBytes", hw, 32);
+    owner->setProperty("ItlwmDMAFailures", fail, 32);
+}
+
+void ItlDmaArena::publishForOwner(IOService *targetOwner)
+{
+    if (!targetOwner || !activeDmaArenasLock)
+        return;
+    uint32_t pool = 0, hw = 0, fail = 0;
+    bool found = false;
+    IOSimpleLockLock(activeDmaArenasLock);
+    for (uint32_t i = 0; i < kMaxActiveDmaArenas; i++) {
+        if (activeDmaArenas[i].owner == targetOwner && activeDmaArenas[i].arena) {
+            activeDmaArenas[i].arena->snapshotStats(pool, hw, fail);
+            found = true;
+            break;
+        }
+    }
+    IOSimpleLockUnlock(activeDmaArenasLock);
+    if (found) {
+        targetOwner->setProperty("ItlwmDMAPoolBytes", pool, 32);
+        targetOwner->setProperty("ItlwmDMAHighWaterBytes", hw, 32);
+        targetOwner->setProperty("ItlwmDMAFailures", fail, 32);
+    }
 }
 
 bool ItlDmaArena::allocate(uint32_t size, uint32_t alignment, ItlDmaBuffer &buffer)
@@ -212,6 +310,18 @@ void ItlDmaArena::reclaim()
 
 void ItlDmaArena::destroy()
 {
+    publishTelemetry();
+    if (activeDmaArenasLock) {
+        IOSimpleLockLock(activeDmaArenasLock);
+        for (uint32_t i = 0; i < kMaxActiveDmaArenas; i++) {
+            if (activeDmaArenas[i].arena == this) {
+                activeDmaArenas[i].owner = nullptr;
+                activeDmaArenas[i].arena = nullptr;
+                break;
+            }
+        }
+        IOSimpleLockUnlock(activeDmaArenasLock);
+    }
     IOLog("AirportItlwm: DMA teardown used=%u high-water=%u failures=%u\n",
         usedPages * PageSize, highWaterPages * PageSize, failures);
     if (opened)

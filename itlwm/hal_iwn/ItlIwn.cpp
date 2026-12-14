@@ -98,23 +98,27 @@ void ItlIwn::
 detach(IOPCIDevice *device)
 {
 #ifdef AIRPORT_VTD
-    getMainCommandGate()->runAction(
-        [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
-            auto that = static_cast<ItlIwn *>(arg0);
-            auto pci = static_cast<IOPCIDevice *>(arg1);
-            that->dmaDetaching = true;
-            that->dmaEpoch++;
-            that->com.sc_ic.ic_ac.ac_if.if_flags &= ~(IFF_UP | IFF_RUNNING);
-            that->com.sc_ic.ic_state = IEEE80211_S_INIT;
-            timeout_del(&that->com.sc_ic.ic_bgscan_timeout);
+    auto quiesce = [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+        auto that = static_cast<ItlIwn *>(arg0);
+        auto pci = static_cast<IOPCIDevice *>(arg1);
+        that->dmaDetaching = true;
+        that->dmaEpoch++;
+        that->com.sc_ic.ic_ac.ac_if.if_flags &= ~(IFF_UP | IFF_RUNNING);
+        that->com.sc_ic.ic_state = IEEE80211_S_INIT;
+        timeout_del(&that->com.sc_ic.ic_bgscan_timeout);
+        if (pci)
             pci->setBusMasterEnable(false);
-            auto intr = that->com.ih;
-            if (intr && intr->intr)
-                intr->intr->disable();
-            for (unsigned int i = 0; i < nitems(that->com.txq); i++)
-                that->iwn_reset_tx_ring(&that->com, &that->com.txq[i]);
-            return kIOReturnSuccess;
-        }, this, device);
+        auto intr = that->com.ih;
+        if (intr && intr->intr)
+            intr->intr->disable();
+        for (unsigned int i = 0; i < nitems(that->com.txq); i++)
+            that->iwn_reset_tx_ring(&that->com, &that->com.txq[i]);
+        return kIOReturnSuccess;
+    };
+    if (IOCommandGate *gate = getMainCommandGate())
+        gate->runAction(quiesce, this, device);
+    else
+        quiesce(nullptr, this, device, nullptr, nullptr);
 #endif
     struct _ifnet *ifp = &com.sc_ic.ic_ac.ac_if;
     struct iwn_softc *sc = &com;
@@ -3902,10 +3906,13 @@ iwn_start(struct _ifnet *ifp)
 {
     struct iwn_softc *sc = (struct iwn_softc*)ifp->if_softc;
     ItlIwn *that = container_of(sc, ItlIwn, com);
+    IOCommandGate *gate = that->getMainCommandGate();
+    if (!gate)
+        return;
 #ifdef AIRPORT_WCL
-    that->getMainCommandGate()->runAction(_iwn_start_task, &that->com.sc_ic.ic_ac.ac_if);
+    gate->runAction(_iwn_start_task, &that->com.sc_ic.ic_ac.ac_if);
 #else
-    that->getMainCommandGate()->attemptAction(_iwn_start_task, &that->com.sc_ic.ic_ac.ac_if);
+    gate->attemptAction(_iwn_start_task, &that->com.sc_ic.ic_ac.ac_if);
 #endif
 }
 
@@ -4064,9 +4071,13 @@ int ItlIwn::
 iwn_cmd(struct iwn_softc *sc, int code, const void *buf, int size, int async)
 {
 #ifdef AIRPORT_VTD
-    if (!getMainWorkLoop()->inGate()) {
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (!loop || !gate)
+        return ENXIO;
+    if (!loop->inGate()) {
         struct Request { iwn_softc *sc; int code; const void *buf; int size; int async; } request = {sc, code, buf, size, async};
-        return getMainCommandGate()->runAction(
+        return gate->runAction(
             [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
                 auto request = static_cast<Request *>(arg1);
                 return static_cast<ItlIwn *>(arg0)->iwn_cmd(request->sc, request->code,
@@ -5233,8 +5244,12 @@ iwn_set_pslevel(struct iwn_softc *sc, int dtim, int level, int async)
 void ItlIwn::
 iwn_apply_power_state()
 {
-    if (!getMainWorkLoop()->inGate()) {
-        getMainCommandGate()->runAction(
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (!loop || !gate)
+        return;
+    if (!loop->inGate()) {
+        gate->runAction(
             [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
                 static_cast<ItlIwn *>(arg0)->iwn_apply_power_state();
                 return kIOReturnSuccess;
@@ -5260,8 +5275,14 @@ iwn_apply_power_state()
 IOReturn ItlIwn::
 setPowerSaveMode(bool enabled)
 {
-    if (!getMainWorkLoop()->inGate()) {
-        return getMainCommandGate()->runAction(
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (!loop || !gate) {
+        psRequested = enabled;
+        return kIOReturnSuccess;
+    }
+    if (!loop->inGate()) {
+        return gate->runAction(
             [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
                 return static_cast<ItlIwn *>(arg0)->setPowerSaveMode(arg1 != nullptr);
             }, this, reinterpret_cast<void *>(static_cast<uintptr_t>(enabled ? 1 : 0)));
@@ -5274,8 +5295,14 @@ setPowerSaveMode(bool enabled)
 void ItlIwn::
 setDhcpGraceActive(bool active)
 {
-    if (!getMainWorkLoop()->inGate()) {
-        getMainCommandGate()->runAction(
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (!loop || !gate) {
+        dhcpGraceActive = active;
+        return;
+    }
+    if (!loop->inGate()) {
+        gate->runAction(
             [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
                 static_cast<ItlIwn *>(arg0)->setDhcpGraceActive(arg1 != nullptr);
                 return kIOReturnSuccess;
@@ -7634,8 +7661,10 @@ void ItlIwn::
 iwn_hw_stop(struct iwn_softc *sc)
 {
 #ifdef AIRPORT_VTD
-    if (!getMainWorkLoop()->inGate()) {
-        getMainCommandGate()->runAction(
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (loop && gate && !loop->inGate()) {
+        gate->runAction(
             [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
                 static_cast<ItlIwn *>(arg0)->iwn_hw_stop(static_cast<iwn_softc *>(arg1));
                 return kIOReturnSuccess;

@@ -42,6 +42,7 @@ struct ItlAWDLInterface:Owner {
     Loop loop;Loop *queueWorkLoop=&loop;
     MockLLW llw;
     MockLLW *companionLLW=&llw;
+    bool companionStopping=false;
     void observeDataFrame(const uint8_t*,size_t);
     unsigned queueNotes=0;
     void noteQueueState(const char*) { ++queueNotes; }

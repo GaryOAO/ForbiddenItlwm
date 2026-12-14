@@ -58,8 +58,17 @@ int main() {
         everIn = f.update(i % 2 == 0, t + i * 200000) || everIn;
     assert(!everIn);
     h.reset();
-    assert(!h.want && !h.sinceUS);
-    cases += 2;
+    assert(!h.want && !h.armed && !h.sinceUS);
+    // nowUS == 0 and clock regression (nowUS < sinceUS) must never underflow or trigger early flip.
+    assert(!h.update(true, 0) && h.armed && h.sinceUS == 0);
+    assert(!h.update(true, kRtgShareEnterUS - 1));
+    assert(h.update(true, kRtgShareEnterUS));
+    assert(h.update(false, t));
+    assert(h.armed && h.sinceUS == t);
+    assert(h.update(false, t - 1));   // nowUS < sinceUS -> keeps want==true without underflow
+    h.reset();
+    assert(!h.want && !h.armed && !h.sinceUS);
+    cases += 6;
 
     // Gap between transitions.
     assert(rtgShareGapOk(0, t));

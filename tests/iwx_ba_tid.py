@@ -495,6 +495,7 @@ static void ieee80211_addba_resp_refuse(struct ieee80211com *, struct ieee80211_
     events.push_back("addba-refuse:" + std::to_string(tid));
     ni->ni_tx_ba[tid].ba_state = IEEE80211_BA_INIT;
 }
+static void awdlUmiInFlightDone(bool) {}
 
 struct Loop { bool inGate() { return true; } };
 struct Gate {

@@ -60,7 +60,7 @@ public:
     unsigned queuedTransmit() const { return transmitQueued + parkedQueued; }
     unsigned heldShortTransmit() const { return transmitHeldShort; }
     bool enqueueLowLatencyTransmit(const uint8_t *bytes, size_t length);
-    bool hasCompanionLLW() const { return companionLLW != nullptr; }
+    bool hasCompanionLLW() const { return __atomic_load_n(&companionLLW, __ATOMIC_ACQUIRE) != nullptr; }
     IOReturn initializeNetwork(IO80211Controller*, IOWorkLoop*, const ether_addr&);
     IOReturn receiveManagementFrame(IO80211Controller*, const uint8_t*, size_t, uint32_t, int32_t);
     void stop(IOService*) override;
@@ -192,7 +192,10 @@ private:
     ItlLLWInterface *companionLLW = nullptr;
     uint8_t llwParamsStorage[0x2c] = {};
     bool llwParamsStored = false;
+    bool companionStopping = false;
+    bool llwTearingDown = false;
     uint32_t llwParamsSets = 0, llwCreateCalls = 0, llwDestroyCalls = 0;
+    ItlLLWInterface *detachCompanionLocked();
     void destroyCompanionLLW();
     // itlawdltxqueue=N, 128 to 4096: frames held while the radio can't send, such as while the
     // peer is on another channel. A full queue drops, and the sender's transport reads that as loss.

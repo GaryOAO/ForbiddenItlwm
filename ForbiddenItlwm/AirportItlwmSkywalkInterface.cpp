@@ -1104,9 +1104,18 @@ void AirportItlwmSkywalkInterface::clearDhcpGraceWindow()
     applyPowerSaveState();
 }
 
+static IOReturn pollDhcpGraceAction(OSObject *, void *arg0, void *, void *, void *)
+{
+    if (auto *self = static_cast<AirportItlwmSkywalkInterface *>(arg0))
+        (void)self->inDhcpGraceWindow();
+    return kIOReturnSuccess;
+}
+
 void AirportItlwmSkywalkInterface::pollDhcpGraceWindow()
 {
-    (void)inDhcpGraceWindow();
+    if (!instance || __atomic_load_n(&instance->adapterStopping, __ATOMIC_ACQUIRE))
+        return;
+    (void)runInGate(pollDhcpGraceAction);
 }
 
 void AirportItlwmSkywalkInterface::applyPowerSaveState()

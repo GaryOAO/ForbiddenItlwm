@@ -244,8 +244,12 @@ iwm_power_task(void *arg)
 {
     struct iwm_softc *sc = (struct iwm_softc *)arg;
     ItlIwm *that = container_of(sc, ItlIwm, com);
-    if (!that->getMainWorkLoop()->inGate()) {
-        that->getMainCommandGate()->runAction(
+    IOWorkLoop *loop = that->getMainWorkLoop();
+    IOCommandGate *gate = that->getMainCommandGate();
+    if (!loop || !gate)
+        return;
+    if (!loop->inGate()) {
+        gate->runAction(
             [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
                 ItlIwm::iwm_power_task(arg0);
                 return kIOReturnSuccess;
@@ -266,8 +270,14 @@ iwm_power_task(void *arg)
 IOReturn ItlIwm::
 setPowerSaveMode(bool enabled)
 {
-    if (!getMainWorkLoop()->inGate()) {
-        return getMainCommandGate()->runAction(
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (!loop || !gate) {
+        com.sc_ps_requested = enabled;
+        return kIOReturnSuccess;
+    }
+    if (!loop->inGate()) {
+        return gate->runAction(
             [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
                 return static_cast<ItlIwm *>(arg0)->setPowerSaveMode(arg1 != nullptr);
             }, this, reinterpret_cast<void *>(static_cast<uintptr_t>(enabled ? 1 : 0)));
@@ -287,8 +297,14 @@ setPowerSaveMode(bool enabled)
 void ItlIwm::
 setDhcpGraceActive(bool active)
 {
-    if (!getMainWorkLoop()->inGate()) {
-        getMainCommandGate()->runAction(
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (!loop || !gate) {
+        com.sc_dhcp_grace_active = active;
+        return;
+    }
+    if (!loop->inGate()) {
+        gate->runAction(
             [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
                 static_cast<ItlIwm *>(arg0)->setDhcpGraceActive(arg1 != nullptr);
                 return kIOReturnSuccess;
@@ -309,8 +325,14 @@ setDhcpGraceActive(bool active)
 void ItlIwm::
 setBluetoothCoexActive(bool active, uint32_t profileMask)
 {
-    if (!getMainWorkLoop()->inGate()) {
-        getMainCommandGate()->runAction(
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (!loop || !gate) {
+        com.sc_bt_coex_active = active && !com.sc_bt_coex_boot_off;
+        return;
+    }
+    if (!loop->inGate()) {
+        gate->runAction(
             [](OSObject *, void *arg0, void *arg1, void *arg2, void *) -> IOReturn {
                 static_cast<ItlIwm *>(arg0)->setBluetoothCoexActive(
                     arg1 != nullptr,

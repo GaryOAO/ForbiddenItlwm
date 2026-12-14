@@ -531,6 +531,7 @@ static void itlFwNoteRestart(int) {}
 static void IWX_WRITE(struct iwx_softc *, uint32_t, uint32_t) {}
 static void awdlCoexPublish() {}
 static void awdlPeerHoldFree(unsigned) {}
+static void awdlUmiInFlightDone(bool) {}
 
 static bool awdlRx = false;
 static uint32_t awdlCoexStationTransitionNext = 0;

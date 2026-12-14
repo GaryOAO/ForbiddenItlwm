@@ -48,17 +48,24 @@ enum : uint32_t {
 // kRtgShareLeaveUS (to go back).
 struct RtgShareHold {
     bool want = false;
+    bool armed = false;
     uint64_t sinceUS = 0;
     bool update(bool condition, uint64_t nowUS)
     {
         if (condition == want) {
+            armed = false;
             sinceUS = 0;
             return want;
         }
-        if (!sinceUS)
-            sinceUS = nowUS ? nowUS : 1;
+        if (!armed) {
+            armed = true;
+            sinceUS = nowUS;
+        }
+        if (nowUS < sinceUS)
+            return want;
         if (nowUS - sinceUS >= (condition ? kRtgShareEnterUS : kRtgShareLeaveUS)) {
             want = condition;
+            armed = false;
             sinceUS = 0;
         }
         return want;
@@ -66,6 +73,7 @@ struct RtgShareHold {
     void reset()
     {
         want = false;
+        armed = false;
         sinceUS = 0;
     }
 };
