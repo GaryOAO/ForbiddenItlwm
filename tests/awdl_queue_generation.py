@@ -87,6 +87,7 @@ struct iwx_tx_ring {
     int queued = 0;
     int cur = 0;
     int tail = 0;
+    int tid = 0;
     iwx_tx_data data[4];
     uint8_t *desc = nullptr;
     DmaBuf desc_dma;
@@ -96,7 +97,7 @@ struct iwx_softc {
     ieee80211com sc_ic;
     int sc_generation = 1;
     int sc_flags = 0;
-    int sc_tx_timer = 0;
+    int sc_tx_timer[8] = {};
     QFull qfullmsk;
     void *sc_cmd_resp_pkt[4] = {};
     size_t sc_cmd_resp_len[4] = {};
@@ -184,7 +185,7 @@ int main()
         iwx_softc sc;
         sc.sc_generation = 2;
         sc.sc_flags = 0;
-        sc.sc_tx_timer = 5;
+        sc.sc_tx_timer[2] = 5;
 
         if (kind == 0) { awdlCh6TxQueue = 2; awdlCh6TxGen = 1; }
         if (kind == 1) { awdlCoexQueue = 2; awdlCoexGeneration = 1; }
@@ -197,7 +198,7 @@ int main()
         assert(awdlPeerForTxQueueInGen(&sc, 2) == nullptr);
 
         driver.runRxTimerCheck(&sc, 2);
-        assert(sc.sc_tx_timer == 0);
+        assert(sc.sc_tx_timer[2] == 0);
 
         iwx_tx_ring ring;
         ring.qid = 2; ring.ring_count = 1; ring.queued = 1;
@@ -217,7 +218,7 @@ int main()
         iwx_softc sc;
         sc.sc_generation = 2;
         sc.sc_flags = 0;
-        sc.sc_tx_timer = 5;
+        sc.sc_tx_timer[2] = 5;
 
         if (kind == 0) { awdlCh6TxQueue = 2; awdlCh6TxGen = 2; }
         if (kind == 1) { awdlCoexQueue = 2; awdlCoexGeneration = 2; }
@@ -225,7 +226,7 @@ int main()
         if (kind == 3) { awdlPeers[1].txQueue = 2; awdlCoexBaGen = 2; }
 
         driver.runRxTimerCheck(&sc, 2);
-        assert(sc.sc_tx_timer == 5);
+        assert(sc.sc_tx_timer[2] == 5);
 
         iwx_tx_ring ring;
         ring.qid = 2; ring.ring_count = 1; ring.queued = 1;

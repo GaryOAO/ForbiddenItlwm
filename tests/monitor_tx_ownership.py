@@ -38,7 +38,7 @@ struct iwx_node { ieee80211_node in_ni; };
 struct iwx_tx_data { Packet *m = nullptr; iwx_node *in = nullptr; uint8_t is_eapol_m4 = 0; uint32_t m4_gen = 0; uint32_t assoc_gen = 0; };
 struct Ifnet { int if_timer = 0; };
 struct ieee80211com { ieee80211_node *ic_bss = nullptr; Ifnet interface; };
-struct iwx_softc { ieee80211com sc_ic; int sc_generation = 1; int sc_tx_timer = 0; };
+struct iwx_softc { ieee80211com sc_ic; int sc_generation = 1; int sc_tx_timer[8] = {}; };
 #define IC2IFP(p) (&(p)->interface)
 #define KASSERT(p, message) assert(p)
 static ieee80211_node *ieee80211_ref_node(ieee80211_node *p) { ++p->references; return p; }
@@ -105,7 +105,7 @@ int main() {
         if (error) assert(packet.frees == 1 && node.in_ni.references == 0);
         else {
             assert(packet.frees == 0 && node.in_ni.references == 1);
-            assert(sc.sc_tx_timer == 15 && sc.sc_ic.interface.if_timer == 1);
+            assert(sc.sc_tx_timer[driver.awdlMonitorQueue] == 15 && sc.sc_ic.interface.if_timer == 1);
             if (!successfulTests++) driver.iwx_txd_done(&sc, &driver.descriptor);
             else driver.resetProbeData(&sc, &driver.descriptor);
             assert(packet.frees == 1 && node.in_ni.references == 0);

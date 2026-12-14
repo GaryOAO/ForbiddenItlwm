@@ -121,6 +121,7 @@ iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "void ItlIwx::\niwx_drain_setkey_q("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_remove_matching_setkey_q("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_clear_sta_keys("),
+    extract_fn(iwx_src, "int ItlIwx::\niwx_set_sta_igtk(") if "int ItlIwx::\niwx_set_sta_igtk(" in iwx_src else "int ItlIwx::iwx_set_sta_igtk(struct iwx_softc *, int, struct ieee80211_node *, struct ieee80211_key *, int) { return 0; }",
     extract_fn(iwx_src, "int ItlIwx::\niwx_install_key_sync("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_setkey_task("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_set_key("),
@@ -130,6 +131,8 @@ iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "void ItlIwx::\niwx_port_auth_task(") if "void ItlIwx::\niwx_port_auth_task(" in iwx_src else "void ItlIwx::iwx_port_auth_task(void *) {}",
     extract_fn(iwx_src, "void ItlIwx::\niwx_try_promote_port_on_run("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_port_authorized(") if "void ItlIwx::\niwx_port_authorized(" in iwx_src else "void ItlIwx::iwx_port_authorized(struct ieee80211com *) {}",
+    extract_fn(iwx_src, "uint32_t ItlIwx::\niwx_fw_rateidx_ofdm(") if "uint32_t ItlIwx::\niwx_fw_rateidx_ofdm(" in iwx_src else "uint32_t ItlIwx::iwx_fw_rateidx_ofdm(uint8_t) { return 0; }",
+    extract_fn(iwx_src, "uint32_t ItlIwx::\niwx_fw_rateidx_cck(") if "uint32_t ItlIwx::\niwx_fw_rateidx_cck(" in iwx_src else "uint32_t ItlIwx::iwx_fw_rateidx_cck(uint8_t) { return 0; }",
     extract_fn(iwx_src, "const struct iwx_rate *ItlIwx::\niwx_tx_fill_cmd("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_rx_tx_cmd_single("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_rx_tx_ba_notif("),
@@ -475,12 +478,15 @@ enum {
     IWX_DEVICE_FAMILY_AX210 = 2,
     IWX_TX_CMD = 0x1c,
     IWX_ADD_STA_KEY = 0x17,
+    IWX_MGMT_MCAST_KEY = 0x1f,
+    IWX_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT = 68,
     IWX_ADD_STA_STATUS_MASK = 0xff,
     IWX_ADD_STA_SUCCESS = 0x1,
     IWX_ADD_STA_MODIFY_NON_EXISTING_STA = 0x8,
     IWX_STA_KEY_MAX_DATA_KEY_NUM = 4,
     IWX_STA_KEY_FLG_NO_ENC = 0,
     IWX_STA_KEY_FLG_CCM = 2,
+    IWX_STA_KEY_FLG_CMAC = 6,
     IWX_STA_KEY_FLG_WEP_KEY_MAP = 1 << 3,
     IWX_STA_KEY_FLG_KEYID_POS = 8,
     IWX_STA_KEY_FLG_KEYID_MSK = 3 << 8,
@@ -515,6 +521,7 @@ enum {
     IWX_RATE_MCS_HT_MSK_V1 = 1 << 8,
     IWX_RATE_MCS_CCK_MSK_V1 = 1 << 9,
     IWX_RATE_HT_MCS_CODE_MSK = 0x7,
+    IWX_RATE_LEGACY_RATE_MSK = 0x7,
     IWX_RATE_1M_INDEX = 0,
     IWX_RATE_2M_INDEX = 1,
     IWX_RATE_5M_INDEX = 2,
@@ -580,6 +587,9 @@ enum {
     IWX_CMD_ASYNC = 1 << 0,
     BUS_DMASYNC_POSTREAD = 0,
 };
+
+#define IWX_TX_CMD_OFFLD_MH_SIZE(x) ((x) << 8)
+#define IWX_TX_CMD_OFFLD_MH_MASK 0x1f
 
 #define IWX_AGG_SSN_TO_TXQ_IDX(x, n) ((x) & ((n) - 1))
 
@@ -681,6 +691,8 @@ struct ieee80211_sae { int sae_state = 0; int sae_h2e = 0; };
 struct ieee80211_channel { uint16_t ic_freq = 5180; uint32_t ic_flags = 0; };
 struct ieee80211_tx_ba { int ba_state = 0; };
 struct ieee80211_rateset { uint8_t rs_nrates = 1; uint8_t rs_rates[16] = {12, 24, 48}; };
+static const struct ieee80211_rateset ieee80211_std_rateset_11a = {8, {12, 18, 24, 36, 48, 72, 96, 108}};
+static const struct ieee80211_rateset ieee80211_std_rateset_11b = {4, {2, 4, 11, 22}};
 
 struct ieee80211_node {
     uint8_t ni_macaddr[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
@@ -922,6 +934,7 @@ struct iwx_tx_ring {
     int queued = 0;
     int cur = 0;
     int tail = 0;
+    int tid = 0;
 };
 
 struct iwx_rx_data { int map = 0; };
@@ -939,6 +952,24 @@ struct iwx_add_sta_key_cmd {
     uint64_t rx_mic_key;
     uint64_t tx_mic_key;
     uint64_t transmit_seq_cnt;
+} __attribute__((packed));
+
+struct iwx_mgmt_mcast_key_cmd_v1 {
+    uint32_t ctrl_flags;
+    uint8_t IGTK[16];
+    uint8_t K1[16];
+    uint8_t K2[16];
+    uint32_t key_id;
+    uint32_t sta_id;
+    uint64_t receive_seq_cnt;
+} __attribute__((packed));
+
+struct iwx_mgmt_mcast_key_cmd {
+    uint32_t ctrl_flags;
+    uint8_t igtk[32];
+    uint32_t key_id;
+    uint32_t sta_id;
+    uint64_t receive_seq_cnt;
 } __attribute__((packed));
 
 struct iwx_setkey_item {
@@ -1037,9 +1068,10 @@ struct iwx_softc {
     QFullMask qfullmsk;
     int first_data_qid = 1;
     int sc_device_family = IWX_DEVICE_FAMILY_AX210;
+    uint8_t sc_enabled_capa[16] = {};
     int sc_flags = 0;
     int sc_generation = 1;
-    int sc_tx_timer = 0;
+    int sc_tx_timer[IWX_MAX_TVQM_QUEUES] = {};
     int sc_fixed_ridx = 0;
     uint8_t sc_mgmt_last_antenna_idx = 0;
     struct taskq *sc_nswq = nullptr;
@@ -1449,6 +1481,8 @@ public:
                             const struct iwx_rate *, int, struct ieee80211_frame *) {
         return ((1U << sc->sc_mgmt_last_antenna_idx) << IWX_RATE_MCS_ANT_POS);
     }
+    uint32_t iwx_fw_rateidx_ofdm(uint8_t);
+    uint32_t iwx_fw_rateidx_cck(uint8_t);
     const struct iwx_rate *iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
                                            struct ieee80211_frame *wh, uint32_t *flags, uint32_t *rate_n_flags);
     void iwx_tx_update_byte_tbl(struct iwx_softc *, struct iwx_tx_ring *, int, int, int) {}
@@ -1458,6 +1492,7 @@ public:
     void awdlCoexScheduleStart(struct iwx_softc *) { ++awdlCoexStartCalls; }
     void iwx_toggle_tx_ant(struct iwx_softc *, uint8_t *ant) { *ant = (*ant + 1) & 1; }
     void iwx_nic_error(struct iwx_softc *) {}
+    void iwx_dump_driver_status(struct iwx_softc *) {}
     int iwx_scan_abort(struct iwx_softc *) { return 0; }
     int awdlSchedSpCancel(struct iwx_softc *) { return 0; }
     int awdlCoexListener(struct iwx_softc *, bool) { return 0; }
@@ -1467,6 +1502,9 @@ public:
     int iwx_auth(struct iwx_softc *) { return 0; }
     int iwx_rs_init(struct iwx_softc *, struct iwx_node *, bool) { return 0; }
     int iwx_run(struct iwx_softc *) { return 0; }
+    int iwx_send_cmd_pdu(struct iwx_softc *sc, uint32_t id, uint32_t, uint16_t len, const void *data) {
+        return iwx_send_cmd_pdu_status(sc, id, len, data, nullptr);
+    }
     int iwx_send_cmd_pdu_status(struct iwx_softc *sc, uint32_t id, uint16_t len, const void *data, uint32_t *status) {
         if (id == IWX_ADD_STA_KEY) {
             struct iwx_add_sta_key_cmd copy;
@@ -1487,6 +1525,7 @@ public:
     void iwx_drain_setkey_q(struct iwx_softc *sc);
     void iwx_remove_matching_setkey_q(struct iwx_softc *sc, const struct iwx_setkey_item *target);
     void iwx_clear_sta_keys(struct iwx_softc *sc, struct iwx_node *in);
+    int iwx_set_sta_igtk(struct iwx_softc *sc, int cmd_id, struct ieee80211_node *ni, struct ieee80211_key *k, int remove_key);
     int iwx_install_key_sync(struct iwx_softc *sc, const struct iwx_setkey_item *item);
     static void iwx_setkey_task(void *arg);
     static int iwx_set_key(struct ieee80211com *ic, struct ieee80211_node *ni, struct ieee80211_key *k);
@@ -2723,6 +2762,10 @@ int main() {
 
 program = (
     program
+    .replace(
+        "int sc_tx_timer[IWX_MAX_TVQM_QUEUES] = {};",
+        "int sc_tx_timer[IWX_MAX_TVQM_QUEUES] = {};" if "sc_tx_timer[" in iwx_src else "int sc_tx_timer = 0;",
+    )
     .replace("// RECLAIM_STATUS_SLOT_FN", reclaim_status_slot_fn)
     .replace("// PAE_OUT_FNS", pae_out_fns)
     .replace("// PAE_IN_FNS", pae_in_fns)

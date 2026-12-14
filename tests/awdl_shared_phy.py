@@ -403,7 +403,7 @@ struct iwx_softc {
     int sc_init_complete = 0;
     int sc_rx_ba_sessions = 0;
     iwx_rxba_data sc_rxba_data[IWX_MAX_BAID];
-    int sc_tx_timer = 0;
+    int sc_tx_timer[IWX_MAX_TVQM_QUEUES] = {};
     iwx_phy_ctxt sc_phyctxt[3];
 };
 
@@ -1505,7 +1505,14 @@ int main() {
 '''
 
 # Wrap awdlCoexListener check for notif_intr safety
-program = rename(harness.replace("// PEER_SLOT", SLOT).replace("// EXTRACTED_DRIVER_CODE", extracted))
+program = rename(
+    harness.replace(
+        "int sc_tx_timer[IWX_MAX_TVQM_QUEUES] = {};",
+        "int sc_tx_timer[IWX_MAX_TVQM_QUEUES] = {};" if "sc_tx_timer[" in iwx_src else "int sc_tx_timer = 0;",
+    )
+    .replace("// PEER_SLOT", SLOT)
+    .replace("// EXTRACTED_DRIVER_CODE", extracted)
+)
 with tempfile.TemporaryDirectory(prefix="forbidden-shared-phy-") as d:
     src = Path(d) / "test.cpp"
     exe = Path(d) / "test"

@@ -186,13 +186,152 @@ wcl_dispatch = (
     .replace(wcl_scan_complete_clear, '')
     .replace(wcl_scan_iter_guard, '')
 )
+# Undo only the U1-M2 additions to iwx_rx_pkt (new notification cases and iwx_rx_bar_frame_release delegation).
+u1_m2_rx_pkt_hunks = [
+    (
+        '''            case IWX_MISSED_BEACONS_NOTIFICATION:
+            case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_MISSED_BEACONS_NOTIF):''',
+        '''            case IWX_MISSED_BEACONS_NOTIFICATION:''',
+    ),
+    (
+        '''            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP,
+                             IWX_SCD_QUEUE_CONFIG_CMD):
+            case IWX_MGMT_MCAST_KEY:
+            case IWX_TXPATH_FLUSH:''',
+        '''            case IWX_TXPATH_FLUSH:''',
+    ),
+    (
+        '''
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP,
+                             IWX_THERMAL_DUAL_CHAIN_REQUEST):
+                DPRINTF(("%s: thermal dual-chain request received\\n",
+                         DEVNAME(sc)));
+                break;
+
+            /* undocumented notification from iwx-ty-a0-gf-a0-77 image */
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, 0xf8):
+                break;
+
+            /* undocumented notification from iwx-bz-b0-gf-a0-92 image */
+            case IWX_WIDE_ID(IWX_SYSTEM_GROUP, 0xfc):
+                break;
+
+            case IWX_PSM_UAPSD_AP_MISBEHAVING_NOTIFICATION: {
+                struct ieee80211com *ic = &sc->sc_ic;
+                struct ieee80211_node *ni = ic->ic_bss;
+                struct iwx_uapsd_misbehaving_ap_notif *notif;
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_uapsd_misbehaving_ap_notif))
+                    break;
+                SYNC_RESP_STRUCT(notif, pkt, struct iwx_uapsd_misbehaving_ap_notif *);
+#ifdef IEEE80211_NODE_UAPSD
+                if (ni == NULL || (ni->ni_flags & IEEE80211_NODE_UAPSD) == 0)
+                    break;
+                if (ifp->if_flags & IFF_DEBUG)
+                    XYLog("%s: firmware reported uAPSD misbehaving AP on sta %u, disabling uAPSD\\n",
+                          DEVNAME(sc), le32toh(notif->sta_id));
+                ni->ni_flags &= ~IEEE80211_NODE_UAPSD;
+                ni->ni_uapsd_ac = 0;
+                ni->ni_uapsd_maxsp = 0;
+                if (ic->ic_flags & IEEE80211_F_PMGTON)
+                    (void)iwx_set_pslevel(sc, 0, 3, 1);
+#else
+                if (ni != NULL && (ifp->if_flags & IFF_DEBUG))
+                    XYLog("%s: firmware reported uAPSD misbehaving AP on sta %u\\n",
+                          DEVNAME(sc), le32toh(notif->sta_id));
+#endif
+                break;
+            }
+
+            case IWX_WIDE_ID(IWX_MAC_CONF_GROUP,
+                             IWX_CHANNEL_SWITCH_START_NOTIF): {
+                if (sc->sc_ic.ic_opmode != IEEE80211_M_STA ||
+                    sc->sc_ic.ic_state != IEEE80211_S_RUN)
+                    break;
+                if (ifp->if_flags & IFF_DEBUG)
+                    XYLog("%s: firmware channel switch notification 0x%x\\n",
+                          DEVNAME(sc), code);
+                if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0)
+                    task_add(systq, &sc->init_task);
+                break;
+            }
+''',
+        '',
+    ),
+    (
+        '''            case IWX_WIDE_ID(IWX_LEGACY_GROUP, IWX_BAR_FRAME_RELEASE):
+                iwx_rx_bar_frame_release(sc, pkt, ml);
+                break;''',
+        '''            case IWX_WIDE_ID(IWX_LEGACY_GROUP, IWX_BAR_FRAME_RELEASE): {
+                struct iwx_bar_frame_release *release;
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_bar_frame_release))     // before any field is read
+                    break;
+                SYNC_RESP_STRUCT(release, pkt, struct iwx_bar_frame_release *);
+                unsigned int baid = le32_get_bits(release->ba_info,
+                                  IWX_BAR_FRAME_RELEASE_BAID_MASK);
+                unsigned int nssn = le32_get_bits(release->ba_info,
+                                  IWX_BAR_FRAME_RELEASE_NSSN_MASK);
+                unsigned int sta_id = le32_get_bits(release->sta_tid,
+                                    IWX_BAR_FRAME_RELEASE_STA_MASK);
+                unsigned int tid = le32_get_bits(release->sta_tid,
+                                 IWX_BAR_FRAME_RELEASE_TID_MASK);
+                struct iwx_rxba_data *baid_data;
+                
+                if (iwx_rx_packet_payload_len(pkt) < sizeof(*release))
+                    break;
+                
+                if (baid == IWX_RX_REORDER_DATA_INVALID_BAID || baid >= IWX_MAX_BAID)
+                    break;
+                
+                baid_data = &sc->sc_rxba_data[baid];
+                
+                if (!baid_data) {
+                    DPRINTFN(1, ("Got valid BAID %d but not allocated, invalid BAR release!\\n",
+                     baid));
+                    break;
+                }
+                
+                if (sta_id == kAwdlBaStationId)
+                    ++awdlBaBarReleases;
+                // a cleared or never used entry has no buffer to release (and buf_size 0 would divide by zero).
+                if (!baid_data->reorder_buf.buf_size || baid_data->reorder_buf.removed ||
+                    baid_data->baid != baid) {
+                    ++awdlRxBaReleaseStale;
+                    break;
+                }
+                if (tid != baid_data->tid || sta_id != baid_data->sta_id) {
+                    DPRINTFN(1, ("baid 0x%x is mapped to sta:%d tid:%d, but BAR release received for sta:%d tid:%d\\n",
+                                 baid, baid_data->sta_id, baid_data->tid, sta_id,
+                                 tid));
+                    break;
+                }
+                
+                iwx_release_frames(sc, sc->sc_ic.ic_bss, baid_data, &baid_data->reorder_buf, nssn, ml);
+                
+                break;
+            }''',
+    ),
+]
+for old_hunk, new_hunk in u1_m2_rx_pkt_hunks:
+    assert wcl_dispatch.count(old_hunk) == 1
+    wcl_dispatch = wcl_dispatch.replace(old_hunk, new_hunk)
 assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='6413a7f4d3d4d89b364bdbf0b3f51bcb429c399311c0b2ffa00078a18c977589'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).
 # -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.
 # The promiscuous listener's encrypted and too-short frames are dropped before those checks count them, with the
 # same rule as iwx_rx_frame's receive isolation (awdlCoexListenerFrame, tests/awdl_scan_visibility.py).
-a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='72cba63050902e8156a4d30627a06972e2173b1b619795488176572efa358c05'
+a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a)
+mpdu_mq = s[a:b]
+# Undo only U1-M2 32-bit status/gp2 endianness alignment.
+for old_hunk, new_hunk in [
+    ('htole32(IWX_RX_MPDU_RES_STATUS_CRC_OK)', 'htole16(IWX_RX_MPDU_RES_STATUS_CRC_OK)'),
+    ('htole32(IWX_RX_MPDU_RES_STATUS_OVERRUN_OK)', 'htole16(IWX_RX_MPDU_RES_STATUS_OVERRUN_OK)'),
+    ('le32toh(desc->status)', 'le16toh(desc->status)'),
+    ('le32toh(desc->v3.gp2_on_air_rise)', 'desc->v3.gp2_on_air_rise'),
+    ('le32toh(desc->v1.gp2_on_air_rise)', 'desc->v1.gp2_on_air_rise'),
+]:
+    mpdu_mq = mpdu_mq.replace(old_hunk, new_hunk)
+assert hashlib.sha256(mpdu_mq.encode()).hexdigest()=='72cba63050902e8156a4d30627a06972e2173b1b619795488176572efa358c05'
 # iwx_rx_frame: 0.6.0 adds only the phone's 5 GHz channel tracking from its TLV 18 sequence (PR #21). The AWDL
 # scheduler adds, each behind its own flag: frame counts while the follower runs (-itlschedsp); each peer's election v2
 # and sync TLV for the election (-itlschedclock), with the frame's RSSI, band and version (-itlschedelecrssi,

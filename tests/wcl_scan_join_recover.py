@@ -380,7 +380,7 @@ struct iwx_softc {
     int sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES] = {};
     int8_t sc_gtk_key_offsets[5] = {-1, -1, -1, -1, -1};
     struct iwx_rxba_data sc_rxba_data[IWX_MAX_BAID];
-    int sc_tx_timer = 0;
+    int sc_tx_timer[IWX_MAX_TVQM_QUEUES] = {};
 #ifdef AIRPORT_WCL
     uint32_t sc_scan_uid = 0;
     uint32_t sc_wcl_scan_uid = 0;
@@ -1557,7 +1557,11 @@ int main() {
 """
 
 program = (
-    program.replace("// IWX_FNS", iwx_fns)
+    program.replace(
+        "int sc_tx_timer[IWX_MAX_TVQM_QUEUES] = {};",
+        "int sc_tx_timer[IWX_MAX_TVQM_QUEUES] = {};" if "sc_tx_timer[" in iwx_src else "int sc_tx_timer = 0;",
+    )
+    .replace("// IWX_FNS", iwx_fns)
     .replace("// SCAN_NOTIF_CASES", scan_notif_cases)
     .replace("// WCL_FNS", wcl_fns)
     .replace("// WCL_SCAN_DONE_CASE", scan_done_case)

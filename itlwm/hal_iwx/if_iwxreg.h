@@ -1153,6 +1153,8 @@ enum iwx_msix_hw_int_causes {
     IWX_MSIX_HW_INT_CAUSES_REG_WAKEUP    = (1 << 1),
     IWX_MSIX_HW_INT_CAUSES_REG_IPC        = (1 << 1),
     IWX_MSIX_HW_INT_CAUSES_REG_IML        = (1 << 2),
+    IWX_MSIX_HW_INT_CAUSES_REG_RESET_DONE = (1 << 2),
+    IWX_MSIX_HW_INT_CAUSES_REG_TOP_FATAL_ERR = (1 << 3),
     IWX_MSIX_HW_INT_CAUSES_REG_SW_ERR_V2    = (1 << 5),
     IWX_MSIX_HW_INT_CAUSES_REG_CT_KILL    = (1 << 6),
     IWX_MSIX_HW_INT_CAUSES_REG_RF_KILL    = (1 << 7),
@@ -1175,6 +1177,8 @@ enum iwx_msix_ivar_for_cause {
     IWX_MSIX_IVAR_CAUSE_REG_ALIVE        = 0x10,
     IWX_MSIX_IVAR_CAUSE_REG_WAKEUP        = 0x11,
     IWX_MSIX_IVAR_CAUSE_REG_IML        = 0x12,
+    IWX_MSIX_IVAR_CAUSE_REG_RESET_DONE = 0x12,
+    IWX_MSIX_IVAR_CAUSE_REG_SW_ERR_V2  = 0x15,
     IWX_MSIX_IVAR_CAUSE_REG_CT_KILL        = 0x16,
     IWX_MSIX_IVAR_CAUSE_REG_RF_KILL        = 0x17,
     IWX_MSIX_IVAR_CAUSE_REG_PERIODIC    = 0x18,
@@ -1578,10 +1582,15 @@ struct iwx_ucode_header {
 #define IWX_UCODE_PHY_INTEGRATION_VERSION 61
 #define IWX_UCODE_TLV_PNVM_VERSION        62
 #define IWX_UCODE_TLV_PNVM_SKU            64
+#define IWX_UCODE_TLV_SEC_TABLE_ADDR      66
+#define IWX_UCODE_TLV_D3_KEK_KCK_ADDR     67
+#define IWX_UCODE_TLV_CURRENT_PC          68
+#define IWX_UCODE_TLV_PNVM_DATA           74
 
 #define IWX_UCODE_TLV_DEBUG_BASE    0x1000005
 #define IWX_UCODE_TLV_CONST_BASE    0x100
 #define IWX_UCODE_TLV_FW_NUM_STATIONS       (IWX_UCODE_TLV_CONST_BASE + 0)
+#define IWX_UCODE_TLV_FW_NUM_BEACONS        (IWX_UCODE_TLV_CONST_BASE + 2)
 #define IWX_UCODE_TLV_TYPE_DEBUG_INFO        (IWX_UCODE_TLV_DEBUG_BASE + 0)
 #define IWX_UCODE_TLV_TYPE_BUFFER_ALLOCATION    (IWX_UCODE_TLV_DEBUG_BASE + 1)
 #define IWX_UCODE_TLV_TYPE_HCMD            (IWX_UCODE_TLV_DEBUG_BASE + 2)
@@ -1855,6 +1864,34 @@ struct iwx_tx_queue_cfg_rsp {
     uint16_t reserved;
 } __packed; /* TX_QUEUE_CFG_RSP_API_S_VER_2 */
 
+#define IWX_SCD_QUEUE_ADD	0
+#define IWX_SCD_QUEUE_REMOVE	1
+#define IWX_SCD_QUEUE_MODIFY	2
+
+struct iwx_scd_queue_cfg_cmd {
+    uint32_t operation;
+    union {
+        struct {
+            uint32_t sta_mask;
+            uint8_t tid;
+            uint8_t reserved[3];
+            uint32_t flags;
+            uint32_t cb_size;
+            uint64_t bc_dram_addr;
+            uint64_t tfdq_dram_addr;
+        } __packed add; /* TX_QUEUE_CFG_CMD_ADD_API_S_VER_1 */
+        struct {
+            uint32_t sta_mask;
+            uint32_t tid;
+        } __packed remove; /* TX_QUEUE_CFG_CMD_REMOVE_API_S_VER_1 */
+        struct {
+            uint32_t old_sta_mask;
+            uint32_t tid;
+            uint32_t new_sta_mask;
+        } __packed modify; /* TX_QUEUE_CFG_CMD_MODIFY_API_S_VER_1 */
+    } __packed u; /* TX_QUEUE_CFG_CMD_OPERATION_API_U_VER_1 */
+} __packed; /* TX_QUEUE_CFG_CMD_API_S_VER_3 */
+
 
 /*
  * Commands
@@ -2018,10 +2055,16 @@ struct iwx_tx_queue_cfg_rsp {
 #define IWX_INIT_EXTENDED_CFG_CMD    0x03
 #define IWX_FW_ERROR_RECOVERY_CMD    0x07
 
+/* MAC_CONF_GROUP group subcommand IDs */
+#define IWX_MISSED_BEACONS_NOTIF	0xf6
+#define IWX_CHANNEL_SWITCH_START_NOTIF	0xff
+
 /* DATA_PATH group subcommand IDs */
 #define IWX_DQA_ENABLE_CMD    0x00
 #define IWX_TLC_MNG_CONFIG_CMD    0x0f
+#define IWX_SCD_QUEUE_CONFIG_CMD	0x17
 #define IWX_RX_NO_DATA_NOTIF    0xf5
+#define IWX_THERMAL_DUAL_CHAIN_REQUEST 0xf6
 #define IWX_TLC_MNG_UPDATE_NOTIF 0xf7
 
 /* REGULATORY_AND_NVM group subcommand IDs */
@@ -3632,6 +3675,7 @@ struct iwx_rx_mpdu_res_start {
 #define IWX_RX_MPDU_RES_STATUS_ROBUST_MNG_FRAME        (1 << 15)
 #define IWX_RX_MPDU_RES_STATUS_HASH_INDEX_MSK        (0x3F0000)
 #define IWX_RX_MPDU_RES_STATUS_STA_ID_MSK        (0x1f000000)
+#define IWX_RX_MPDU_RES_STATUS_DUPLICATE        (1 << 22)
 #define IWX_RX_MPDU_RES_STATUS_RRF_KILL            (1 << 29)
 #define IWX_RX_MPDU_RES_STATUS_FILTERING_MSK        (0xc00000)
 #define IWX_RX_MPDU_RES_STATUS2_FILTERING_MSK        (0xc0000000)
@@ -3913,10 +3957,13 @@ struct iwx_frame_release {
 
 #define IWX_BAR_FRAME_RELEASE_TID_MASK      0x0000000f
 #define IWX_BAR_FRAME_RELEASE_STA_MASK      0x000001f0
+#define IWX_BAR_FRAME_RELEASE_STA_SHIFT     4
 
 #define IWX_BAR_FRAME_RELEASE_NSSN_MASK     0x00000fff
 #define IWX_BAR_FRAME_RELEASE_SN_MASK       0x00fff000
+#define IWX_BAR_FRAME_RELEASE_SN_SHIFT      12
 #define IWX_BAR_FRAME_RELEASE_BAID_MASK     0x3f000000
+#define IWX_BAR_FRAME_RELEASE_BAID_SHIFT    24
 
 /**
  * struct iwx_bar_frame_release - frame release from BAR info
@@ -4978,6 +5025,44 @@ struct iwx_mac_power_cmd {
 
 #define IWX_DEFAULT_PS_TX_DATA_TIMEOUT      (100 * 1000)
 #define IWX_DEFAULT_PS_RX_DATA_TIMEOUT      (100 * 1000)
+#define IWX_UAPSD_PS_TX_DATA_TIMEOUT       (50 * 1000)
+#define IWX_UAPSD_PS_RX_DATA_TIMEOUT       (50 * 1000)
+
+#define IWX_NDTIMRANGES		3
+#define IWX_NPOWERLEVELS	6
+static const struct iwx_pmgt {
+	uint32_t	rxtimeout;
+	uint32_t	txtimeout;
+	int		skip_dtim;
+} iwx_pmgt[IWX_NDTIMRANGES][IWX_NPOWERLEVELS] = {
+	/* DTIM <= 2 */
+	{
+	{   0,   0, 0 },	/* CAM */
+	{ 200, 500, 0 },	/* PS level 1 */
+	{ 200, 300, 0 },	/* PS level 2 */
+	{  50, 100, 0 },	/* PS level 3 */
+	{  50,  25, 1 },	/* PS level 4 */
+	{  25,  25, 2 }		/* PS level 5 */
+	},
+	/* 3 <= DTIM <= 10 */
+	{
+	{   0,   0, 0 },	/* CAM */
+	{ 200, 500, 0 },	/* PS level 1 */
+	{ 200, 300, 0 },	/* PS level 2 */
+	{  50, 100, 0 },	/* PS level 3 */
+	{  50,  25, 1 },	/* PS level 4 */
+	{  25,  25, 2 }		/* PS level 5 */
+	},
+	/* DTIM >= 11 */
+	{
+	{   0,   0, 0 },	/* CAM */
+	{ 200, 500, 0 },	/* PS level 1 */
+	{ 200, 300, 0 },	/* PS level 2 */
+	{  50, 100, 0 },	/* PS level 3 */
+	{  50,  25, 0 },	/* PS level 4 */
+	{  25,  25, 0 }		/* PS level 5 */
+	}
+};
 
 /*
  * struct iwx_uapsd_misbehaving_ap_notif - FW sends this notification when
@@ -7779,7 +7864,7 @@ struct iwx_rm_sta_cmd {
  * @key_id:
  * @receive_seq_cnt: initial RSC/PN needed for replay check
  */
-struct iwx_mgmt_mcast_key_cmd {
+struct iwx_mgmt_mcast_key_cmd_v1 {
     uint32_t ctrl_flags;
     uint8_t IGTK[16];
     uint8_t K1[16];
@@ -7788,6 +7873,14 @@ struct iwx_mgmt_mcast_key_cmd {
     uint32_t sta_id;
     uint64_t receive_seq_cnt;
 } __packed; /* SEC_MGMT_MULTICAST_KEY_CMD_API_S_VER_1 */
+
+struct iwx_mgmt_mcast_key_cmd {
+    uint32_t ctrl_flags;
+    uint8_t igtk[32];
+    uint32_t key_id;
+    uint32_t sta_id;
+    uint64_t receive_seq_cnt;
+} __packed; /* SEC_MGMT_MULTICAST_KEY_CMD_API_S_VER_2 */
 
 struct iwx_wep_key {
     uint8_t key_index;

@@ -32,6 +32,7 @@ iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "void ItlIwx::\niwx_drain_setkey_q("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_remove_matching_setkey_q("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_clear_sta_keys("),
+    extract_fn(iwx_src, "int ItlIwx::\niwx_set_sta_igtk(") if "int ItlIwx::\niwx_set_sta_igtk(" in iwx_src else "int ItlIwx::iwx_set_sta_igtk(struct iwx_softc *, int, struct ieee80211_node *, struct ieee80211_key *, int) { return 0; }",
     extract_fn(iwx_src, "int ItlIwx::\niwx_install_key_sync("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_setkey_task("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_set_key("),
@@ -208,6 +209,7 @@ enum {
     IWX_SF_UNINIT = 2,
     IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD = 1,
     IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA = 2,
+    IWX_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT = 68,
     IWX_DEVICE_FAMILY_22000 = 1,
     IWX_DEVICE_FAMILY_AX210 = 2,
     IWX_RX_MQ_RING_COUNT = 512,
@@ -215,12 +217,14 @@ enum {
     IWX_CMD_ASYNC = 1 << 0,
     IWX_ADD_STA_KEY = 0x17,
     IWX_REMOVE_STA = 0x19,
+    IWX_MGMT_MCAST_KEY = 0x1f,
     IWX_ADD_STA_STATUS_MASK = 0xFF,
     IWX_ADD_STA_SUCCESS = 0x1,
     IWX_ADD_STA_MODIFY_NON_EXISTING_STA = 0x8,
     IWX_STA_KEY_MAX_DATA_KEY_NUM = 4,
     IWX_STA_KEY_FLG_NO_ENC = (0 << 0),
     IWX_STA_KEY_FLG_CCM = (2 << 0),
+    IWX_STA_KEY_FLG_CMAC = (6 << 0),
     IWX_STA_KEY_FLG_WEP_KEY_MAP = (1 << 3),
     IWX_STA_KEY_FLG_KEYID_POS = 8,
     IWX_STA_KEY_FLG_KEYID_MSK = (3 << 8),
@@ -347,6 +351,24 @@ struct iwx_add_sta_key_cmd {
     uint64_t transmit_seq_cnt;
 } __attribute__((packed));
 
+struct iwx_mgmt_mcast_key_cmd_v1 {
+    uint32_t ctrl_flags;
+    uint8_t IGTK[16];
+    uint8_t K1[16];
+    uint8_t K2[16];
+    uint32_t key_id;
+    uint32_t sta_id;
+    uint64_t receive_seq_cnt;
+} __attribute__((packed));
+
+struct iwx_mgmt_mcast_key_cmd {
+    uint32_t ctrl_flags;
+    uint8_t igtk[32];
+    uint32_t key_id;
+    uint32_t sta_id;
+    uint64_t receive_seq_cnt;
+} __attribute__((packed));
+
 struct iwx_rm_sta_cmd {
     uint8_t sta_id;
     uint8_t reserved[3];
@@ -432,11 +454,11 @@ struct iwx_softc {
     struct { int uc_intr = 0; } sc_uc;
     int sc_init_complete = 0;
     int sc_device_family = IWX_DEVICE_FAMILY_AX210;
-    uint8_t sc_enabled_capa[8] = {};
+    uint8_t sc_enabled_capa[16] = {};
     int sc_flags = 0;
     int sc_generation = 1;
     int sc_rx_ba_sessions = 0;
-    int sc_tx_timer = 0;
+    int sc_tx_timer[16] = {};
 #ifdef AIRPORT_WCL
     uint32_t sc_scan_uid = 0;
     uint32_t sc_wcl_scan_uid = 0;
@@ -628,6 +650,7 @@ public:
     void iwx_drain_setkey_q(struct iwx_softc *);
     void iwx_remove_matching_setkey_q(struct iwx_softc *, const struct iwx_setkey_item *);
     void iwx_clear_sta_keys(struct iwx_softc *, struct iwx_node *);
+    int iwx_set_sta_igtk(struct iwx_softc *, int, struct ieee80211_node *, struct ieee80211_key *, int);
     int iwx_install_key_sync(struct iwx_softc *, const struct iwx_setkey_item *);
     static void iwx_setkey_task(void *);
     static int iwx_set_key(struct ieee80211com *, struct ieee80211_node *, struct ieee80211_key *);
@@ -1339,6 +1362,9 @@ int main() {
     return 0;
 }
 """
+
+if "sc_tx_timer[" not in iwx_src:
+    program = program.replace("int sc_tx_timer[16] = {};", "int sc_tx_timer = 0;")
 
 with tempfile.TemporaryDirectory(prefix="iwx-key-recovery-") as directory:
     for wcl in (True, False):

@@ -2124,10 +2124,18 @@ iwx_apply_debug_destination(struct iwx_softc *sc)
                 iwx_write_prph(sc, addr, val);
                 break;
             case PRPH_SETBIT:
-                iwx_set_bits_prph(sc, addr, (1 << val));
+                err = iwx_set_bits_prph(sc, addr, (1 << val));
+                if (err) {
+                    iwx_nic_unlock(sc);
+                    return err;
+                }
                 break;
             case PRPH_CLEARBIT:
-                iwx_clear_bits_prph(sc, addr, (1 << val));
+                err = iwx_clear_bits_prph(sc, addr, (1 << val));
+                if (err) {
+                    iwx_nic_unlock(sc);
+                    return err;
+                }
                 break;
             case PRPH_BLOCKBIT:
                 if (iwx_read_prph(sc, addr) & (1 << val))
@@ -2195,6 +2203,7 @@ iwx_ctxt_info_init(struct iwx_softc *sc, const struct iwx_fw_sects *fws)
     int err;
     
     ctxt_info = (struct iwx_context_info *)sc->ctxt_info_dma.vaddr;
+    memset(ctxt_info, 0, sizeof(*ctxt_info));
     
     ctxt_info->version.version = 0;
     ctxt_info->version.mac_id =
@@ -2276,7 +2285,8 @@ iwx_ctxt_info_gen3_init(struct iwx_softc *sc, const struct iwx_fw_sects *fws)
                                sizeof(struct iwx_prph_scratch), 0);
     if (err) {
         XYLog("%s: could not allocate prph scratch\n", DEVNAME(sc));
-        return false;
+        iwx_ctxt_info_free_fw_img(sc);
+        return err;
     }
     
     prph_scratch = (struct iwx_prph_scratch *)sc->prph_scratch_dma.vaddr;
@@ -2359,8 +2369,10 @@ iwx_ctxt_info_gen3_init(struct iwx_softc *sc, const struct iwx_fw_sects *fws)
     
     iwx_set_ltr(sc);
     
-    if (!iwx_nic_lock(sc))
-        return EBUSY;
+    if (!iwx_nic_lock(sc)) {
+        err = EBUSY;
+        goto fail1;
+    }
     iwx_write_umac_prph(sc, IWX_UREG_CPU_INIT_RUN, 1);
     iwx_nic_unlock(sc);
     
@@ -2371,30 +2383,37 @@ fail1:
 fail0:
     iwx_dma_contig_free(&sc->prph_info_dma);
     iwx_dma_contig_free(&sc->prph_scratch_dma);
-    return ENOMEM;
+    iwx_ctxt_info_free_fw_img(sc);
+    return err ? err : ENOMEM;
 }
 
-void ItlIwx::
+int ItlIwx::
 iwx_force_power_gating(struct iwx_softc *sc)
 {
-   iwx_set_bits_prph(sc, IWX_HPM_HIPM_GEN_CFG,
-       IWX_HPM_HIPM_GEN_CFG_CR_FORCE_ACTIVE);
-   DELAY(20);
-   iwx_set_bits_prph(sc, IWX_HPM_HIPM_GEN_CFG,
-       IWX_HPM_HIPM_GEN_CFG_CR_PG_EN |
-       IWX_HPM_HIPM_GEN_CFG_CR_SLP_EN);
-   DELAY(20);
-   iwx_clear_bits_prph(sc, IWX_HPM_HIPM_GEN_CFG,
-       IWX_HPM_HIPM_GEN_CFG_CR_FORCE_ACTIVE);
+    int err;
+
+    err = iwx_set_bits_prph(sc, IWX_HPM_HIPM_GEN_CFG,
+        IWX_HPM_HIPM_GEN_CFG_CR_FORCE_ACTIVE);
+    if (err)
+        return err;
+    DELAY(20);
+    err = iwx_set_bits_prph(sc, IWX_HPM_HIPM_GEN_CFG,
+        IWX_HPM_HIPM_GEN_CFG_CR_PG_EN |
+        IWX_HPM_HIPM_GEN_CFG_CR_SLP_EN);
+    if (err)
+        return err;
+    DELAY(20);
+    return iwx_clear_bits_prph(sc, IWX_HPM_HIPM_GEN_CFG,
+        IWX_HPM_HIPM_GEN_CFG_CR_FORCE_ACTIVE);
 }
 
-void ItlIwx::
+int ItlIwx::
 iwx_clear_persistence_bit(struct iwx_softc *sc)
 {
     uint32_t hpm, wprot;
     
     if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210)
-        return;
+        return 0;
     
     wprot = IWX_PREG_PRPH_WPROT_22000;
     hpm = iwx_read_prph_unlocked(sc, IWX_HPM_DEBUG);
@@ -2403,11 +2422,12 @@ iwx_clear_persistence_bit(struct iwx_softc *sc)
         
         if (wprot_val & IWX_PREG_WFPM_ACCESS) {
             XYLog("Error, can not clear persistence bit\n");
-            return;
+            return EPERM;
         }
         iwx_write_prph_unlocked(sc, IWX_HPM_DEBUG,
                                 hpm & ~IWX_PERSISTENCE_BIT);
     }
+    return 0;
 }
 
 void ItlIwx::
@@ -2584,6 +2604,13 @@ iwx_read_firmware(struct iwx_softc *sc)
     memcpy(sc->sc_fw_mcc, "ZZ", sizeof(sc->sc_fw_mcc));
     sc->sc_fw_mcc_int = 0x3030;
     
+    if (fw->fw_rawsize < sizeof(*uhdr)) {
+        XYLog("%s: firmware %s too short (%zu bytes)\n",
+              DEVNAME(sc), sc->sc_fwname, fw->fw_rawsize);
+        err = EINVAL;
+        goto out;
+    }
+
     uhdr = (struct iwx_tlv_ucode_header *)fw->fw_rawdata;
     if (*(uint32_t *)fw->fw_rawdata != 0
         || le32toh(uhdr->magic) != IWX_TLV_UCODE_MAGIC) {
@@ -2743,6 +2770,7 @@ iwx_read_firmware(struct iwx_softc *sc)
                 capa = (struct iwx_ucode_capa *)tlv_data;
                 idx = le32toh(capa->api_index);
                 if (idx >= howmany(IWX_NUM_UCODE_TLV_CAPA, 32)) {
+                    err = EINVAL;
                     goto parse_out;
                 }
                 for (i = 0; i < 32; i++) {
@@ -2810,6 +2838,10 @@ iwx_read_firmware(struct iwx_softc *sc)
                     break;
                 fw->dbg_dest_tlv_init = true;
                 
+                if (tlv_len < offsetof(struct iwx_fw_dbg_dest_tlv_v1, reg_ops)) {
+                    err = EINVAL;
+                    goto parse_out;
+                }
                 dest_v1 = (struct iwx_fw_dbg_dest_tlv_v1 *)tlv_data;
                 fw->dbg_dest_tlv_v1 = dest_v1;
                 fw->n_dest_reg = tlv_len -
@@ -2916,6 +2948,13 @@ iwx_read_firmware(struct iwx_softc *sc)
             }
                 break;
                 
+            case IWX_UCODE_TLV_PNVM_DATA:
+            case IWX_UCODE_TLV_FW_NUM_BEACONS:
+            case IWX_UCODE_TLV_SEC_TABLE_ADDR:
+            case IWX_UCODE_TLV_D3_KEK_KCK_ADDR:
+            case IWX_UCODE_TLV_CURRENT_PC:
+                break;
+
             case IWX_UCODE_PHY_INTEGRATION_VERSION:
                 break;
             case IWX_UCODE_TLV_FW_NUM_STATIONS:
@@ -2952,6 +2991,11 @@ iwx_read_firmware(struct iwx_softc *sc)
 
                 /* undocumented TLV found in iwx-cc-a0-67 image */
             case 0x100000b:
+            case 0x101:
+            case 0x100000c:
+            case 65:
+            case 69:
+            case 1092:
                 break;
                 
             default:
@@ -2965,7 +3009,7 @@ iwx_read_firmware(struct iwx_softc *sc)
          * Check for size_t overflow and ignore missing padding at
          * end of firmware file.
          */
-        if (roundup(tlv_len, 4) > len)
+        if (tlv_len > SIZE_MAX - 3 || roundup(tlv_len, 4) > len)
             break;
         
         len -= roundup(tlv_len, 4);
@@ -3470,31 +3514,32 @@ iwx_nic_unlock(struct iwx_softc *sc)
         XYLog("%s: NIC already unlocked\n", DEVNAME(sc));
 }
 
-void ItlIwx::
+int ItlIwx::
 iwx_set_bits_mask_prph(struct iwx_softc *sc, uint32_t reg, uint32_t bits,
                        uint32_t mask)
 {
     uint32_t val;
     
-    /* XXX: no error path? */
     if (iwx_nic_lock(sc)) {
         val = iwx_read_prph(sc, reg) & mask;
         val |= bits;
         iwx_write_prph(sc, reg, val);
         iwx_nic_unlock(sc);
+        return 0;
     }
+    return EBUSY;
 }
 
-void ItlIwx::
+int ItlIwx::
 iwx_set_bits_prph(struct iwx_softc *sc, uint32_t reg, uint32_t bits)
 {
-    iwx_set_bits_mask_prph(sc, reg, bits, ~0);
+    return iwx_set_bits_mask_prph(sc, reg, bits, ~0);
 }
 
-void ItlIwx::
+int ItlIwx::
 iwx_clear_bits_prph(struct iwx_softc *sc, uint32_t reg, uint32_t bits)
 {
-    iwx_set_bits_mask_prph(sc, reg, 0, ~bits);
+    return iwx_set_bits_mask_prph(sc, reg, 0, ~bits);
 }
 
 bool allocDmaMemory2(bus_dma_tag_t tag, struct iwx_dma_info *dma, size_t size, int alignment)
@@ -3609,7 +3654,7 @@ iwx_alloc_rx_ring(struct iwx_softc *sc, struct iwx_rx_ring *ring)
     bus_size_t size;
     int i, err;
     int rb_stts_size = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210 ? sizeof(uint16_t) : sizeof(iwx_rb_status);
-    int rb_stts_align = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210 ? 0 : 16;
+    int rb_stts_align = 16;
     
     ring->cur = 0;
     
@@ -3780,6 +3825,7 @@ iwx_alloc_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring, int qid)
     }
     iwx_tx_ring_init(sc, ring, size);
     ring->qid = qid;
+    ring->tid = 0;
     /* Allocate TX descriptors (256-byte aligned). */
     size = ring->ring_count * sizeof (struct iwx_tfh_tfd);
     err = iwx_dma_contig_alloc(sc->sc_dmat, &ring->desc_dma, size, 256);
@@ -3792,10 +3838,10 @@ iwx_alloc_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring, int qid)
 
     if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210)
         err = iwx_dma_contig_alloc(sc->sc_dmat, &ring->bc_tbl,
-                                   sizeof(struct iwx_gen3_bc_tbl), 0);
+                                   sizeof(struct iwx_gen3_bc_tbl), 128);
     else
         err = iwx_dma_contig_alloc(sc->sc_dmat, &ring->bc_tbl,
-                                   sizeof(struct iwx_agn_scd_bc_tbl), 0);
+                                   sizeof(struct iwx_agn_scd_bc_tbl), 64);
     if (err) {
         XYLog("%s: could not allocate byte count table DMA memory\n",
               DEVNAME(sc));
@@ -4053,6 +4099,7 @@ iwx_reset_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring)
     ring->queued = 0;
     ring->cur = 0;
     ring->tail = 0;
+    ring->tid = 0;
 }
 
 void ItlIwx::
@@ -4476,6 +4523,8 @@ iwx_conf_msix_hw(struct iwx_softc *sc, int stopped)
                 vector | IWX_MSIX_NON_AUTO_CLEAR_CAUSE);
     IWX_WRITE_1(sc, IWX_CSR_MSIX_IVAR(IWX_MSIX_IVAR_CAUSE_REG_SW_ERR),
                 vector | IWX_MSIX_NON_AUTO_CLEAR_CAUSE);
+    IWX_WRITE_1(sc, IWX_CSR_MSIX_IVAR(IWX_MSIX_IVAR_CAUSE_REG_SW_ERR_V2),
+                vector | IWX_MSIX_NON_AUTO_CLEAR_CAUSE);
     IWX_WRITE_1(sc, IWX_CSR_MSIX_IVAR(IWX_MSIX_IVAR_CAUSE_REG_SCD),
                 vector | IWX_MSIX_NON_AUTO_CLEAR_CAUSE);
     IWX_WRITE_1(sc, IWX_CSR_MSIX_IVAR(IWX_MSIX_IVAR_CAUSE_REG_FH_TX),
@@ -4494,11 +4543,12 @@ iwx_conf_msix_hw(struct iwx_softc *sc, int stopped)
     IWX_CLRBITS(sc, IWX_CSR_MSIX_HW_INT_MASK_AD,
                 IWX_MSIX_HW_INT_CAUSES_REG_ALIVE |
                 IWX_MSIX_HW_INT_CAUSES_REG_WAKEUP |
-                IWX_MSIX_HW_INT_CAUSES_REG_IML |
+                IWX_MSIX_HW_INT_CAUSES_REG_RESET_DONE |
                 IWX_MSIX_HW_INT_CAUSES_REG_CT_KILL |
                 IWX_MSIX_HW_INT_CAUSES_REG_RF_KILL |
                 IWX_MSIX_HW_INT_CAUSES_REG_PERIODIC |
                 IWX_MSIX_HW_INT_CAUSES_REG_SW_ERR |
+                IWX_MSIX_HW_INT_CAUSES_REG_SW_ERR_V2 |
                 IWX_MSIX_HW_INT_CAUSES_REG_SCD |
                 IWX_MSIX_HW_INT_CAUSES_REG_FH_TX |
                 IWX_MSIX_HW_INT_CAUSES_REG_HW_ERR |
@@ -4520,7 +4570,11 @@ iwx_start_hw(struct iwx_softc *sc)
     if (err)
         return err;
     
-    iwx_clear_persistence_bit(sc);
+    if (sc->sc_device_family == IWX_DEVICE_FAMILY_22000) {
+        err = iwx_clear_persistence_bit(sc);
+        if (err)
+            return err;
+    }
     
     /* Reset the entire device */
     IWX_SETBITS(sc, IWX_CSR_RESET, IWX_CSR_RESET_REG_FLAG_SW_RESET);
@@ -4538,7 +4592,9 @@ iwx_start_hw(struct iwx_softc *sc)
             return ETIMEDOUT;
         }
         
-        iwx_force_power_gating(sc);
+        err = iwx_force_power_gating(sc);
+        if (err)
+            return err;
         
         /* Reset the entire device */
         IWX_SETBITS(sc, IWX_CSR_RESET, IWX_CSR_RESET_REG_FLAG_SW_RESET);
@@ -4702,7 +4758,8 @@ iwx_nic_init(struct iwx_softc *sc)
     int err;
     
     iwx_apm_init(sc);
-    iwx_nic_config(sc);
+    if (sc->sc_device_family < IWX_DEVICE_FAMILY_AX210)
+        iwx_nic_config(sc);
     
     err = iwx_nic_rx_init(sc);
     if (err)
@@ -4908,10 +4965,10 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     ring->desc = (struct iwx_tfh_tfd*)ring->desc_dma.vaddr;
     if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210)
         err = iwx_dma_contig_alloc(sc->sc_dmat, &ring->bc_tbl,
-                                   sizeof(struct iwx_gen3_bc_tbl), 0);
+                                   sizeof(struct iwx_gen3_bc_tbl), 128);
     else
         err = iwx_dma_contig_alloc(sc->sc_dmat, &ring->bc_tbl,
-                                   sizeof(struct iwx_agn_scd_bc_tbl), 0);
+                                   sizeof(struct iwx_agn_scd_bc_tbl), 64);
     if (err) {
         XYLog("%s: could not allocate byte count table DMA memory\n",
               DEVNAME(sc));
@@ -5110,6 +5167,7 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     ring->cur = wr_idx;
     ring->tail = IWX_AGG_SSN_TO_TXQ_IDX(wr_idx, ring->ring_count);
     ring->qid = fwqid;
+    ring->tid = tid;
     iwx_reset_tx_ring(sc, &sc->txq[fwqid]);
     iwx_free_tx_ring(sc, &sc->txq[fwqid]);
     memcpy(&sc->txq[fwqid], ring, sizeof(*ring));
@@ -5482,6 +5540,8 @@ uint32_t *channel_profile_v4, int nchan_profile)
             data->vht160_supported = true;
 
         hw_value = nvm_channels[ch_idx];
+        if (hw_value <= 0 || hw_value >= int(nitems(ic->ic_channels)))
+            continue;
         channel = &ic->ic_channels[hw_value];
         if ((ch_flags & IWX_NVM_CHANNEL_VALID) && (ch_flags & IWX_NVM_CHANNEL_GO_CONCURRENT))
             setbit(awdlCoexIrConcurrent, hw_value);
@@ -5564,6 +5624,18 @@ iwx_mimo_enabled(struct iwx_softc *sc)
        (ic->ic_userflags & IEEE80211_F_NOMIMO) == 0;
 }
 
+static inline uint8_t iwx_fw_num_ant(uint8_t mask)
+{
+    return  !!((mask) & IWX_ANT_A) +
+        !!((mask) & IWX_ANT_B) +
+        !!((mask) & IWX_ANT_C);
+}
+
+static inline uint8_t iwx_num_of_ant(uint8_t mask)
+{
+    return iwx_fw_num_ant(mask);
+}
+
 void ItlIwx::
 iwx_setup_ht_rates(struct iwx_softc *sc)
 {
@@ -5575,9 +5647,15 @@ iwx_setup_ht_rates(struct iwx_softc *sc)
     
     memset(ic->ic_sup_mcs, 0, sizeof(ic->ic_sup_mcs));
     ic->ic_sup_mcs[0] = 0xff;        /* MCS 0-7 */
+
+    ic->ic_htcaps &= ~(IEEE80211_HTCAP_TXSTBC | IEEE80211_HTCAP_RXSTBC_MASK);
+    ic->ic_htcaps |= (1 << IEEE80211_HTCAP_RXSTBC_SHIFT);
     
     if (!iwx_mimo_enabled(sc))
         return;
+
+    if (iwx_fw_num_ant(iwx_fw_valid_tx_ant(sc)) > 1)
+        ic->ic_htcaps |= IEEE80211_HTCAP_TXSTBC;
     
     rx_ant = iwx_fw_valid_rx_ant(sc);
     if ((rx_ant & IWX_ANT_AB) == IWX_ANT_AB ||
@@ -5731,13 +5809,6 @@ iwx_reorder_timer_expired(void *arg)
     splx(s);
 }
 
-static inline uint8_t iwx_num_of_ant(uint8_t mask)
-{
-    return  !!((mask) & IWX_ANT_A) +
-        !!((mask) & IWX_ANT_B) +
-        !!((mask) & IWX_ANT_C);
-}
-
 void ItlIwx::
 iwx_setup_vht_rates(struct iwx_softc *sc)
 {
@@ -5751,8 +5822,8 @@ iwx_setup_vht_rates(struct iwx_softc *sc)
     /* enable 11ac support */
     ic->ic_flags |= IEEE80211_F_VHTON;
     
-    rx_ant = iwx_num_of_ant(iwx_fw_valid_rx_ant(sc));
-    tx_ant = iwx_num_of_ant(iwx_fw_valid_tx_ant(sc));
+    rx_ant = iwx_fw_num_ant(iwx_fw_valid_rx_ant(sc));
+    tx_ant = iwx_fw_num_ant(iwx_fw_valid_tx_ant(sc));
     
     ic->ic_vhtcaps = IEEE80211_VHTCAP_SHORT_GI_80 |
     IEEE80211_VHTCAP_RXSTBC_1 |
@@ -6004,9 +6075,10 @@ iwx_mac_ctxt_task(void *arg)
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
     int err, s = splnet();
     
-    if (sc->sc_flags & IWX_FLAG_SHUTDOWN ||
+    if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) ||
         ic->ic_state != IEEE80211_S_RUN ||
-        in->in_phyctxt == NULL) {
+        in->in_phyctxt == NULL ||
+        task_pending(&sc->newstate_task)) {
         //        refcnt_rele_wake(&sc->task_refs);
         splx(s);
         return;
@@ -6032,6 +6104,8 @@ iwx_mac_ctxt_task(void *arg)
     splx(s);
 }
 
+static uint8_t iwx_get_channel_width(struct ieee80211com *, struct ieee80211_channel *);
+
 void ItlIwx::
 iwx_chan_ctxt_task(void *arg)
 {
@@ -6051,14 +6125,29 @@ iwx_chan_ctxt_task(void *arg)
     int chains = that->iwx_mimo_enabled(sc) ? 2 : 1;
     int err, s = splnet();
     
-    if (sc->sc_flags & IWX_FLAG_SHUTDOWN ||
+    if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) ||
         ic->ic_state != IEEE80211_S_RUN ||
-        in->in_phyctxt == NULL) {
+        in->in_phyctxt == NULL ||
+        task_pending(&sc->newstate_task)) {
         //        refcnt_rele_wake(&sc->task_refs);
         splx(s);
         return;
     }
     
+    uint8_t prev_chw = in->in_phyctxt->chw;
+    uint8_t new_chw = iwx_get_channel_width(ic, in->in_phyctxt->channel);
+    int going_narrow = (new_chw < prev_chw);
+
+    if (going_narrow) {
+        err = that->iwx_rs_init(sc, in, true);
+        if (err) {
+            XYLog("%s: could not update rate scaling (error %d)\n",
+                  __FUNCTION__, err);
+            //        refcnt_rele_wake(&sc->task_refs);
+            splx(s);
+            return;
+        }
+    }
     err = that->iwx_phy_ctxt_update(sc, in->in_phyctxt,
                                     in->in_phyctxt->channel, chains, chains, 0);
     if (err) {
@@ -6068,13 +6157,15 @@ iwx_chan_ctxt_task(void *arg)
         splx(s);
         return;
     }
-    err = that->iwx_rs_init(sc, in, true);
-    if (err) {
-        XYLog("%s: could not update rate scaling (error %d)\n",
-              __FUNCTION__, err);
-        //        refcnt_rele_wake(&sc->task_refs);
-        splx(s);
-        return;
+    if (!going_narrow) {
+        err = that->iwx_rs_init(sc, in, true);
+        if (err) {
+            XYLog("%s: could not update rate scaling (error %d)\n",
+                  __FUNCTION__, err);
+            //        refcnt_rele_wake(&sc->task_refs);
+            splx(s);
+            return;
+        }
     }
     
     //    refcnt_rele_wake(&sc->task_refs);
@@ -6087,7 +6178,10 @@ iwx_update_chw(struct ieee80211com *ic)
     struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
     ItlIwx *that = container_of(sc, ItlIwx, com);
     
-    if (ic->ic_state == IEEE80211_S_RUN && (sc->sc_flags & IWX_FLAG_STA_ACTIVE))
+    if (!(sc->sc_flags & IWX_FLAG_SHUTDOWN) &&
+        ic->ic_state == IEEE80211_S_RUN &&
+        (sc->sc_flags & IWX_FLAG_STA_ACTIVE) &&
+        !task_pending(&sc->newstate_task))
         that->iwx_add_task(sc, systq, &sc->chan_ctxt_task);
 }
 
@@ -6098,7 +6192,9 @@ iwx_updateprot(struct ieee80211com *ic)
     struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
     ItlIwx *that = container_of(sc, ItlIwx, com);
     
-    if (ic->ic_state == IEEE80211_S_RUN && (sc->sc_flags & IWX_FLAG_STA_ACTIVE))
+    if (ic->ic_state == IEEE80211_S_RUN &&
+        (sc->sc_flags & IWX_FLAG_STA_ACTIVE) &&
+        !task_pending(&sc->newstate_task))
         that->iwx_add_task(sc, systq, &sc->mac_ctxt_task);
 }
 
@@ -6109,7 +6205,9 @@ iwx_updateslot(struct ieee80211com *ic)
     struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
     ItlIwx *that = container_of(sc, ItlIwx, com);
     
-    if (ic->ic_state == IEEE80211_S_RUN && (sc->sc_flags & IWX_FLAG_STA_ACTIVE))
+    if (ic->ic_state == IEEE80211_S_RUN &&
+        (sc->sc_flags & IWX_FLAG_STA_ACTIVE) &&
+        !task_pending(&sc->newstate_task))
         that->iwx_add_task(sc, systq, &sc->mac_ctxt_task);
 }
 
@@ -6120,7 +6218,9 @@ iwx_updateedca(struct ieee80211com *ic)
     struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
     ItlIwx *that = container_of(sc, ItlIwx, com);
     
-    if (ic->ic_state == IEEE80211_S_RUN && (sc->sc_flags & IWX_FLAG_STA_ACTIVE))
+    if (ic->ic_state == IEEE80211_S_RUN &&
+        (sc->sc_flags & IWX_FLAG_STA_ACTIVE) &&
+        !task_pending(&sc->newstate_task))
         that->iwx_add_task(sc, systq, &sc->mac_ctxt_task);
 }
 
@@ -6131,7 +6231,9 @@ iwx_updatedtim(struct ieee80211com *ic)
     struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
     ItlIwx *that = container_of(sc, ItlIwx, com);
     
-    if (ic->ic_state == IEEE80211_S_RUN && (sc->sc_flags & IWX_FLAG_STA_ACTIVE))
+    if (ic->ic_state == IEEE80211_S_RUN &&
+        (sc->sc_flags & IWX_FLAG_STA_ACTIVE) &&
+        !task_pending(&sc->newstate_task))
         that->iwx_add_task(sc, systq, &sc->mac_ctxt_task);
 }
 
@@ -6693,8 +6795,12 @@ iwx_load_firmware(struct iwx_softc *sc)
     }
     
     err = iwx_wait_notification(sc, &sc->sc_uc.uc_intr, 1, 1000);
-    if (err == ENXIO)
+    if (err == ENXIO) {
+        iwx_ctxt_info_free_paging(sc);
+        iwx_ctxt_info_free_fw_img(sc);
+        iwx_dma_contig_free(&sc->iml_dma);
         return err;
+    }
     if (!err && !sc->sc_uc.uc_ok)
         err = EIO;
     if (err || !sc->sc_uc.uc_ok) {
@@ -13853,6 +13959,66 @@ iwx_oldsn_workaround(struct iwx_softc *sc, struct ieee80211_node *ni, int tid,
     return 0;
 }
 
+void ItlIwx::
+iwx_rx_bar_frame_release(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
+                         struct mbuf_list *ml)
+{
+    struct iwx_bar_frame_release *release;
+    unsigned int baid, nssn, sta_id, tid;
+    struct iwx_rxba_data *baid_data;
+
+    if (iwx_rx_packet_payload_len(pkt) < sizeof(*release))
+        return;
+
+    release = (struct iwx_bar_frame_release *)pkt->data;
+    baid = (le32toh(release->ba_info) & IWX_BAR_FRAME_RELEASE_BAID_MASK) >>
+        IWX_BAR_FRAME_RELEASE_BAID_SHIFT;
+    if (baid == IWX_RX_REORDER_DATA_INVALID_BAID || baid >= nitems(sc->sc_rxba_data))
+        return;
+
+    baid_data = &sc->sc_rxba_data[baid];
+    nssn = le32toh(release->ba_info) & IWX_BAR_FRAME_RELEASE_NSSN_MASK;
+    sta_id = (le32toh(release->sta_tid) & IWX_BAR_FRAME_RELEASE_STA_MASK) >>
+        IWX_BAR_FRAME_RELEASE_STA_SHIFT;
+    tid = le32toh(release->sta_tid) & IWX_BAR_FRAME_RELEASE_TID_MASK;
+
+    if (sta_id == kAwdlBaStationId)
+        ++awdlBaBarReleases;
+    if (!baid_data->reorder_buf.buf_size || baid_data->reorder_buf.removed ||
+        baid_data->baid != baid) {
+        ++awdlRxBaReleaseStale;
+        return;
+    }
+    if (tid != baid_data->tid || sta_id != baid_data->sta_id ||
+        (baid_data->sta_id != IWX_STATION_ID && baid_data->sta_id != kAwdlBaStationId)) {
+        DPRINTFN(1, ("baid 0x%x is mapped to sta:%d tid:%d, but BAR release received for sta:%d tid:%d\n",
+                     baid, baid_data->sta_id, baid_data->tid, sta_id, tid));
+        return;
+    }
+
+    iwx_release_frames(sc, sc->sc_ic.ic_bss, baid_data, &baid_data->reorder_buf, nssn, ml);
+}
+
+struct iwx_rxba_data *ItlIwx::
+iwx_find_rxba_data(struct iwx_softc *sc, uint8_t tid)
+{
+    int i;
+
+    for (i = 0; i < nitems(sc->sc_rxba_data); i++) {
+        if (sc->sc_rxba_data[i].baid == IWX_RX_REORDER_DATA_INVALID_BAID)
+            continue;
+        if (sc->sc_rxba_data[i].reorder_buf.buf_size == 0 ||
+            sc->sc_rxba_data[i].reorder_buf.removed)
+            continue;
+        if (sc->sc_rxba_data[i].sta_id != IWX_STATION_ID)
+            continue;
+        if (sc->sc_rxba_data[i].tid == tid)
+            return &sc->sc_rxba_data[i];
+    }
+
+    return NULL;
+}
+
 /*
  * Handle re-ordering of frames which were de-aggregated in hardware.
  * Returns 1 if the MPDU was consumed (buffered or dropped).
@@ -13941,6 +14107,10 @@ iwx_rx_reorder(struct iwx_softc *sc, mbuf_t m, int chanidx,
         goto drop;
     }
 
+    /* drop any duplicate packets */
+    if (desc->status & htole32(IWX_RX_MPDU_RES_STATUS_DUPLICATE))
+        goto drop;
+
     /*
      * If there was a significant jump in the nssn - adjust.
      * If the SN is smaller than the NSSN it might need to first go into
@@ -13965,7 +14135,8 @@ iwx_rx_reorder(struct iwx_softc *sc, mbuf_t m, int chanidx,
     }
 
     /* drop any outdated packets */
-    if (SEQ_LT(sn, buffer->head_sn)) {
+    if ((reorder_data & IWX_RX_MPDU_REORDER_BA_OLD_SN) ||
+        SEQ_LT(sn, buffer->head_sn)) {
         ic->ic_stats.is_ht_rx_frame_below_ba_winstart++;
         goto drop;
     }
@@ -14080,8 +14251,8 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         mbuf_freem(m);
         return;
     }
-    if (!(desc->status & htole16(IWX_RX_MPDU_RES_STATUS_CRC_OK)) ||
-        !(desc->status & htole16(IWX_RX_MPDU_RES_STATUS_OVERRUN_OK))) {
+    if (!(desc->status & htole32(IWX_RX_MPDU_RES_STATUS_CRC_OK)) ||
+        !(desc->status & htole32(IWX_RX_MPDU_RES_STATUS_OVERRUN_OK))) {
         mbuf_freem(m);
         return; /* drop */
     }
@@ -14146,7 +14317,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         } else
             hdrlen = ieee80211_get_hdrlen(wh);
         
-        if ((le16toh(desc->status) &
+        if ((le32toh(desc->status) &
              IWX_RX_MPDU_RES_STATUS_SEC_ENC_MSK) ==
             IWX_RX_MPDU_RES_STATUS_SEC_CCM_ENC) {
             /* Padding is inserted after the IV. */
@@ -14214,7 +14385,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         return;
     }
     const uint32_t diagNotCcm = ic->ic_stats.is_ccmp_hw_notccm, diagMic = ic->ic_stats.is_ccmp_hw_micfail;
-    if (iwx_rx_hwdecrypt(sc, m, le16toh(desc->status), &rxi)) {
+    if (iwx_rx_hwdecrypt(sc, m, le32toh(desc->status), &rxi)) {
         if (itlRxDiag) {
             const unsigned kind = ic->ic_stats.is_ccmp_hw_notccm != diagNotCcm ? 0 :
                 ic->ic_stats.is_ccmp_hw_micfail != diagMic ? 1 : 3;
@@ -14270,12 +14441,12 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210) {
         rate_n_flags = le32toh(desc->v3.rate_n_flags);
         chanidx = desc->v3.channel;
-        device_timestamp = desc->v3.gp2_on_air_rise;
+        device_timestamp = le32toh(desc->v3.gp2_on_air_rise);
         rxi.rxi_tstamp = (uint32_t)le64toh(desc->v3.tsf_on_air_rise);
     } else {
         rate_n_flags = le32toh(desc->v1.rate_n_flags);
         chanidx = desc->v1.channel;
-        device_timestamp = desc->v1.gp2_on_air_rise;
+        device_timestamp = le32toh(desc->v1.gp2_on_air_rise);
         rxi.rxi_tstamp = (uint32_t)le64toh(desc->v1.tsf_on_air_rise);
     }
     rxi.rxi_chan = chanidx;
@@ -14287,7 +14458,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     
     awdlRxMacMaskValid = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210;
     awdlRxMacMask = awdlRxMacMaskValid ? desc->v3.mac_context : 0;
-    iwx_rx_frame(sc, m, chanidx, le16toh(desc->status),
+    iwx_rx_frame(sc, m, chanidx, le32toh(desc->status),
                  (phy_info & IWX_RX_MPDU_PHY_SHORT_PREAMBLE),
                  rate_n_flags, device_timestamp, &rxi, ml);
     awdlRxMacMaskValid = false;
@@ -14472,7 +14643,7 @@ iwx_clear_tx_desc(struct iwx_softc *sc, struct iwx_tx_ring *ring, int idx)
         struct iwx_tfh_tb *tb = &desc->tbs[i];
         memset(tb, 0, sizeof(*tb));
     }
-    desc->num_tbs = 0;
+    desc->num_tbs = htole16(1);
     
 //    bus_dmamap_sync(sc->sc_dmat, ring->desc_dma.map,
 //                    (char *)(void *)desc - (char *)(void *)ring->desc_dma.vaddr,
@@ -14654,7 +14825,7 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
             staBaNotif = true;
             const int ba_idx = IWX_AGG_SSN_TO_TXQ_IDX(le16toh(ba_tfd->tfd_index), ring->ring_count);
             if (ba_idx != ring->tail)
-                sc->sc_tx_timer = 0;
+                sc->sc_tx_timer[qid] = 0;
             if (iwx_txq_reclaim_ok(ring, ba_idx)) {
                 const uint16_t ba_txed = le16toh(ba_res->txed);
                 const uint16_t ba_done = le16toh(ba_res->done);
@@ -14829,6 +15000,8 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
     // An in-range queue number can still name a ring that isn't allocated; nothing indexes it then.
     if (ring->ring_count == 0 || ring->ring_count > nitems(ring->data) || ring->desc == NULL)
         return;
+    if ((qid == IWX_DQA_CMD_QUEUE || qid == sc->first_data_qid) && tx_resp->frame_count > 1)
+        return;
 
     bus_dmamap_sync(sc->sc_dmat, data->map, 0, IWX_RBUF_SIZE,
                     BUS_DMASYNC_POSTREAD);
@@ -14839,7 +15012,7 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
         awdlCh6TxQueueMatches(sc, qid);
     const bool peerAggQueue = awdlPeerForTxQueueInGen(sc, qid) != nullptr;
     if (!coexQueue && !peerAggQueue)
-        sc->sc_tx_timer = 0;
+        sc->sc_tx_timer[qid] = 0;
     if (peerAggQueue) {
         ++awdlCoexBaTxResponses;
         awdlCoexBaTxResponseFrames += tx_resp->frame_count;
@@ -15090,16 +15263,7 @@ iwx_rx_bmiss(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
                   "this AP is still responding to probe requests\n",
                   DEVNAME(sc), ether_sprintf(ic->ic_bss->ni_macaddr));
             /* Dump driver status (TX and RX rings) while we're here. */
-            XYLog("%s driver queue status:\n", __FUNCTION__);
-            for (int i = 0; i < IWX_MAX_QUEUES; i++) {
-                struct iwx_tx_ring *ring = &sc->txq[i];
-                XYLog("  tx ring %2d: qid=%-2d cur=%-3d "
-                      "queued=%-3d\n",
-                      i, ring->qid, ring->cur, ring->queued);
-            }
-            XYLog("  rx ring: cur=%d\n", sc->rxq.cur);
-            XYLog("  802.11 state %s\n",
-                  ieee80211_state_name[sc->sc_ic.ic_state]);
+            iwx_dump_driver_status(sc);
         }
         /*
          * Rather than go directly to scan state, try to send a
@@ -15236,7 +15400,15 @@ iwx_get_ctrl_pos(struct ieee80211com *ic, struct ieee80211_channel *c)
         }
     }
 
-    signed int offset = ic->ic_bss->ni_chan->ic_freq - ic->ic_bss->ni_chan->ic_center_freq1;
+    int primary_freq = ic->ic_bss->ni_chan->ic_freq;
+    if (ic->ic_bss->ni_primary_chan != 0) {
+        u_int band = IEEE80211_IS_CHAN_2GHZ(ic->ic_bss->ni_chan)
+            ? IEEE80211_CHAN_2GHZ : IEEE80211_CHAN_5GHZ;
+        uint16_t pfreq = ieee80211_ieee2mhz(ic->ic_bss->ni_primary_chan, band);
+        if (pfreq != 0)
+            primary_freq = pfreq;
+    }
+    signed int offset = primary_freq - ic->ic_bss->ni_chan->ic_center_freq1;
     switch (offset) {
         case -70:
             return IWX_PHY_VHT_CTRL_POS_4_BELOW;
@@ -15402,7 +15574,10 @@ iwx_phy_ctxt_cmd_v3(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
     cmd.rxchain_info |= htole32(idle_cnt << IWX_PHY_RX_CHAIN_CNT_POS);
     cmd.rxchain_info |= htole32(active_cnt <<
                                 IWX_PHY_RX_CHAIN_MIMO_CNT_POS);
-    return iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+    int err = iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+    if (err == 0)
+        ctxt->chw = (action == IWX_FW_CTXT_ACTION_REMOVE) ? 0 : cmd.ci.width;
+    return err;
 }
 
 int ItlIwx::
@@ -15449,7 +15624,10 @@ iwx_phy_ctxt_cmd_uhb(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
     cmd.rxchain_info |= htole32(active_cnt <<
                                 IWX_PHY_RX_CHAIN_MIMO_CNT_POS);
     cmd.txchain_info = htole32(iwx_fw_valid_tx_ant(sc));
-    return iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+    int err = iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+    if (err == 0)
+        ctxt->chw = (action == IWX_FW_CTXT_ACTION_REMOVE) ? 0 : cmd.ci.width;
+    return err;
 }
 
 int ItlIwx::
@@ -15530,7 +15708,10 @@ iwx_phy_ctxt_cmd(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
                                 IWX_PHY_RX_CHAIN_MIMO_CNT_POS);
     cmd.txchain_info = htole32(iwx_fw_valid_tx_ant(sc));
     
-    return iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+    int err = iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+    if (err == 0)
+        ctxt->chw = (action == IWX_FW_CTXT_ACTION_REMOVE) ? 0 : cmd.ci.width;
+    return err;
 }
 
 int ItlIwx::
@@ -15895,6 +16076,36 @@ iwx_toggle_tx_ant(struct iwx_softc *sc, uint8_t *ant)
     }
 }
 
+uint32_t ItlIwx::
+iwx_fw_rateidx_ofdm(uint8_t rval)
+{
+    /* Firmware expects indices which match our 11a rate set. */
+    const struct ieee80211_rateset *rs = &ieee80211_std_rateset_11a;
+    int i;
+
+    for (i = 0; i < rs->rs_nrates; i++) {
+        if ((rs->rs_rates[i] & IEEE80211_RATE_VAL) == rval)
+            return i;
+    }
+
+    return 0;
+}
+
+uint32_t ItlIwx::
+iwx_fw_rateidx_cck(uint8_t rval)
+{
+    /* Firmware expects indices which match our 11b rate set. */
+    const struct ieee80211_rateset *rs = &ieee80211_std_rateset_11b;
+    int i;
+
+    for (i = 0; i < rs->rs_nrates; i++) {
+        if ((rs->rs_rates[i] & IEEE80211_RATE_VAL) == rval)
+            return i;
+    }
+
+    return 0;
+}
+
 /*
  * Fill in various bit for management frames, and leave them
  * unfilled for data frames (firmware takes care of that).
@@ -16003,6 +16214,7 @@ iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
         *flags |= IWX_TX_FLAGS_CMD_RATE;
     } else if (ni->ni_flags & IEEE80211_NODE_HT) {
         ridx = iwx_mcs2ridx[ni->ni_txmcs];
+        *rate_n_flags = 0;
         return &iwx_rates[ridx];
     } else {
         uint8_t rval;
@@ -16010,6 +16222,7 @@ iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
         ridx = iwx_rval2ridx(rval);
         if (ridx < min_ridx)
             ridx = min_ridx;
+        *rate_n_flags = 0;
         return &iwx_rates[ridx];
     }
     
@@ -16022,11 +16235,10 @@ iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
     if (cmdver > 8 && cmdver != IWX_FW_CMD_VER_UNKNOWN) {
         if (IWX_RIDX_IS_CCK(ridx)) {
             rate_flags |= IWX_RATE_MCS_CCK_MSK;
-            hwrate = ridx;
+            hwrate = iwx_fw_rateidx_cck(rinfo->rate) & IWX_RATE_LEGACY_RATE_MSK;
         } else {
             rate_flags |= IWX_RATE_MCS_LEGACY_OFDM_MSK;
-            hwrate = awdlCoexSending ? iwx_rate2idx(iwx_rates[ridx].rate) :
-                iwx_rate2idx(iwx_ridx2rate(rs, ridx) & IEEE80211_RATE_VAL);
+            hwrate = iwx_fw_rateidx_ofdm(rinfo->rate) & IWX_RATE_LEGACY_RATE_MSK;
         }
     } else if (IWX_RIDX_IS_CCK(ridx))
         rate_flags |= IWX_RATE_MCS_CCK_MSK_V1;
@@ -16527,7 +16739,7 @@ int ItlIwx::iwx_tx_monitor_burst(struct iwx_softc *sc, mbuf_t packet, struct iee
         ieee80211_release_node(&sc->sc_ic, retainedNode);
     else {
         ++awdlMonitorSubmitted;
-        sc->sc_tx_timer = 15;
+        sc->sc_tx_timer[awdlMonitorQueue] = 15;
         IC2IFP(&sc->sc_ic)->if_timer = 1;
     }
     return result;
@@ -16554,7 +16766,7 @@ int ItlIwx::iwx_tx_monitor_frame(struct iwx_softc *sc, mbuf_t packet, struct iee
         ieee80211_release_node(&sc->sc_ic, retainedNode);
     else {
         ++awdlMonitorSubmitted;
-        sc->sc_tx_timer = 15;
+        sc->sc_tx_timer[awdlMonitorQueue] = 15;
         IC2IFP(&sc->sc_ic)->if_timer = 1;
     }
     awdlTxLog("single-frame descriptor submission result %d queue %d\n", result, awdlMonitorQueue);
@@ -16820,6 +17032,10 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
     
     if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
         k = ieee80211_get_txkey(ic, wh, ni);
+        if (k->k_flags & IEEE80211_KEY_IGTK) {
+            mbuf_freem(m);
+            return ENOTSUP;
+        }
         if (k->k_cipher != IEEE80211_CIPHER_CCMP) {
             if ((m = ieee80211_encrypt(ic, m, k)) == NULL)
                 return ENOBUFS;
@@ -16835,7 +17051,8 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
     //    totlen = m->m_pkthdr.len;
     totlen = mbuf_pkthdr_len(m);
     
-    offload_assist = itlTxOffloadHeader(hdrlen);
+    offload_assist = (itlTxOffloadHeader(hdrlen) & ~(IWX_TX_CMD_OFFLD_MH_MASK << 8)) |
+        IWX_TX_CMD_OFFLD_MH_SIZE((hdrlen / 2) & IWX_TX_CMD_OFFLD_MH_MASK);
     if (awdlAmsduFrame) {
         // A-MSDU subheaders provide alignment; Linux omits MAC-header padding.
         offload_assist &= ~IWX_TX_CMD_OFFLD_PAD;
@@ -16974,7 +17191,12 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
 //        XYLog("%s sc->qfullmsk is FULL qid=%d ring->cur=%d ring->queued=%d\n", __FUNCTION__, ring->qid, ring->cur, ring->queued);
         sc->qfullmsk.set(ring->qid);
     }
-    
+
+    if (ic->ic_if.if_flags & IFF_UP) {
+        sc->sc_tx_timer[ring->qid] = 15;
+        ic->ic_if.if_timer = 1;
+    }
+
 #ifdef AIRPORT_WCL
     if (type == IEEE80211_FC0_TYPE_DATA && !(subtype & IEEE80211_FC0_SUBTYPE_NODATA))
         ++ic->ic_wcl_tx_packets[trafficAC];
@@ -17157,21 +17379,129 @@ iwx_update_beacon_abort(struct iwx_softc *sc, struct iwx_node *in, int enable)
     return iwx_beacon_filter_send_cmd(sc, &cmd);
 }
 
-void ItlIwx::
-iwx_power_build_cmd(struct iwx_softc *sc, struct iwx_node *in,
-                    struct iwx_mac_power_cmd *cmd)
+#ifdef IEEE80211_NODE_UAPSD
+static uint8_t
+iwx_uapsd_qndp_tid(struct ieee80211com *ic, uint8_t acs)
+{
+    if ((acs & IEEE80211_WMM_IE_STA_QOSINFO_AC_VO) &&
+        !ic->ic_edca_ac[EDCA_AC_VO].ac_acm)
+        return 6;
+    if ((acs & IEEE80211_WMM_IE_STA_QOSINFO_AC_VI) &&
+        !ic->ic_edca_ac[EDCA_AC_VI].ac_acm)
+        return 5;
+    if ((acs & IEEE80211_WMM_IE_STA_QOSINFO_AC_BE) &&
+        !ic->ic_edca_ac[EDCA_AC_BE].ac_acm)
+        return 0;
+    if ((acs & IEEE80211_WMM_IE_STA_QOSINFO_AC_BK) &&
+        !ic->ic_edca_ac[EDCA_AC_BK].ac_acm)
+        return 1;
+    return 0;
+}
+
+static uint8_t
+iwx_uapsd_acs(struct ieee80211_node *ni)
+{
+    uint8_t acs = 0;
+
+    if (ni->ni_uapsd_ac & IEEE80211_WMM_IE_STA_QOSINFO_AC_VO)
+        acs |= 1 << IWX_AC_VO;
+    if (ni->ni_uapsd_ac & IEEE80211_WMM_IE_STA_QOSINFO_AC_VI)
+        acs |= 1 << IWX_AC_VI;
+    if (ni->ni_uapsd_ac & IEEE80211_WMM_IE_STA_QOSINFO_AC_BE)
+        acs |= 1 << IWX_AC_BE;
+    if (ni->ni_uapsd_ac & IEEE80211_WMM_IE_STA_QOSINFO_AC_BK)
+        acs |= 1 << IWX_AC_BK;
+
+    return acs | (acs << IWX_AC_NUM);
+}
+
+static uint8_t
+iwx_uapsd_ac_flags(struct ieee80211_node *ni)
+{
+    uint8_t ac_flags = 0;
+
+    if (ni->ni_uapsd_ac & IEEE80211_WMM_IE_STA_QOSINFO_AC_BE)
+        ac_flags |= 1 << EDCA_AC_BE;
+    if (ni->ni_uapsd_ac & IEEE80211_WMM_IE_STA_QOSINFO_AC_BK)
+        ac_flags |= 1 << EDCA_AC_BK;
+    if (ni->ni_uapsd_ac & IEEE80211_WMM_IE_STA_QOSINFO_AC_VI)
+        ac_flags |= 1 << EDCA_AC_VI;
+    if (ni->ni_uapsd_ac & IEEE80211_WMM_IE_STA_QOSINFO_AC_VO)
+        ac_flags |= 1 << EDCA_AC_VO;
+
+    return ac_flags;
+}
+
+static uint8_t
+iwx_uapsd_sp_length(struct ieee80211_node *ni)
+{
+    switch (ni->ni_uapsd_maxsp & IEEE80211_WMM_IE_STA_QOSINFO_SP_MASK) {
+    case IEEE80211_WMM_IE_STA_QOSINFO_SP_2:
+        return 2;
+    case IEEE80211_WMM_IE_STA_QOSINFO_SP_4:
+        return 4;
+    case IEEE80211_WMM_IE_STA_QOSINFO_SP_6:
+        return 6;
+    default:
+        return 128;
+    }
+}
+#endif /* IEEE80211_NODE_UAPSD */
+
+int ItlIwx::
+iwx_set_pslevel(struct iwx_softc *sc, int dtim, int level, int async)
 {
     struct ieee80211com *ic = &sc->sc_ic;
-    struct ieee80211_node *ni = &in->in_ni;
+    struct iwx_device_power_cmd dcmd = { };
+    struct iwx_mac_power_cmd mcmd;
+    struct iwx_node *in;
+    struct ieee80211_node *ni;
+    const struct iwx_pmgt *pmgt;
+    int range, skip_dtim, cmd_flags, err;
     int dtim_period, dtim_msec, keep_alive;
-    
-    cmd->id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id,
-                                                        in->in_color));
-    if (ni->ni_dtimperiod)
-        dtim_period = ni->ni_dtimperiod;
+
+    if (ic->ic_opmode == IEEE80211_M_MONITOR)
+        return 0;
+
+    if (level < 0 || level >= IWX_NPOWERLEVELS)
+        return EINVAL;
+
+    if (dtim == 0) {
+        dtim = 1;
+        skip_dtim = 0;
+    } else
+        skip_dtim = -1;
+
+    if (dtim <= 2)
+        range = 0;
+    else if (dtim <= 10)
+        range = 1;
     else
-        dtim_period = 1;
-    
+        range = 2;
+
+    pmgt = &iwx_pmgt[range][level];
+    if (skip_dtim == -1)
+        skip_dtim = pmgt->skip_dtim;
+
+    if (level != 0)
+        dcmd.flags = htole16(IWX_DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK);
+
+    cmd_flags = async ? IWX_CMD_ASYNC : 0;
+    err = iwx_send_cmd_pdu(sc, IWX_POWER_TABLE_CMD, cmd_flags,
+                           sizeof(dcmd), &dcmd);
+    if (err)
+        return err;
+
+    if ((sc->sc_flags & IWX_FLAG_MAC_ACTIVE) == 0)
+        return 0;
+
+    in = (struct iwx_node *)ic->ic_bss;
+    ni = &in->in_ni;
+
+    memset(&mcmd, 0, sizeof(mcmd));
+    mcmd.id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id,
+                                                        in->in_color));
+    dtim_period = ni->ni_dtimperiod ? ni->ni_dtimperiod : 1;
     /*
      * Regardless of power management state the driver must set
      * keep alive period. FW will use it for sending keep alive NDPs
@@ -17181,45 +17511,43 @@ iwx_power_build_cmd(struct iwx_softc *sc, struct iwx_node *in,
     dtim_msec = dtim_period * ni->ni_intval;
     keep_alive = MAX(3 * dtim_msec, 1000 * IWX_POWER_KEEP_ALIVE_PERIOD_SEC);
     keep_alive = roundup(keep_alive, 1000) / 1000;
-    cmd->keep_alive_seconds = htole16(keep_alive);
-    
-    if (ic->ic_opmode != IEEE80211_M_MONITOR)
-        cmd->flags = htole16(IWX_POWER_FLAGS_POWER_SAVE_ENA_MSK);
-}
+    mcmd.keep_alive_seconds = htole16(keep_alive);
 
-int ItlIwx::
-iwx_power_mac_update_mode(struct iwx_softc *sc, struct iwx_node *in)
-{
-    int err;
-    int ba_enable;
-    struct iwx_mac_power_cmd cmd;
-    
-    memset(&cmd, 0, sizeof(cmd));
-    
-    iwx_power_build_cmd(sc, in, &cmd);
-    
-    err = iwx_send_cmd_pdu(sc, IWX_MAC_PM_POWER_TABLE, 0,
-                           sizeof(cmd), &cmd);
+    if (level != 0) {
+        mcmd.flags = htole16(IWX_POWER_FLAGS_POWER_SAVE_ENA_MSK |
+                             IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK);
+        mcmd.rx_data_timeout = htole32(pmgt->rxtimeout * 1024);
+        mcmd.tx_data_timeout = htole32(pmgt->txtimeout * 1024);
+#ifdef IEEE80211_NODE_UAPSD
+        if ((ni->ni_flags & IEEE80211_NODE_UAPSD) &&
+            (sc->sc_capaflags & IWX_UCODE_TLV_FLAGS_UAPSD_SUPPORT)) {
+            mcmd.flags |=
+                htole16(IWX_POWER_FLAGS_ADVANCE_PM_ENA_MSK);
+            mcmd.flags |=
+                htole16(IWX_POWER_FLAGS_UAPSD_MISBEHAVING_ENA_MSK);
+            mcmd.rx_data_timeout_uapsd =
+                htole32(IWX_UAPSD_PS_RX_DATA_TIMEOUT);
+            mcmd.tx_data_timeout_uapsd =
+                htole32(IWX_UAPSD_PS_TX_DATA_TIMEOUT);
+            mcmd.qndp_tid = iwx_uapsd_qndp_tid(ic, ni->ni_uapsd_ac);
+            mcmd.uapsd_ac_flags = iwx_uapsd_ac_flags(ni);
+            mcmd.uapsd_max_sp = ni->ni_uapsd_maxsp &
+                IEEE80211_WMM_IE_STA_QOSINFO_SP_MASK;
+        }
+#endif
+        if (skip_dtim != 0) {
+            mcmd.flags |= htole16(IWX_POWER_FLAGS_SKIP_OVER_DTIM_MSK);
+            mcmd.skip_dtim_periods = skip_dtim + 1;
+        }
+    }
+
+    err = iwx_send_cmd_pdu(sc, IWX_MAC_PM_POWER_TABLE, cmd_flags,
+                           sizeof(mcmd), &mcmd);
     if (err != 0)
         return err;
-    
-    ba_enable = !!(cmd.flags &
-                   htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK));
-    return iwx_update_beacon_abort(sc, in, ba_enable);
-}
 
-int ItlIwx::
-iwx_power_update_device(struct iwx_softc *sc)
-{
-    XYLog("%s\n", __FUNCTION__);
-    struct iwx_device_power_cmd cmd = { };
-    struct ieee80211com *ic = &sc->sc_ic;
-    
-    if (ic->ic_opmode != IEEE80211_M_MONITOR)
-        cmd.flags = htole16(IWX_DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK);
-    
-    return iwx_send_cmd_pdu(sc,
-                            IWX_POWER_TABLE_CMD, 0, sizeof(cmd), &cmd);
+    return iwx_update_beacon_abort(sc, in, !!(mcmd.flags &
+        htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK)));
 }
 
 int ItlIwx::
@@ -17320,7 +17648,7 @@ iwx_add_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
             }
         }
         
-        if (iwx_mimo_enabled(sc) && ic->ic_bss->ni_rx_nss > 1)
+        if (iwx_mimo_enabled(sc) && in->in_ni.ni_rx_nss > 1)
             add_sta_cmd.station_flags |= htole32(IWX_STA_FLG_MIMO_EN_MIMO2);
         else
             add_sta_cmd.station_flags |= htole32(IWX_STA_FLG_MIMO_EN_SISO);
@@ -17528,6 +17856,82 @@ iwx_rm_sta(struct iwx_softc *sc, struct iwx_node *in)
 }
 
 uint8_t ItlIwx::
+iwx_umac_scan_fill_channels_bounded(struct iwx_softc *sc,
+                            struct iwx_scan_channel_cfg_umac *chan,
+                            size_t chan_nitems, int n_ssids, int bgscan)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct ieee80211_channel *c;
+    uint8_t nchan;
+#ifdef AIRPORT_WCL
+    u_int joinChannel = 0;
+    if (!bgscan && !ic->ic_wcl_scan_requested &&
+        ic->ic_wcl_join_requested &&
+        ic->ic_wcl_join_channel > 0 &&
+        ic->ic_wcl_join_channel <= IEEE80211_CHAN_MAX &&
+        ic->ic_channels[ic->ic_wcl_join_channel].ic_flags != 0) {
+        joinChannel = ic->ic_wcl_join_channel;
+    }
+#endif
+    
+    for (nchan = 0, c = &ic->ic_channels[1];
+         c <= &ic->ic_channels[IEEE80211_CHAN_MAX] &&
+         nchan < chan_nitems &&
+         nchan < sc->sc_capa_n_scan_channels;
+         c++) {
+        uint8_t channel_num;
+        
+        if (c->ic_flags == 0)
+            continue;
+#ifdef AIRPORT_WCL
+        const u_int chanNum = ieee80211_chan2ieee(ic, c);
+        if (joinChannel != 0) {
+            if (chanNum != joinChannel)
+                continue;
+        } else if (!AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,
+                ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted,
+                chanNum))
+            continue;
+#else
+        if (nativeScan.pending && !ItlNativeScan::selected(nativeScan.request,
+                ieee80211_chan2ieee(ic, c)))
+            continue;
+#endif
+        
+        channel_num = ieee80211_mhz2ieee(c->ic_freq, 0);
+        if (isset(sc->sc_ucode_api,
+                  IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER)) {
+            chan->v2.channel_num = channel_num;
+            if (IEEE80211_IS_CHAN_2GHZ(c))
+                chan->v2.band = IWX_PHY_BAND_24;
+            else
+                chan->v2.band = IWX_PHY_BAND_5;
+            chan->v2.iter_count = 1;
+            chan->v2.iter_interval = 0;
+        } else {
+            chan->v1.channel_num = channel_num;
+            chan->v1.iter_count = 1;
+            chan->v1.iter_interval = htole16(0);
+        }
+        
+#ifdef AIRPORT_WCL
+        if (AirportWCL::umacScanSelectsSsid(n_ssids != 0))
+#else
+        if (n_ssids != 0)
+#endif
+            chan->flags = htole32(1 << 0); /* select SSID 0 */
+#ifndef AIRPORT_WCL
+        if (nativeScan.pending)
+            chan->flags = htole32(ItlNativeScan::ssidMask(nativeScan.request));
+#endif
+        chan++;
+        nchan++;
+    }
+    
+    return nchan;
+}
+
+uint8_t ItlIwx::
 iwx_umac_scan_fill_channels(struct iwx_softc *sc,
                             struct iwx_scan_channel_cfg_umac *chan, int n_ssids, int bgscan)
 {
@@ -17587,7 +17991,7 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
 #ifdef AIRPORT_WCL
         if (AirportWCL::umacScanSelectsSsid(n_ssids != 0))
 #else
-        if (n_ssids != 0 && !bgscan)
+        if (n_ssids != 0)
 #endif
             chan->flags = htole32(1 << 0); /* select SSID 0 */
 #ifndef AIRPORT_WCL
@@ -17698,14 +18102,15 @@ iwx_fill_probe_req(struct iwx_softc *sc, struct iwx_scan_probe_req *preq)
         frm = ieee80211_add_rates(frm, rs);
         if (rs->rs_nrates > IEEE80211_RATE_SIZE)
             frm = ieee80211_add_xrates(frm, rs);
-        preq->band_data[1].len = htole16(frm - pos);
         remain -= frm - pos;
         if (ic->ic_flags & IEEE80211_F_VHTON) {
+            uint8_t *vht_pos = frm;
             if (remain < sizeof(struct ieee80211_ie_vhtcap))
                 return ENOBUFS;
             frm = ieee80211_add_vhtcaps(frm, ic);
-            remain -= frm - pos;
+            remain -= frm - vht_pos;
         }
+        preq->band_data[1].len = htole16(frm - pos);
     }
     
     /* Send 11n IEs on both 2GHz and 5GHz bands. */
@@ -17716,6 +18121,7 @@ iwx_fill_probe_req(struct iwx_softc *sc, struct iwx_scan_probe_req *preq)
             return ENOBUFS;
         frm = ieee80211_add_htcaps(frm, ic);
         /* XXX add WME info? */
+        remain -= frm - pos;
     }
 
     preq->common_data.len = htole16(frm - pos);
@@ -18496,9 +18902,9 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
     cp = &req->scan_params.channel_params;
     
     cp->flags = IWX_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER;
-    cp->count = iwx_umac_scan_fill_channels(sc,
+    cp->count = iwx_umac_scan_fill_channels_bounded(sc,
                                             (struct iwx_scan_channel_cfg_umac *)cp->channel_config,
-                                            scanActive, bgscan);
+                                            IWX_MAX_SCAN_CHANNELS, scanActive, bgscan);
     cp->num_of_aps_override = IWX_SCAN_ADWELL_N_APS_GO_FRIENDLY;
     
 #ifndef AIRPORT_WCL
@@ -18674,9 +19080,9 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
     cp = &req->scan_params.channel_params;
     
     cp->flags = IWX_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER;
-    cp->count = iwx_umac_scan_fill_channels(sc,
+    cp->count = iwx_umac_scan_fill_channels_bounded(sc,
                                             (struct iwx_scan_channel_cfg_umac *)cp->channel_config,
-                                            scanActive, bgscan);
+                                            IWX_MAX_SCAN_CHANNELS, scanActive, bgscan);
     cp->n_aps_override[0] = IWX_SCAN_ADWELL_N_APS_GO_FRIENDLY;
     cp->n_aps_override[1] = IWX_SCAN_ADWELL_N_APS_SOCIAL_CHS;
     
@@ -19015,12 +19421,12 @@ iwx_mac_ctxt_cmd_common(struct iwx_softc *sc, struct iwx_node *in,
                 break;
             case IEEE80211_HTPROT_NONMEMBER:
             case IEEE80211_HTPROT_NONHT_MIXED:
-                cmd->protection_flags = htole32(ht_flag);
+                cmd->protection_flags |= htole32(ht_flag);
                 break;
             case IEEE80211_HTPROT_20MHZ:
                 /* Protect when channel wider than 20MHz */
                 if (ni->ni_chw > IEEE80211_CHAN_WIDTH_20)
-                    cmd->protection_flags = htole32(ht_flag);
+                    cmd->protection_flags |= htole32(ht_flag);
                 break;
             default:
                 XYLog("Illegal protection mode %d\n", htprot);
@@ -19049,15 +19455,17 @@ iwx_mac_ctxt_cmd_fill_sta(struct iwx_softc *sc, struct iwx_node *in,
     tsf = letoh64(tsf);
     
     sta->is_assoc = htole32(assoc);
-    sta->dtim_time = htole32(ni->ni_rstamp + dtim_off);
-    sta->dtim_tsf = htole64(tsf + dtim_off);
+    if (assoc) {
+        sta->dtim_time = htole32(ni->ni_rstamp + dtim_off);
+        sta->dtim_tsf = htole64(tsf + dtim_off);
+        sta->assoc_beacon_arrive_time = htole32(ni->ni_rstamp);
+    }
     sta->bi = htole32(ni->ni_intval);
     sta->bi_reciprocal = htole32(iwx_reciprocal(ni->ni_intval));
     sta->dtim_interval = htole32(ni->ni_intval * ni->ni_dtimperiod);
     sta->dtim_reciprocal = htole32(iwx_reciprocal(sta->dtim_interval));
     sta->listen_interval = htole32(10);
-    sta->assoc_id = htole32(ni->ni_associd);
-    sta->assoc_beacon_arrive_time = htole32(ni->ni_rstamp);
+    sta->assoc_id = htole32(IEEE80211_AID(ni->ni_associd));
 }
 
 int ItlIwx::
@@ -19111,14 +19519,16 @@ iwx_mac_ctxt_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action,
             cmd.sta.listen_interval = htole32(10);
             cmd.sta.assoc_id = htole32(1);
         }
-    } else if (!assoc || !ni->ni_associd || !ni->ni_dtimperiod)
-    /*
-     * Allow beacons to pass through as long as we are not
-     * associated or we do not have dtim period information.
-     */
-        cmd.filter_flags |= htole32(IWX_MAC_FILTER_IN_BEACON);
-    else
+    } else {
+        if (!assoc || !ni->ni_associd || !ni->ni_dtimperiod) {
+            /*
+             * Allow beacons to pass through as long as we are not
+             * associated or we do not have dtim period information.
+             */
+            cmd.filter_flags |= htole32(IWX_MAC_FILTER_IN_BEACON);
+        }
         iwx_mac_ctxt_cmd_fill_sta(sc, in, &cmd.sta, assoc);
+    }
     
     if (ni->ni_flags & IEEE80211_NODE_HE) {
         cmd.filter_flags |= htole32(IWX_MAC_FILTER_IN_11AX);
@@ -19485,6 +19895,55 @@ iwx_enable_mgmt_queue(struct iwx_softc *sc)
 }
 
 int ItlIwx::
+iwx_disable_mgmt_queue(struct iwx_softc *sc)
+{
+    struct iwx_tx_queue_cfg_cmd cmd_v0 = {};
+    struct iwx_scd_queue_cfg_cmd cmd_v3 = {};
+    struct iwx_rx_packet *pkt = NULL;
+    struct iwx_tx_queue_cfg_rsp *resp = NULL;
+    struct iwx_host_cmd hcmd = {
+        .flags = IWX_CMD_WANT_RESP,
+        .resp_pkt_len = sizeof(*pkt) + sizeof(*resp),
+    };
+    int err, cmd_ver;
+
+    cmd_ver = iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP,
+                                 IWX_SCD_QUEUE_CONFIG_CMD);
+    if (cmd_ver == 0 || cmd_ver == IWX_FW_CMD_VER_UNKNOWN) {
+        cmd_v0.sta_id = IWX_STATION_ID;
+        cmd_v0.tid = IWX_MGMT_TID;
+        cmd_v0.flags = htole16(0);
+        hcmd.id = IWX_SCD_QUEUE_CFG;
+        hcmd.data[0] = &cmd_v0;
+        hcmd.len[0] = sizeof(cmd_v0);
+    } else if (cmd_ver == 3) {
+        cmd_v3.operation = htole32(IWX_SCD_QUEUE_REMOVE);
+        cmd_v3.u.remove.sta_mask = htole32(1 << IWX_STATION_ID);
+        cmd_v3.u.remove.tid = IWX_MGMT_TID;
+        hcmd.id = IWX_WIDE_ID(IWX_DATA_PATH_GROUP,
+                              IWX_SCD_QUEUE_CONFIG_CMD);
+        hcmd.data[0] = &cmd_v3;
+        hcmd.len[0] = sizeof(cmd_v3);
+    } else {
+        XYLog("%s: unsupported SCD_QUEUE_CONFIG_CMD version %d\n",
+              DEVNAME(sc), cmd_ver);
+        return ENOTSUP;
+    }
+
+    err = iwx_send_cmd(sc, &hcmd);
+    if (hcmd.resp_pkt != NULL)
+        iwx_free_resp(sc, &hcmd);
+    if (err) {
+        XYLog("%s: could not disable MGMT Tx queue %d (error %d)\n",
+              DEVNAME(sc), sc->first_data_qid, err);
+        return err;
+    }
+    if (sc->first_data_qid >= 0 && sc->first_data_qid < int(nitems(sc->txq)))
+        iwx_reset_tx_ring(sc, &sc->txq[sc->first_data_qid]);
+    return 0;
+}
+
+int ItlIwx::
 iwx_rs_rval2idx(uint8_t rval)
 {
    /* Firmware expects indices which match our 11g rate set. */
@@ -19553,7 +20012,7 @@ iwx_rs_fw_get_config_flags(struct iwx_softc *sc)
         return flags;
     }
     
-    if (iwx_num_of_ant(iwx_fw_valid_tx_ant(sc)) > 1) {
+    if (iwx_mimo_enabled(sc) && iwx_fw_num_ant(iwx_fw_valid_tx_ant(sc)) > 1) {
         if (ni->ni_flags & IEEE80211_NODE_HE) {
             if (ni->ni_he_cap_elem.phy_cap_info[2] & IEEE80211_HE_PHY_CAP2_STBC_RX_UNDER_80MHZ)
                 flags |= IWX_TLC_MNG_CFG_FLAGS_STBC_MSK;
@@ -19617,8 +20076,10 @@ iwx_rs_fw_vht_set_enabled_rates(struct iwx_softc *sc,
     uint16_t supp;
     int i, highest_mcs;
     struct ieee80211com *ic = &sc->sc_ic;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
 
-    for (i = 0; i < IWX_TLC_NSS_MAX && i < ic->ic_bss->ni_rx_nss; i++) {
+    int max_nss = that->iwx_mimo_enabled(sc) ? IWX_TLC_NSS_MAX : 1;
+    for (i = 0; i < max_nss && i < ic->ic_bss->ni_rx_nss; i++) {
         highest_mcs = rs_fw_vht_highest_rx_mcs_index(sc, i + 1);
         if (!highest_mcs)
             continue;
@@ -19810,7 +20271,7 @@ iwx_rs_init(struct iwx_softc *sc, struct iwx_node *in, bool update)
     } else if (ni->ni_flags & IEEE80211_NODE_HT) {
         cfg_cmd.mode = IWX_TLC_MNG_MODE_HT;
         cfg_cmd.ht_rates[IWX_TLC_NSS_1][IWX_TLC_MCS_PER_BW_80] = htole16(iwx_rs_ht_rates(sc, ni, ni->ni_chw == IEEE80211_CHAN_WIDTH_40 ? IEEE80211_HT_RATESET_CBW40_SISO : IEEE80211_HT_RATESET_SISO));
-        if (ni->ni_rx_nss > 1)
+        if (iwx_mimo_enabled(sc) && ni->ni_rx_nss > 1)
             cfg_cmd.ht_rates[IWX_TLC_NSS_2][IWX_TLC_MCS_PER_BW_80] = htole16(iwx_rs_ht_rates(sc, ni, ni->ni_chw == IEEE80211_CHAN_WIDTH_40 ? IEEE80211_HT_RATESET_CBW40_MIMO2 : IEEE80211_HT_RATESET_MIMO2));
     } else
         cfg_cmd.mode = IWX_TLC_MNG_MODE_NON_HT;
@@ -20285,16 +20746,16 @@ iwx_auth(struct iwx_softc *sc)
     
     err = iwx_clear_statistics(sc);
     if (err)
-        goto rm_sta;
+        goto rm_mgmt_queue;
     
     /*
      * Prevent the FW from wandering off channel during association
      * by "protecting" the session with a time event.
      */
     if (in->in_ni.ni_intval)
-        duration = in->in_ni.ni_intval * 2;
+        duration = in->in_ni.ni_intval * 9;
     else
-        duration = IEEE80211_DUR_TU;
+        duration = 900;
     
     /* Try really hard to protect the session and hear a beacon
      * The new session protection command allows us to protect the
@@ -20305,13 +20766,18 @@ iwx_auth(struct iwx_softc *sc)
      * will have a slightly lower priority, but more importantly, can be
      * fragmented so that it'll allow other activities to run.
      */
-    if (isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD))
+    if (isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD)) {
         err = iwx_schedule_protect_session(sc, in, duration);
-    else
+        if (err)
+            goto rm_mgmt_queue;
+    } else
         iwx_protect_session(sc, in, duration, in->in_ni.ni_intval / 2);
     
-    return err;
+    return 0;
     
+rm_mgmt_queue:
+    if (generation == sc->sc_generation)
+        iwx_disable_mgmt_queue(sc);
 rm_sta:
     if (generation == sc->sc_generation)
         iwx_rm_sta_cmd(sc, in);
@@ -20461,7 +20927,8 @@ iwx_run(struct iwx_softc *sc)
         return err;
     }
     
-    err = iwx_power_update_device(sc);
+    err = iwx_set_pslevel(sc, 0,
+                          (ic->ic_flags & IEEE80211_F_PMGTON) ? 3 : 0, 1);
     if (err) {
         XYLog("%s: could not send power command (error %d)\n",
               DEVNAME(sc), err);
@@ -20480,12 +20947,6 @@ iwx_run(struct iwx_softc *sc)
         return err;
     }
 #endif
-    err = iwx_power_mac_update_mode(sc, in);
-    if (err) {
-        XYLog("%s: could not update MAC power (error %d)\n",
-              DEVNAME(sc), err);
-        return err;
-    }
     
     if (!isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA)) {
         err = iwx_update_quotas(sc, in, 1);
@@ -24055,16 +24516,7 @@ iwx_run_stop(struct iwx_softc *sc)
         return err;
     }
     
-    /* Reset Tx chains in case MIMO was enabled. */
-    if ((in->in_ni.ni_flags & IEEE80211_NODE_HT) &&
-        iwx_mimo_enabled(sc)) {
-        err = iwx_phy_ctxt_update(sc, &sc->sc_phyctxt[0],
-                                  in->in_ni.ni_chan, 1, 1, 0);
-        if (err) {
-            XYLog("%s: failed to update PHY\n", DEVNAME(sc));
-            return err;
-        }
-    }
+    /* OpenBSD 1.230 (45b99ba9084): do not call iwx_phy_ctxt_update() here. */
     
     return 0;
 }
@@ -24129,19 +24581,78 @@ iwx_drain_setkey_q(struct iwx_softc *sc)
     }
 }
 
+int ItlIwx::
+iwx_set_sta_igtk(struct iwx_softc *sc, int cmd_id,
+                 struct ieee80211_node *ni, struct ieee80211_key *k,
+                 int remove_key)
+{
+    struct iwx_mgmt_mcast_key_cmd_v1 igtk_cmd_v1;
+    struct iwx_mgmt_mcast_key_cmd igtk_cmd;
+    uint32_t key_flags = 0;
+    uint32_t cmd_size;
+    void *cmd_data;
+    int err;
+
+    (void)ni;
+    if (k->k_id != 4 && k->k_id != 5) {
+        XYLog("%s: invalid IGTK key_id %u\n", DEVNAME(sc), k->k_id);
+        return EINVAL;
+    }
+
+    key_flags = IWX_STA_KEY_FLG_CMAC | IWX_STA_KEY_MULTICAST |
+        IWX_STA_KEY_MFP;
+    if (remove_key)
+        key_flags |= IWX_STA_KEY_NOT_VALID;
+
+    if (!isset(sc->sc_enabled_capa,
+        IWX_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT)) {
+        memset(&igtk_cmd_v1, 0, sizeof(igtk_cmd_v1));
+        igtk_cmd_v1.ctrl_flags = htole32(key_flags);
+        igtk_cmd_v1.key_id = htole32(k->k_id);
+        igtk_cmd_v1.sta_id = htole32(IWX_STATION_ID);
+        if (!remove_key) {
+            memcpy(igtk_cmd_v1.IGTK, k->k_key,
+                MIN(sizeof(igtk_cmd_v1.IGTK), k->k_len));
+            igtk_cmd_v1.receive_seq_cnt = htole64(k->k_mgmt_rsc);
+        }
+        cmd_size = sizeof(igtk_cmd_v1);
+        cmd_data = &igtk_cmd_v1;
+    } else {
+        memset(&igtk_cmd, 0, sizeof(igtk_cmd));
+        igtk_cmd.ctrl_flags = htole32(key_flags);
+        igtk_cmd.key_id = htole32(k->k_id);
+        igtk_cmd.sta_id = htole32(IWX_STATION_ID);
+        if (!remove_key) {
+            memcpy(igtk_cmd.igtk, k->k_key,
+                MIN(sizeof(igtk_cmd.igtk), k->k_len));
+            igtk_cmd.receive_seq_cnt = htole64(k->k_mgmt_rsc);
+        }
+        cmd_size = sizeof(igtk_cmd);
+        cmd_data = &igtk_cmd;
+    }
+
+    err = iwx_send_cmd_pdu(sc, cmd_id, 0, cmd_size, cmd_data);
+    explicit_bzero(&igtk_cmd_v1, sizeof(igtk_cmd_v1));
+    explicit_bzero(&igtk_cmd, sizeof(igtk_cmd));
+    return err;
+}
+
 void ItlIwx::
 iwx_remove_matching_setkey_q(struct iwx_softc *sc, const struct iwx_setkey_item *target)
 {
     const bool target_group = (target->k.k_flags & IEEE80211_KEY_GROUP) != 0;
+    const bool target_igtk = (target->k.k_flags & IEEE80211_KEY_IGTK) != 0;
     struct iwx_setkey_item *item, *next_item;
 
     for (item = TAILQ_FIRST(&sc->sc_setkey_q); item != NULL; item = next_item) {
         next_item = TAILQ_NEXT(item, next);
         const bool item_group = (item->k.k_flags & IEEE80211_KEY_GROUP) != 0;
+        const bool item_igtk = (item->k.k_flags & IEEE80211_KEY_IGTK) != 0;
         if (item->assoc_gen == target->assoc_gen &&
             item->is_delete == target->is_delete &&
             item_group == target_group &&
-            (!target_group || item->k.k_id == target->k.k_id)) {
+            item_igtk == target_igtk &&
+            ((!target_group && !target_igtk) || item->k.k_id == target->k.k_id)) {
             TAILQ_REMOVE(&sc->sc_setkey_q, item, next);
             explicit_bzero(item, sizeof(*item));
             ::free(item);
@@ -24209,81 +24720,100 @@ iwx_install_key_sync(struct iwx_softc *sc, const struct iwx_setkey_item *item)
     if (!state_valid())
         return ESTALE;
 
-    if (is_group)
-        new_offset = iwx_alloc_gtk_slot(sc, kid, &prev_offset);
-    else
-        new_offset = 0;
-
-    memset(&cmd, 0, sizeof(cmd));
-    cmd.common.key_flags = htole16(IWX_STA_KEY_FLG_CCM |
-                                   IWX_STA_KEY_FLG_WEP_KEY_MAP |
-                                   ((k->k_id << IWX_STA_KEY_FLG_KEYID_POS) &
-                                    IWX_STA_KEY_FLG_KEYID_MSK));
-    cmd.common.key_offset = new_offset;
-    if (is_group)
-        cmd.common.key_flags |= htole16(IWX_STA_KEY_MULTICAST);
-    // With management frame protection (WPA3, or PMF on WPA2 with -itlwmwpa3) the firmware must know
-    // the key also protects management frames, as iwlwifi marks every key of an MFP station
-    // (iwl_mvm_send_sta_key: STA_KEY_MFP when sta->mfp). Without it the firmware doesn't handle
-    // protected deauth, disassoc and robust action frames with this key.
-    if (item->ni && (item->ni->ni_flags & IEEE80211_NODE_MFP))
-        cmd.common.key_flags |= htole16(IWX_STA_KEY_MFP);
-
-    memcpy(cmd.common.key, k->k_key, MIN(sizeof(cmd.common.key), k->k_len));
-    cmd.common.sta_id = IWX_STATION_ID;
-
-    uint64_t rsc = htole64(k->k_rsc[0]);
-    memcpy(cmd.common.rx_secur_seq_cnt, &rsc, sizeof(rsc));
-    cmd.transmit_seq_cnt = htole64(k->k_tsc);
-
-    err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA_KEY, sizeof(cmd), &cmd, &status);
-    explicit_bzero(&cmd, sizeof(cmd));
-
-    /* Re-validate after sleeping FW command. */
-    if (!state_valid())
-        return ESTALE;
-
-    if (err != 0 || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
-        if (err == ETIMEDOUT || err == EWOULDBLOCK)
-            sc->sc_diag.key_timeout++;
-        else
+    if (k->k_flags & IEEE80211_KEY_IGTK) {
+        if (k->k_cipher != IEEE80211_CIPHER_BIP) {
             sc->sc_diag.key_failed++;
-        return err != 0 ? err : EIO;
-    }
-
-    sc->sc_diag.key_confirmed++;
-    if (is_group) {
-        if (prev_offset >= 1 && prev_offset < IWX_STA_KEY_MAX_DATA_KEY_NUM && prev_offset != new_offset)
-            sc->sc_fw_key_table &= ~(1U << prev_offset);
-        if (prev_offset >= 1 || ((sc->sc_fw_key_table & ~1U) != 0 && item->ni->ni_port_valid))
-            sc->sc_diag.rekey_count++;
-        for (int j = 0; j < IEEE80211_WEP_NKID; j++) {
-            if (j != kid && sc->sc_gtk_key_offsets[j] == (int8_t)new_offset)
-                sc->sc_gtk_key_offsets[j] = -1;
+            return EINVAL;
         }
-        sc->sc_fw_key_table |= (1U << new_offset);
-        sc->sc_gtk_key_offsets[kid] = (int8_t)new_offset;
-
-        if (prev_offset >= 1 && prev_offset < IWX_STA_KEY_MAX_DATA_KEY_NUM && prev_offset != new_offset) {
-            struct iwx_add_sta_key_cmd del_cmd;
-            uint32_t del_status = IWX_ADD_STA_SUCCESS;
-            memset(&del_cmd, 0, sizeof(del_cmd));
-            del_cmd.common.key_flags = htole16(IWX_STA_KEY_NOT_VALID |
-                                               IWX_STA_KEY_FLG_NO_ENC |
-                                               IWX_STA_KEY_FLG_WEP_KEY_MAP |
-                                               IWX_STA_KEY_MULTICAST |
-                                               ((k->k_id << IWX_STA_KEY_FLG_KEYID_POS) &
-                                                IWX_STA_KEY_FLG_KEYID_MSK));
-            del_cmd.common.key_offset = (uint8_t)prev_offset;
-            del_cmd.common.sta_id = IWX_STATION_ID;
-            (void)iwx_send_cmd_pdu_status(sc, IWX_ADD_STA_KEY, sizeof(del_cmd), &del_cmd, &del_status);
-            if (!state_valid())
-                return ESTALE;
+        err = iwx_set_sta_igtk(sc, IWX_MGMT_MCAST_KEY, item->ni,
+            const_cast<struct ieee80211_key *>(k), 0);
+        if (!state_valid())
+            return ESTALE;
+        if (err != 0) {
+            if (err == ETIMEDOUT || err == EWOULDBLOCK)
+                sc->sc_diag.key_timeout++;
+            else
+                sc->sc_diag.key_failed++;
+            return err;
         }
+        sc->sc_diag.key_confirmed++;
     } else {
-        if (sc->sc_fw_key_table & (1U << 0))
-            sc->sc_diag.rekey_count++;
-        sc->sc_fw_key_table |= (1U << 0);
+        if (is_group)
+            new_offset = iwx_alloc_gtk_slot(sc, kid, &prev_offset);
+        else
+            new_offset = 0;
+
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.common.key_flags = htole16(IWX_STA_KEY_FLG_CCM |
+                                       IWX_STA_KEY_FLG_WEP_KEY_MAP |
+                                       ((k->k_id << IWX_STA_KEY_FLG_KEYID_POS) &
+                                        IWX_STA_KEY_FLG_KEYID_MSK));
+        cmd.common.key_offset = new_offset;
+        if (is_group)
+            cmd.common.key_flags |= htole16(IWX_STA_KEY_MULTICAST);
+        // With management frame protection (WPA3, or PMF on WPA2 with -itlwmwpa3) the firmware must know
+        // the key also protects management frames, as iwlwifi marks every key of an MFP station
+        // (iwl_mvm_send_sta_key: STA_KEY_MFP when sta->mfp). Without it the firmware doesn't handle
+        // protected deauth, disassoc and robust action frames with this key.
+        if (item->ni && (item->ni->ni_flags & IEEE80211_NODE_MFP))
+            cmd.common.key_flags |= htole16(IWX_STA_KEY_MFP);
+
+        memcpy(cmd.common.key, k->k_key, MIN(sizeof(cmd.common.key), k->k_len));
+        cmd.common.sta_id = IWX_STATION_ID;
+
+        uint64_t rsc = htole64(k->k_rsc[0]);
+        memcpy(cmd.common.rx_secur_seq_cnt, &rsc, sizeof(rsc));
+        cmd.transmit_seq_cnt = htole64(k->k_tsc);
+
+        err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA_KEY, sizeof(cmd), &cmd, &status);
+        explicit_bzero(&cmd, sizeof(cmd));
+
+        /* Re-validate after sleeping FW command. */
+        if (!state_valid())
+            return ESTALE;
+
+        if (err != 0 || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
+            if (err == ETIMEDOUT || err == EWOULDBLOCK)
+                sc->sc_diag.key_timeout++;
+            else
+                sc->sc_diag.key_failed++;
+            return err != 0 ? err : EIO;
+        }
+
+        sc->sc_diag.key_confirmed++;
+        if (is_group) {
+            if (prev_offset >= 1 && prev_offset < IWX_STA_KEY_MAX_DATA_KEY_NUM && prev_offset != new_offset)
+                sc->sc_fw_key_table &= ~(1U << prev_offset);
+            if (prev_offset >= 1 || ((sc->sc_fw_key_table & ~1U) != 0 && item->ni->ni_port_valid))
+                sc->sc_diag.rekey_count++;
+            for (int j = 0; j < IEEE80211_WEP_NKID; j++) {
+                if (j != kid && sc->sc_gtk_key_offsets[j] == (int8_t)new_offset)
+                    sc->sc_gtk_key_offsets[j] = -1;
+            }
+            sc->sc_fw_key_table |= (1U << new_offset);
+            sc->sc_gtk_key_offsets[kid] = (int8_t)new_offset;
+
+            if (prev_offset >= 1 && prev_offset < IWX_STA_KEY_MAX_DATA_KEY_NUM && prev_offset != new_offset) {
+                struct iwx_add_sta_key_cmd del_cmd;
+                uint32_t del_status = IWX_ADD_STA_SUCCESS;
+                memset(&del_cmd, 0, sizeof(del_cmd));
+                del_cmd.common.key_flags = htole16(IWX_STA_KEY_NOT_VALID |
+                                                   IWX_STA_KEY_FLG_NO_ENC |
+                                                   IWX_STA_KEY_FLG_WEP_KEY_MAP |
+                                                   IWX_STA_KEY_MULTICAST |
+                                                   ((k->k_id << IWX_STA_KEY_FLG_KEYID_POS) &
+                                                    IWX_STA_KEY_FLG_KEYID_MSK));
+                del_cmd.common.key_offset = (uint8_t)prev_offset;
+                del_cmd.common.sta_id = IWX_STATION_ID;
+                (void)iwx_send_cmd_pdu_status(sc, IWX_ADD_STA_KEY, sizeof(del_cmd), &del_cmd, &del_status);
+                if (!state_valid())
+                    return ESTALE;
+            }
+        } else {
+            if (sc->sc_fw_key_table & (1U << 0))
+                sc->sc_diag.rekey_count++;
+            sc->sc_fw_key_table |= (1U << 0);
+        }
     }
 
     const uint16_t bit = iwx_pending_key_bit(k);
@@ -24445,8 +24975,10 @@ iwx_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
     struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
     ItlIwx *that = container_of(sc, ItlIwx, com);
     
-    if (k->k_cipher != IEEE80211_CIPHER_CCMP) {
-        /* Fallback to software crypto for other ciphers. */
+    if (k->k_cipher != IEEE80211_CIPHER_CCMP &&
+        !(k->k_cipher == IEEE80211_CIPHER_BIP &&
+          (k->k_flags & IEEE80211_KEY_IGTK))) {
+        /* Fallback to software crypto for other ciphers (WEP/TKIP). */
         return (ieee80211_set_key(ic, ni, k));
     }
 
@@ -24473,7 +25005,13 @@ iwx_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
         }
 
         const bool is_group = (kp->k_flags & IEEE80211_KEY_GROUP) != 0;
+        const bool is_igtk = (kp->k_flags & IEEE80211_KEY_IGTK) != 0;
         if (is_group && kp->k_id >= IEEE80211_WEP_NKID) {
+            s->sc_diag.key_failed++;
+            return EINVAL;
+        }
+        if (is_igtk && (kp->k_cipher != IEEE80211_CIPHER_BIP ||
+                        (kp->k_id != 4 && kp->k_id != 5))) {
             s->sc_diag.key_failed++;
             return EINVAL;
         }
@@ -24483,10 +25021,12 @@ iwx_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
             struct iwx_setkey_item *cur;
             TAILQ_FOREACH(cur, &s->sc_setkey_q, next) {
                 const bool cur_group = (cur->k.k_flags & IEEE80211_KEY_GROUP) != 0;
+                const bool cur_igtk = (cur->k.k_flags & IEEE80211_KEY_IGTK) != 0;
                 if (cur->assoc_gen == s_assoc_gen &&
                     !cur->is_delete &&
                     cur_group == is_group &&
-                    (!is_group || cur->k.k_id == kp->k_id)) {
+                    cur_igtk == is_igtk &&
+                    ((!is_group && !is_igtk) || cur->k.k_id == kp->k_id)) {
                     item = cur;
                     break;
                 }
@@ -24565,7 +25105,9 @@ iwx_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni,
     struct iwx_add_sta_key_cmd cmd;
     ItlIwx *that = container_of(sc, ItlIwx, com);
     
-    if (k->k_cipher != IEEE80211_CIPHER_CCMP) {
+    if (k->k_cipher != IEEE80211_CIPHER_CCMP &&
+        !(k->k_cipher == IEEE80211_CIPHER_BIP &&
+          (k->k_flags & IEEE80211_KEY_IGTK))) {
         /* Fallback to software crypto for other ciphers. */
         ieee80211_delete_key(ic, ni, k);
         return;
@@ -24581,6 +25123,13 @@ iwx_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni,
         ni->ni_tx_key_pending_mask &= ~iwx_pending_key_bit(k);
         if (k->k_flags & IEEE80211_KEY_GROUP)
             ni->ni_group_msg2_pending = 0;
+    }
+
+    if (k->k_flags & IEEE80211_KEY_IGTK) {
+        if ((sc->sc_flags & IWX_FLAG_STA_ACTIVE) &&
+            !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)))
+            (void)that->iwx_set_sta_igtk(sc, IWX_MGMT_MCAST_KEY, ni, k, 1);
+        return;
     }
 
     uint8_t key_offset = 0;
@@ -25518,7 +26067,8 @@ awdlBaTxSend(struct iwx_softc *sc, mbuf_t packet)
     awdlBaTxSequence = (awdlBaTxSequence + 1) & 0xfff;
     ++awdlBaTxFrames;
     ++awdlMonitorSubmitted;
-    sc->sc_tx_timer = 15;
+    if (awdlBaTxQueue >= 0 && awdlBaTxQueue < int(nitems(sc->sc_tx_timer)))
+        sc->sc_tx_timer[awdlBaTxQueue] = 15;
     IC2IFP(&sc->sc_ic)->if_timer = 1;
     mbuf_freem(packet);
     return true;
@@ -25815,7 +26365,8 @@ iwx_init_hw(struct iwx_softc *sc)
             goto err;
     }
     
-    err = iwx_power_update_device(sc);
+    err = iwx_set_pslevel(sc, 0,
+                          (ic->ic_flags & IEEE80211_F_PMGTON) ? 3 : 0, 0);
     if (err) {
         XYLog("%s: could not send power command (error %d)\n",
                DEVNAME(sc), err);
@@ -26084,10 +26635,8 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
         }
         ifp->netStat->outputPackets++;
         
-        if (ifp->if_flags & IFF_UP) {
-            sc->sc_tx_timer = 15;
+        if (ifp->if_flags & IFF_UP)
             ifp->if_timer = 1;
-        }
     }
     
     return kIOReturnSuccess;
@@ -26266,10 +26815,30 @@ iwx_stop(struct _ifnet *ifp)
         iwx_clear_reorder_buffer(sc, rxba);
     }
     
-    ifp->if_timer = sc->sc_tx_timer = 0;
+    memset(sc->sc_tx_timer, 0, sizeof(sc->sc_tx_timer));
+    ifp->if_timer = 0;
     sc->sc_flags &= ~IWX_FLAG_SHUTDOWN;
     
     splx(s);
+}
+
+void ItlIwx::
+iwx_dump_driver_status(struct iwx_softc *sc)
+{
+    int i;
+
+    XYLog("driver status:\n");
+    for (i = 0; i < int(nitems(sc->txq)); i++) {
+        struct iwx_tx_ring *ring = &sc->txq[i];
+        if (i >= IWX_MAX_QUEUES && ring->qid == IWX_INVALID_QUEUE && sc->sc_tx_timer[i] == 0)
+            continue;
+        XYLog("  tx ring %2d: qid=%-2d cur=%-3d "
+              "queued=%-3d timer=%d\n",
+              i, ring->qid, ring->cur, ring->queued, sc->sc_tx_timer[i]);
+    }
+    XYLog("  rx ring: cur=%d\n", sc->rxq.cur);
+    XYLog("  802.11 state %s\n",
+          ieee80211_state_name[sc->sc_ic.ic_state]);
 }
 
 void ItlIwx::
@@ -26277,34 +26846,29 @@ iwx_watchdog(struct _ifnet *ifp)
 {
     struct iwx_softc *sc = (struct iwx_softc *)ifp->if_softc;
     ItlIwx *that = container_of(sc, ItlIwx, com);
+    int i;
     
     ifp->if_timer = 0;
-    if (sc->sc_tx_timer > 0) {
-        if (--sc->sc_tx_timer == 0) {
-            XYLog("%s: device timeout\n", DEVNAME(sc));
+    /*
+     * We maintain a separate timer for each Tx queue because
+     * Tx aggregation queues can get "stuck" while other queues
+     * keep working. The Linux driver uses a similar workaround.
+     */
+    for (i = 0; i < int(nitems(sc->sc_tx_timer)); i++) {
+        if (sc->sc_tx_timer[i] > 0) {
+            if (--sc->sc_tx_timer[i] == 0) {
+                XYLog("%s: device timeout (queue %d)\n", DEVNAME(sc), i);
 #ifdef IWX_DEBUG
-            int i;
-
-            /* Dump driver status (TX and RX rings) while we're here. */
-            XYLog("driver status:\n");
-            for (i = 0; i < IWX_MAX_QUEUES; i++) {
-                struct iwx_tx_ring *ring = &sc->txq[i];
-                XYLog("  tx ring %2d: qid=%-2d cur=%-3d "
-                      "queued=%-3d\n",
-                      i, ring->qid, ring->cur, ring->queued);
-            }
-            XYLog("  rx ring: cur=%d\n", sc->rxq.cur);
-            XYLog("  802.11 state %s\n",
-                  ieee80211_state_name[sc->sc_ic.ic_state]);
-
-            that->iwx_nic_error(sc);
+                that->iwx_nic_error(sc);
+                that->iwx_dump_driver_status(sc);
 #endif
-            if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0)
-                { itlFwNoteRestart(4); task_add(systq, &sc->init_task); }
-            ifp->netStat->outputErrors++;
-            return;
+                if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0)
+                    { itlFwNoteRestart(4); task_add(systq, &sc->init_task); }
+                ifp->netStat->outputErrors++;
+                return;
+            }
+            ifp->if_timer = 1;
         }
-        ifp->if_timer = 1;
     }
 
     ieee80211_watchdog(ifp);
@@ -26358,8 +26922,23 @@ int ItlIwx::
 iwx_ioctl(struct _ifnet *ifp, u_long cmd, caddr_t data)
 {
     struct iwx_softc *sc = (struct iwx_softc *)ifp->if_softc;
+    struct ieee80211com *ic = &sc->sc_ic;
     int s, err = 0, generation = sc->sc_generation;
     ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (that->getMainWorkLoop() && !that->getMainWorkLoop()->inGate() &&
+        that->getMainCommandGate()) {
+        int gateErr = 0;
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *arg2, void *arg3) -> IOReturn {
+                struct _ifnet *ifp0 = (struct _ifnet *)arg0;
+                u_long cmd0 = (u_long)(uintptr_t)arg1;
+                caddr_t data0 = (caddr_t)arg2;
+                int *out = (int *)arg3;
+                *out = iwx_ioctl(ifp0, cmd0, data0);
+                return kIOReturnSuccess;
+            }, ifp, (void *)(uintptr_t)cmd, data, &gateErr);
+        return gateErr;
+    }
     
     /*
      * Prevent processes from entering this function while another
@@ -26386,6 +26965,21 @@ iwx_ioctl(struct _ifnet *ifp, u_long cmd, caddr_t data)
             } else {
                 if (ifp->if_flags & IFF_RUNNING)
                     that->iwx_stop(ifp);
+            }
+            break;
+
+        case SIOCS80211POWER:
+            err = ieee80211_ioctl(ifp, cmd, data);
+            if (err != ENETRESET)
+                break;
+            if (ic->ic_state == IEEE80211_S_RUN) {
+                if (ic->ic_flags & IEEE80211_F_PMGTON)
+                    err = that->iwx_set_pslevel(sc, 0, 3, 0);
+                else    /* back to CAM */
+                    err = that->iwx_set_pslevel(sc, 0, 0, 0);
+            } else {
+                /* Defer until transition to IEEE80211_S_RUN. */
+                err = 0;
             }
             break;
             
@@ -26917,6 +27511,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 break;
                 
             case IWX_MISSED_BEACONS_NOTIFICATION:
+            case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_MISSED_BEACONS_NOTIF):
                 iwx_rx_bmiss(sc, pkt, data);
                 break;
                 
@@ -27031,6 +27626,9 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_MAC_PM_POWER_TABLE:
             case IWX_TIME_QUOTA_CMD:
             case IWX_REMOVE_STA:
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP,
+                             IWX_SCD_QUEUE_CONFIG_CMD):
+            case IWX_MGMT_MCAST_KEY:
             case IWX_TXPATH_FLUSH:
             case IWX_BT_CONFIG:
             case IWX_MCC_UPDATE_CMD:
@@ -27253,6 +27851,59 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                     iwx_rs_update(sc, notif);
                 break;
             }
+
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP,
+                             IWX_THERMAL_DUAL_CHAIN_REQUEST):
+                DPRINTF(("%s: thermal dual-chain request received\n",
+                         DEVNAME(sc)));
+                break;
+
+            /* undocumented notification from iwx-ty-a0-gf-a0-77 image */
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, 0xf8):
+                break;
+
+            /* undocumented notification from iwx-bz-b0-gf-a0-92 image */
+            case IWX_WIDE_ID(IWX_SYSTEM_GROUP, 0xfc):
+                break;
+
+            case IWX_PSM_UAPSD_AP_MISBEHAVING_NOTIFICATION: {
+                struct ieee80211com *ic = &sc->sc_ic;
+                struct ieee80211_node *ni = ic->ic_bss;
+                struct iwx_uapsd_misbehaving_ap_notif *notif;
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_uapsd_misbehaving_ap_notif))
+                    break;
+                SYNC_RESP_STRUCT(notif, pkt, struct iwx_uapsd_misbehaving_ap_notif *);
+#ifdef IEEE80211_NODE_UAPSD
+                if (ni == NULL || (ni->ni_flags & IEEE80211_NODE_UAPSD) == 0)
+                    break;
+                if (ifp->if_flags & IFF_DEBUG)
+                    XYLog("%s: firmware reported uAPSD misbehaving AP on sta %u, disabling uAPSD\n",
+                          DEVNAME(sc), le32toh(notif->sta_id));
+                ni->ni_flags &= ~IEEE80211_NODE_UAPSD;
+                ni->ni_uapsd_ac = 0;
+                ni->ni_uapsd_maxsp = 0;
+                if (ic->ic_flags & IEEE80211_F_PMGTON)
+                    (void)iwx_set_pslevel(sc, 0, 3, 1);
+#else
+                if (ni != NULL && (ifp->if_flags & IFF_DEBUG))
+                    XYLog("%s: firmware reported uAPSD misbehaving AP on sta %u\n",
+                          DEVNAME(sc), le32toh(notif->sta_id));
+#endif
+                break;
+            }
+
+            case IWX_WIDE_ID(IWX_MAC_CONF_GROUP,
+                             IWX_CHANNEL_SWITCH_START_NOTIF): {
+                if (sc->sc_ic.ic_opmode != IEEE80211_M_STA ||
+                    sc->sc_ic.ic_state != IEEE80211_S_RUN)
+                    break;
+                if (ifp->if_flags & IFF_DEBUG)
+                    XYLog("%s: firmware channel switch notification 0x%x\n",
+                          DEVNAME(sc), code);
+                if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0)
+                    task_add(systq, &sc->init_task);
+                break;
+            }
                 
             case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_SESSION_PROTECTION_NOTIF): {
                 struct iwx_session_prot_notif *notif;
@@ -27359,54 +28010,9 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 break;
             }
             
-            case IWX_WIDE_ID(IWX_LEGACY_GROUP, IWX_BAR_FRAME_RELEASE): {
-                struct iwx_bar_frame_release *release;
-                if (!IWX_NOTIF_FITS(pkt, struct iwx_bar_frame_release))     // before any field is read
-                    break;
-                SYNC_RESP_STRUCT(release, pkt, struct iwx_bar_frame_release *);
-                unsigned int baid = le32_get_bits(release->ba_info,
-                                  IWX_BAR_FRAME_RELEASE_BAID_MASK);
-                unsigned int nssn = le32_get_bits(release->ba_info,
-                                  IWX_BAR_FRAME_RELEASE_NSSN_MASK);
-                unsigned int sta_id = le32_get_bits(release->sta_tid,
-                                    IWX_BAR_FRAME_RELEASE_STA_MASK);
-                unsigned int tid = le32_get_bits(release->sta_tid,
-                                 IWX_BAR_FRAME_RELEASE_TID_MASK);
-                struct iwx_rxba_data *baid_data;
-                
-                if (iwx_rx_packet_payload_len(pkt) < sizeof(*release))
-                    break;
-                
-                if (baid == IWX_RX_REORDER_DATA_INVALID_BAID || baid >= IWX_MAX_BAID)
-                    break;
-                
-                baid_data = &sc->sc_rxba_data[baid];
-                
-                if (!baid_data) {
-                    DPRINTFN(1, ("Got valid BAID %d but not allocated, invalid BAR release!\n",
-                     baid));
-                    break;
-                }
-                
-                if (sta_id == kAwdlBaStationId)
-                    ++awdlBaBarReleases;
-                // a cleared or never used entry has no buffer to release (and buf_size 0 would divide by zero).
-                if (!baid_data->reorder_buf.buf_size || baid_data->reorder_buf.removed ||
-                    baid_data->baid != baid) {
-                    ++awdlRxBaReleaseStale;
-                    break;
-                }
-                if (tid != baid_data->tid || sta_id != baid_data->sta_id) {
-                    DPRINTFN(1, ("baid 0x%x is mapped to sta:%d tid:%d, but BAR release received for sta:%d tid:%d\n",
-                                 baid, baid_data->sta_id, baid_data->tid, sta_id,
-                                 tid));
-                    break;
-                }
-                
-                iwx_release_frames(sc, sc->sc_ic.ic_bss, baid_data, &baid_data->reorder_buf, nssn, ml);
-                
+            case IWX_WIDE_ID(IWX_LEGACY_GROUP, IWX_BAR_FRAME_RELEASE):
+                iwx_rx_bar_frame_release(sc, pkt, ml);
                 break;
-            }
                 
             default:
                 handled = 0;
@@ -27657,6 +28263,15 @@ iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
     if (inta_fh & IWX_MSIX_FH_INT_CAUSES_D2S_CH0_NUM) {
         sc->sc_fw_chunk_done = 1;
         that->wakeupOn(&sc->sc_fw);
+    }
+
+    if (inta_hw & IWX_MSIX_HW_INT_CAUSES_REG_TOP_FATAL_ERR) {
+        XYLog("%s: fatal hardware error\n", DEVNAME(sc));
+        if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0) {
+            itlFwNoteRestart(13);
+            task_add(systq, &sc->init_task);
+        }
+        return 1;
     }
     
     if ((inta_fh & IWX_MSIX_FH_INT_CAUSES_FH_ERR) ||
@@ -28937,7 +29552,6 @@ iwx_preinit(struct iwx_softc *sc)
     struct ieee80211com *ic = &sc->sc_ic;
     struct _ifnet *ifp = IC2IFP(ic);
     int err, generation = sc->sc_generation;
-    static int attached;
     
     err = iwx_prepare_card_hw(sc);
     if (err) {
@@ -28945,7 +29559,7 @@ iwx_preinit(struct iwx_softc *sc)
         return err;
     }
     
-    if (attached) {
+    if (sc->attached) {
         /* Update MAC in case the upper layers changed it. */
         IEEE80211_ADDR_COPY(sc->sc_ic.ic_myaddr,
                             ((struct arpcom *)ifp)->ac_enaddr);
@@ -28966,7 +29580,7 @@ iwx_preinit(struct iwx_softc *sc)
         return err;
     
     /* Print version info and MAC address on first successful fw load. */
-    attached = 1;
+    sc->attached = 1;
     XYLog("%s: hw rev 0x%x, fw ver %s, address %s\n",
           DEVNAME(sc), sc->sc_hw_rev & IWX_CSR_HW_REV_TYPE_MSK,
           sc->sc_fwver, ether_sprintf(sc->sc_nvm.hw_addr));
@@ -29598,6 +30212,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     
     /* Set device capabilities. */
     ic->ic_caps =
+    IEEE80211_C_PMGT |       /* power management */
     IEEE80211_C_WEP |        /* WEP */
     IEEE80211_C_RSN |        /* WPA/RSN */
     IEEE80211_C_SCANALL |    /* device scans all channels at once */
@@ -29605,6 +30220,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     IEEE80211_C_MONITOR |    /* monitor mode supported */
     IEEE80211_C_SHSLOT |    /* short slot time supported */
     IEEE80211_C_SHPREAMBLE;    /* short preamble supported */
+    ic->ic_flags |= IEEE80211_F_PMGTON;
     /*
      * Management frame protection is needed for SAE; the software BIP
      * implementation is used because this driver only offloads CCMP.
@@ -29830,6 +30446,7 @@ iwx_resume(struct iwx_softc *sc)
                        PCI_COMMAND_STATUS_REG, reg);
     }
 
+    iwx_disable_interrupts(sc);
     iwx_enable_rfkill_int(sc);
     iwx_check_rfkill(sc);
 
@@ -29855,7 +30472,8 @@ iwx_activate(struct iwx_softc *sc, int act)
             break;
         case DVACT_WAKEUP:
             /* Hardware should be up at this point. */
-            if (iwx_set_hw_ready(sc))
+            if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP &&
+                iwx_set_hw_ready(sc))
                 { itlFwNoteRestart(12); task_add(systq, &sc->init_task); }
             break;
     }

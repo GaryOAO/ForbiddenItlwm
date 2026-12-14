@@ -362,6 +362,7 @@ struct iwx_tx_ring {
 	int			queued;
 	int			cur;
 	int			tail;
+	int			tid;
 };
 
 #define IWX_RX_MQ_RING_COUNT	512
@@ -436,6 +437,7 @@ struct iwx_phy_ctxt {
 	uint16_t color;
 	uint32_t ref;
 	struct ieee80211_channel *channel;
+	uint8_t chw;
 };
 
 struct iwx_bf_data {
@@ -754,6 +756,7 @@ struct iwx_softc {
 
 	int sc_intmask;
 	int sc_flags;
+	int attached;
 
 	uint32_t sc_fh_init_mask;
 	uint32_t sc_hw_init_mask;
@@ -775,7 +778,7 @@ struct iwx_softc {
 	struct iwx_nvm_data sc_nvm;
 	struct iwx_bf_data sc_bf;
 
-	int sc_tx_timer;
+	int sc_tx_timer[IWX_MAX_TVQM_QUEUES];
 	int sc_rx_ba_sessions;
 
 	int sc_scan_last_antenna;
