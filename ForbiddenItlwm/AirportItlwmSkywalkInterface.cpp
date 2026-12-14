@@ -324,6 +324,7 @@ void AirportItlwmSkywalkInterface::setGTK(const u_int8_t *gtk, size_t key_len, u
             ni->ni_assoc_fail = 0;
             if (ic->ic_opmode == IEEE80211_M_STA)
                 ic->ic_rsngroupcipher = ni->ni_rsngroupcipher;
+            startDhcpGraceWindow();
 #ifdef AIRPORT_WCL
             if (!was_valid || gtk_updated)
                 notifyWCLPortAuthorized(was_valid);
@@ -1069,18 +1070,27 @@ bool AirportItlwmSkywalkInterface::inDhcpGraceWindow()
 
 void AirportItlwmSkywalkInterface::startDhcpGraceWindow()
 {
-    if (dhcpGraceDisabled() || !instance || !fHalService)
+    if (!instance || !fHalService)
         return;
-    if (instance->hasConfiguredIpv4()) {
-        clearDhcpGraceWindow();
+    struct ieee80211com *ic = fHalService->get80211Controller();
+    if (!ic)
         return;
-    }
-    if (!dhcpGraceActive) {
-        dhcpGraceStartNs = skywalkUptimeNs();
-        dhcpGraceActive = true;
-        fHalService->setDhcpGraceActive(true);
+    const bool authorized = !(ic->ic_flags & IEEE80211_F_RSNON) ||
+                            (ic->ic_bss != nullptr && ic->ic_bss->ni_port_valid);
+    if (!authorized || ic->ic_state != IEEE80211_S_RUN ||
+        dhcpGraceDisabled() || instance->hasConfiguredIpv4()) {
+        if (dhcpGraceActive) {
+            dhcpGraceActive = false;
+            dhcpGraceStartNs = 0;
+            fHalService->setDhcpGraceActive(false);
+        }
         applyPowerSaveState();
+        return;
     }
+    dhcpGraceStartNs = skywalkUptimeNs();
+    dhcpGraceActive = true;
+    fHalService->setDhcpGraceActive(true);
+    applyPowerSaveState();
 }
 
 void AirportItlwmSkywalkInterface::clearDhcpGraceWindow()
@@ -1116,9 +1126,8 @@ void AirportItlwmSkywalkInterface::applyBluetoothCoexState()
 {
     if (!fHalService)
         return;
-    const uint32_t legacyMode = instance ? instance->btcMode : 0;
-    const bool btActive = !btCoexDisabled() && (btProfileActive || legacyMode != 0);
-    fHalService->setBluetoothCoexActive(btActive, btProfileWord ? btProfileWord : legacyMode);
+    const bool btActive = !btCoexDisabled() && btProfileActive;
+    fHalService->setBluetoothCoexActive(btActive, btProfileWord);
 }
 
 IOReturn AirportItlwmSkywalkInterface::applyPowersaveGated(OSObject *, void *arg0, void *arg1, void *, void *)

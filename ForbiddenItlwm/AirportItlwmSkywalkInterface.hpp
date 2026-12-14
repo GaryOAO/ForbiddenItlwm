@@ -10,8 +10,8 @@
 #define AirportItlwmSkywalkInterface_hpp
 
 #include <ItlScanCursor.hpp>
-#ifdef AIRPORT_WCL
 #include "WCL/WCL.hpp"
+#ifdef AIRPORT_WCL
 
 // ItlwmWCLTrace: the last 64 WCL interactions, for joins that fail between WCL and the driver.
 // kind: '>' message to WCL (id = message, a = first payload word), '<' WCL command (id = command,

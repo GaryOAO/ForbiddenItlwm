@@ -1519,6 +1519,7 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
         case IEEE80211_EVT_PORT_AUTHORIZED: {
             const bool rekey = data ? *static_cast<const bool *>(data) : false;
             notifyWCLPortAuthorized(rekey);
+            startDhcpGraceWindow();
             break;
         }
         case IEEE80211_EVT_STA_DEAUTH: {

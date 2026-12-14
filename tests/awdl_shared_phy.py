@@ -836,7 +836,7 @@ public:
     void awdlCoexRetarget(iwx_softc *);
     int awdlCoexListener(iwx_softc *, bool);
     void awdlCoexScheduleStart(iwx_softc *);
-    static bool awdlCoexDemandAllowed() { return true; }
+    static bool awdlCoexDemandAllowed(const iwx_softc *) { return true; }
     int iwx_set_pslevel(iwx_softc *, int, int, int) { return 0; }
     int iwx_effective_pslevel(iwx_softc *) { return 0; }
     static void iwx_port_auth_task(void *);

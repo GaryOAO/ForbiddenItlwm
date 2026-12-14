@@ -13,6 +13,8 @@ iwx_src = (root / "itlwm/hal_iwx/ItlIwx.cpp").read_text()
 iwx_reg = (root / "itlwm/hal_iwx/if_iwxreg.h").read_text()
 iwm_pwr = (root / "itlwm/hal_iwm/power.cpp").read_text()
 iwn_src = (root / "itlwm/hal_iwn/ItlIwn.cpp").read_text()
+sky_src = (root / "ForbiddenItlwm/AirportItlwmSkywalkInterface.cpp").read_text()
+wcl_src = (root / "ForbiddenItlwm/WCL/WCL.cpp").read_text()
 
 
 def extract_fn(text: str, signature: str) -> str:
@@ -44,6 +46,7 @@ iwm_fns = "\n\n".join([
     extract_fn(iwm_pwr, "static bool\niwm_ps_allowed("),
     extract_fn(iwm_pwr, "void ItlIwm::\niwm_power_build_cmd("),
     extract_fn(iwm_pwr, "int ItlIwm::\niwm_power_update_device("),
+    extract_fn(iwm_pwr, "void ItlIwm::\niwm_power_task("),
     extract_fn(iwm_pwr, "IOReturn ItlIwm::\nsetPowerSaveMode("),
     extract_fn(iwm_pwr, "void ItlIwm::\nsetDhcpGraceActive("),
 ])
@@ -54,6 +57,18 @@ iwn_fns = "\n\n".join([
     extract_fn(iwn_src, "IOReturn ItlIwn::\nsetPowerSaveMode("),
     extract_fn(iwn_src, "void ItlIwn::\nsetDhcpGraceActive("),
 ])
+
+sky_fns = "\n\n".join([
+    extract_fn(sky_src, "bool AirportItlwmSkywalkInterface::refreshDhcpGraceWindow()"),
+    extract_fn(sky_src, "bool AirportItlwmSkywalkInterface::inDhcpGraceWindow()"),
+    extract_fn(sky_src, "void AirportItlwmSkywalkInterface::startDhcpGraceWindow()"),
+    extract_fn(sky_src, "void AirportItlwmSkywalkInterface::clearDhcpGraceWindow()"),
+])
+
+# Verify P1-5 / P2-1 call sites in setGTK and WCL EVT_PORT_AUTHORIZED
+assert "ni_port_valid = 1;" in sky_src and "startDhcpGraceWindow();" in extract_fn(sky_src, "void AirportItlwmSkywalkInterface::setGTK(")
+port_auth_block = wcl_src[wcl_src.index("case IEEE80211_EVT_PORT_AUTHORIZED:"):wcl_src.index("case IEEE80211_EVT_STA_DEAUTH:")]
+assert "startDhcpGraceWindow();" in port_auth_block
 
 program = r"""
 #include <cassert>
@@ -434,13 +449,26 @@ static void runIwxTests() {
             drv.wl.in_gate = false; // test cross-thread gate dispatch
             assert(drv.setPowerSaveMode(false) == kIOReturnSuccess);
             assert(drv.cmds.size() == 2);
+            assert(drv.cmds[0].flags == IWX_CMD_ASYNC);
+            assert(drv.cmds[1].flags == IWX_CMD_ASYNC);
+            assert((sc->sc_ic.ic_flags & IEEE80211_F_PMGTON) == 0);
             assert(((const iwx_device_power_cmd *)drv.cmds[0].payload.data())->flags == 0);
             assert(((const iwx_mac_power_cmd *)drv.cmds[1].payload.data())->flags == 0);
 
             drv.cmds.clear();
             assert(drv.setPowerSaveMode(true) == kIOReturnSuccess);
             assert(drv.cmds.size() == 2);
+            assert(drv.cmds[0].flags == IWX_CMD_ASYNC);
+            assert(drv.cmds[1].flags == IWX_CMD_ASYNC);
+            assert((sc->sc_ic.ic_flags & IEEE80211_F_PMGTON) != 0);
             assert(((const iwx_device_power_cmd *)drv.cmds[0].payload.data())->flags == 1);
+
+            // P1-1 / P1-2: unchanged bool still re-applies when RUN && MAC_ACTIVE && ic_bss != NULL
+            drv.cmds.clear();
+            assert(drv.setPowerSaveMode(true) == kIOReturnSuccess);
+            assert(drv.cmds.size() == 2);
+            assert(drv.cmds[0].flags == IWX_CMD_ASYNC);
+            assert(drv.cmds[1].flags == IWX_CMD_ASYNC);
         }
     }
 }
@@ -479,6 +507,7 @@ struct iwm_node {
 struct iwm_softc {
     ieee80211com sc_ic;
     int sc_flags = IWM_FLAG_MAC_ACTIVE;
+    int power_task = 0;
     bool sc_ps_requested = true;
     bool sc_dhcp_grace_active = false;
     bool sc_bt_coex_active = false;
@@ -492,10 +521,16 @@ public:
     IOCommandGate gate;
     iwm_softc com;
     bool dmaDetaching = false;
+    int added_power_tasks = 0;
     std::vector<SentCmd> cmds;
     ItlIwm() { gate.wl = &wl; }
+    bool isShutDown() const { return false; }
     IOWorkLoop *getMainWorkLoop() { return &wl; }
     IOCommandGate *getMainCommandGate() { return &gate; }
+    void iwm_add_task(iwm_softc *, taskq *, int *t) {
+        if (t == &com.power_task)
+            ++added_power_tasks;
+    }
     int iwm_send_cmd_pdu(iwm_softc *, uint32_t id, uint32_t, uint16_t len, const void *data) {
         cmds.push_back({id, std::vector<uint8_t>((const uint8_t *)data, (const uint8_t *)data + len)});
         return 0;
@@ -507,6 +542,7 @@ public:
     }
     void iwm_power_build_cmd(iwm_softc *, iwm_node *, iwm_mac_power_cmd *);
     int iwm_power_update_device(iwm_softc *);
+    static void iwm_power_task(void *);
     IOReturn setPowerSaveMode(bool enabled);
     void setDhcpGraceActive(bool active);
 };
@@ -529,11 +565,15 @@ static void runIwmTests() {
     assert(drv.iwm_power_update_device(sc) == 0);
     assert(((const iwm_device_power_cmd *)drv.cmds.back().payload.data())->flags == 0);
 
-    // Authorized + DHCP grace -> still CAM until grace ends
+    // P1-3: Authorized + DHCP grace -> setDhcpGraceActive queues power_task, does not synchronously send cmd
     drv.cmds.clear();
+    drv.added_power_tasks = 0;
     bss.in_ni.ni_port_valid = 1;
     sc->sc_dhcp_grace_active = true;
     drv.setDhcpGraceActive(false);
+    assert(drv.added_power_tasks == 1);
+    assert(drv.cmds.empty());
+    ItlIwm::iwm_power_task(sc);
     assert(drv.cmds.size() == 2);
     assert(((const iwm_device_power_cmd *)drv.cmds[0].payload.data())->flags == IWM_DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK);
     auto *pm = (const iwm_mac_power_cmd *)drv.cmds[1].payload.data();
@@ -541,13 +581,26 @@ static void runIwmTests() {
     assert(pm->rx_data_timeout == 50U * 1024U);
     assert(pm->tx_data_timeout == 100U * 1024U);
 
-    // setPowerSaveMode(false/true)
+    // P1-3: setPowerSaveMode(false/true) schedules power_task without direct workloop firmware cmd
     drv.cmds.clear();
+    drv.added_power_tasks = 0;
     assert(drv.setPowerSaveMode(false) == kIOReturnSuccess);
+    assert(drv.added_power_tasks == 1);
+    assert(drv.cmds.empty());
+    drv.wl.in_gate = false; // also verify off-gate iwm_power_task marshals into command gate
+    ItlIwm::iwm_power_task(sc);
+    drv.wl.in_gate = true;
+    assert(drv.cmds.size() == 2);
     assert(((const iwm_device_power_cmd *)drv.cmds[0].payload.data())->flags == 0);
     assert(((const iwm_mac_power_cmd *)drv.cmds[1].payload.data())->flags == 0);
+
     drv.cmds.clear();
+    drv.added_power_tasks = 0;
     assert(drv.setPowerSaveMode(true) == kIOReturnSuccess);
+    assert(drv.added_power_tasks == 1);
+    assert(drv.cmds.empty());
+    ItlIwm::iwm_power_task(sc);
+    assert(drv.cmds.size() == 2);
     assert(((const iwm_device_power_cmd *)drv.cmds[0].payload.data())->flags == IWM_DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK);
 }
 } // namespace HalIwmTest
@@ -602,6 +655,7 @@ public:
     bool psBootOff = false;
     std::vector<SentCmd> cmds;
     ItlIwn() { gate.wl = &wl; }
+    bool isShutDown() const { return false; }
     IOWorkLoop *getMainWorkLoop() { return &wl; }
     IOCommandGate *getMainCommandGate() { return &gate; }
     int iwn_cmd(iwn_softc *, int code, const void *buf, int size, int async) {
@@ -639,10 +693,90 @@ static void runIwnTests() {
 }
 } // namespace HalIwnTest
 
+// ================= SKYWALK DHCP GRACE / PORT AUTH =================
+namespace SkywalkDhcpTest {
+static constexpr uint64_t kDhcpGraceWindowNs = 7000000000ULL;
+static uint64_t g_uptime_ns = 1000000000ULL;
+static uint64_t skywalkUptimeNs() { return g_uptime_ns; }
+static bool g_dhcp_grace_disabled = false;
+static bool dhcpGraceDisabled() { return g_dhcp_grace_disabled; }
+
+struct MockInstance {
+    bool ipv4 = false;
+    bool hasConfiguredIpv4() const { return ipv4; }
+};
+struct MockHalService {
+    ieee80211com ic{};
+    std::vector<bool> grace_calls;
+    ieee80211com *get80211Controller() { return &ic; }
+    void setDhcpGraceActive(bool active) { grace_calls.push_back(active); }
+};
+class AirportItlwmSkywalkInterface {
+public:
+    MockInstance *instance = nullptr;
+    MockHalService *fHalService = nullptr;
+    bool dhcpGraceActive = false;
+    uint64_t dhcpGraceStartNs = 0;
+    int apply_ps_calls = 0;
+    void applyPowerSaveState() { ++apply_ps_calls; }
+    bool refreshDhcpGraceWindow();
+    bool inDhcpGraceWindow();
+    void startDhcpGraceWindow();
+    void clearDhcpGraceWindow();
+};
+""" + "\n" + sky_fns + r"""
+static void runSkywalkDhcpTests() {
+    MockInstance inst;
+    MockHalService hal;
+    ieee80211_node bss{};
+    hal.ic.ic_state = IEEE80211_S_RUN;
+    hal.ic.ic_flags = IEEE80211_F_RSNON;
+    hal.ic.ic_bss = &bss;
+
+    AirportItlwmSkywalkInterface iface;
+    iface.instance = &inst;
+    iface.fHalService = &hal;
+
+    // P1-5 / P2-1: 802.1X pre-ni_port_valid link-up MUST NOT start DHCP grace
+    g_uptime_ns = 10000000000ULL;
+    iface.startDhcpGraceWindow();
+    assert(!iface.dhcpGraceActive);
+    assert(iface.dhcpGraceStartNs == 0);
+    assert(hal.grace_calls.empty());
+    assert(iface.apply_ps_calls == 1);
+
+    // Once ni_port_valid == 1 (setGTK / EVT_PORT_AUTHORIZED), startDhcpGraceWindow starts 7 s window & applies PS
+    bss.ni_port_valid = 1;
+    g_uptime_ns = 20000000000ULL;
+    iface.startDhcpGraceWindow();
+    assert(iface.dhcpGraceActive);
+    assert(iface.dhcpGraceStartNs == 20000000000ULL);
+    assert(hal.grace_calls.size() == 1 && hal.grace_calls.back() == true);
+    assert(iface.apply_ps_calls == 2);
+
+    // Rekey / EVT_PORT_AUTHORIZED restarts the 7 s grace window
+    g_uptime_ns = 25000000000ULL;
+    iface.startDhcpGraceWindow();
+    assert(iface.dhcpGraceActive);
+    assert(iface.dhcpGraceStartNs == 25000000000ULL);
+    assert(hal.grace_calls.size() == 2 && hal.grace_calls.back() == true);
+    assert(iface.apply_ps_calls == 3);
+
+    // Still active at +6s, expires at +7s and applies PS
+    g_uptime_ns = 31000000000ULL;
+    assert(iface.inDhcpGraceWindow());
+    g_uptime_ns = 32000000000ULL;
+    assert(!iface.inDhcpGraceWindow());
+    assert(hal.grace_calls.back() == false);
+    assert(iface.apply_ps_calls == 4);
+}
+} // namespace SkywalkDhcpTest
+
 int main() {
     HalIwxTest::runIwxTests();
     HalIwmTest::runIwmTests();
     HalIwnTest::runIwnTests();
+    SkywalkDhcpTest::runSkywalkDhcpTests();
     std::puts("iwx_stage_a_ps_dhcp: passed (ASan/UBSan)");
     return 0;
 }

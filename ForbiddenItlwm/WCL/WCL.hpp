@@ -372,16 +372,15 @@ struct ScanTiming {
     uint32_t suspendTU;
 };
 
-// Off-channel timing for scans while associated, after Linux iwlwifi's scan
-// types: a 120 TU visit fits a whole passive dwell (110 TU), followed by 120 TU
-// back on the home channel. Passive dwells are split into short fragments
-// (44 TU out, 95 TU home) only when the caller asks for a short away time,
-// i.e. low latency. Splitting by default made each passive channel cost
-// ~0.8 s and full scans ~20 s. A 30 TU home time on quiet links (Linux's
-// lighter setting) coincided with firmware resets on AX210, so it is not used.
-// maxOutOverrideTU (boot flag itlwm_scanout=120..480) lengthens each visit so
-// several passive dwells fit before returning home; the 120 TU home time stays.
-// For Macs whose Wi-Fi carries little traffic. 0 keeps the 120 TU default.
+// Off-channel timing for scans while associated. When fragmentation is supported
+// and not disabled (disableFragScan / -itlwmnoscandefrag), associated scans enable
+// fragmentation by default (44..60 TU off-channel, 110 TU home window; clamped to
+// 44 TU off-channel / 120 TU home window when btCoex2GActive is true) unless
+// maxOutOverrideTU > 120 (boot flag itlwm_scanout=120..480), which selects
+// unfragmented batches of maxOutOverrideTU with a 120 TU home window. A 30 TU
+// home window coincided with firmware resets on AX210, so suspendTU stays >= 110 TU.
+// When fragmentation is unsupported or disableFragScan is set, awayMilliseconds is
+// ignored and unfragmented {btCoex2GActive ? 60 : 120, false, 120} is returned.
 #ifdef KERNEL
 extern bool itlDisableFragScan;
 #endif

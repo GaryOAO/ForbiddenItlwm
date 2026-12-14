@@ -252,7 +252,8 @@ iwm_power_task(void *arg)
             }, arg);
         return;
     }
-    if (that->dmaDetaching ||
+    if (that->isShutDown() ||
+        that->dmaDetaching ||
         (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR)) ||
         !(sc->sc_flags & IWM_FLAG_MAC_ACTIVE) ||
         sc->sc_ic.ic_state != IEEE80211_S_RUN ||
@@ -272,13 +273,13 @@ setPowerSaveMode(bool enabled)
             }, this, reinterpret_cast<void *>(static_cast<uintptr_t>(enabled ? 1 : 0)));
     }
     com.sc_ps_requested = enabled;
-    if (!dmaDetaching &&
+    if (!isShutDown() &&
+        !dmaDetaching &&
         !(com.sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR)) &&
         (com.sc_flags & IWM_FLAG_MAC_ACTIVE) &&
         com.sc_ic.ic_state == IEEE80211_S_RUN &&
         com.sc_ic.ic_bss != NULL) {
-        iwm_power_update_device(&com);
-        iwm_power_mac_update_mode(&com, (struct iwm_node *)com.sc_ic.ic_bss);
+        iwm_add_task(&com, systq, &com.power_task);
     }
     return kIOReturnSuccess;
 }
@@ -294,16 +295,14 @@ setDhcpGraceActive(bool active)
             }, this, reinterpret_cast<void *>(static_cast<uintptr_t>(active ? 1 : 0)));
         return;
     }
-    if (com.sc_dhcp_grace_active == active)
-        return;
     com.sc_dhcp_grace_active = active;
-    if (!dmaDetaching &&
+    if (!isShutDown() &&
+        !dmaDetaching &&
         !(com.sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR)) &&
         (com.sc_flags & IWM_FLAG_MAC_ACTIVE) &&
         com.sc_ic.ic_state == IEEE80211_S_RUN &&
         com.sc_ic.ic_bss != NULL) {
-        iwm_power_update_device(&com);
-        iwm_power_mac_update_mode(&com, (struct iwm_node *)com.sc_ic.ic_bss);
+        iwm_add_task(&com, systq, &com.power_task);
     }
 }
 

@@ -584,11 +584,6 @@ setBTCOEX_MODE(OSObject *object, struct apple80211_btc_mode_data *data)
         return kIOReturnError;
     XYLog("%s mode: %d\n", __FUNCTION__, data->btc_mode);
     btcMode = data->btc_mode;
-    if (fHalService) {
-        int dummy = 0;
-        const bool disabled = PE_parse_boot_argn("-itlwmbtcoexoff", &dummy, sizeof(dummy));
-        fHalService->setBluetoothCoexActive(!disabled && btcMode != 0, uint32_t(btcMode));
-    }
     return kIOReturnSuccess;
 }
 

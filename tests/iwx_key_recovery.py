@@ -671,7 +671,7 @@ public:
     int iwx_deauth(struct iwx_softc *);
     int iwx_set_pslevel(struct iwx_softc *, int, int, int) { return 0; }
     int iwx_effective_pslevel(struct iwx_softc *) { return 0; }
-    static bool awdlCoexDemandAllowed() { return true; }
+    static bool awdlCoexDemandAllowed(const struct iwx_softc *) { return true; }
     void awdlCoexScheduleStart(struct iwx_softc *) { ++g_awdl_start_calls; }
     void iwx_try_promote_port_on_run(struct iwx_softc *) {}
     static void iwx_newstate_task(void *);
@@ -762,6 +762,7 @@ public:
     explicit AirportItlwmSkywalkInterface(HalService *h) : fHalService(h) {}
     void setPTK(const u_int8_t *key, size_t key_len);
     void setGTK(const u_int8_t *gtk, size_t key_len, u_int8_t kid, u_int8_t *rsc);
+    void startDhcpGraceWindow() {}
 #ifdef AIRPORT_WCL
     void notifyWCLPortAuthorized(bool) {}
 #endif

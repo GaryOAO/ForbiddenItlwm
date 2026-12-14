@@ -121,11 +121,9 @@
 
 #include "ItlIwm.hpp"
 #include "rs.h"
-#ifdef AIRPORT_WCL
 #include "../../ForbiddenItlwm/WCL/WCL.hpp"
 // Away cap for full scans while associated, from itlwm_scanout (0 = default 120 TU); defined in ItlIwx.cpp.
 extern uint32_t itlScanMaxOutTU;
-#endif
 
 static bool
 iwm_scan_bt_coex_2g(struct iwm_softc *sc)
@@ -415,10 +413,13 @@ iwm_lmac_scan(struct iwm_softc *sc, int bgscan)
     size_t req_len;
     int err, async = bgscan;
 #ifdef AIRPORT_WCL
-    const auto timing = AirportWCL::scanTiming(ic->ic_wcl_scan_away_time_ms, bgscan,
+    const uint32_t awayMs = ic->ic_wcl_scan_away_time_ms;
+#else
+    const uint32_t awayMs = 0;
+#endif
+    const auto timing = AirportWCL::scanTiming(awayMs, bgscan,
         isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_FRAGMENTED_SCAN), itlScanMaxOutTU,
         iwm_scan_bt_coex_2g(sc));
-#endif
     
     req_len = sizeof(struct iwm_scan_req_lmac) +
     (sizeof(struct iwm_scan_channel_cfg_lmac) *
@@ -439,17 +440,8 @@ iwm_lmac_scan(struct iwm_softc *sc, int bgscan)
     req->passive_dwell = 110;
     req->fragmented_dwell = 44;
     req->extended_dwell = 90;
-    if (bgscan) {
-        req->max_out_time = htole32(iwm_scan_bt_coex_2g(sc) ? 60 : 120);
-        req->suspend_time = htole32(120);
-    } else {
-        req->max_out_time = htole32(0);
-        req->suspend_time = htole32(0);
-    }
-#ifdef AIRPORT_WCL
     req->max_out_time = htole32(timing.maxOutTU);
     req->suspend_time = htole32(timing.suspendTU);
-#endif
     req->scan_prio = htole32(IWM_SCAN_PRIORITY_HIGH);
     req->rx_chain_select = iwm_scan_rx_chain(sc);
     req->iter_num = htole32(1);
@@ -458,14 +450,12 @@ iwm_lmac_scan(struct iwm_softc *sc, int bgscan)
     req->scan_flags = htole32(IWM_LMAC_SCAN_FLAG_PASS_ALL |
                               IWM_LMAC_SCAN_FLAG_ITER_COMPLETE |
                               IWM_LMAC_SCAN_FLAG_EXTENDED_DWELL);
-#ifdef AIRPORT_WCL
     if (timing.fragmented) {
         req->scan_flags |= htole32(IWM_LMAC_SCAN_FLAG_FRAGMENTED);
         req->scan_flags &= ~htole32(IWM_LMAC_SCAN_FLAG_EXTENDED_DWELL);
     }
     if (scanActive && scanSSIDLength == 0)
         req->scan_flags &= ~htole32(IWM_LMAC_SCAN_FLAG_EXTENDED_DWELL);
-#endif
     if (!scanActive)
         req->scan_flags |= htole32(IWM_LMAC_SCAN_FLAG_PASSIVE);
     else if (scanSSIDLength != 0)
@@ -691,10 +681,13 @@ iwm_umac_scan(struct iwm_softc *sc, int bgscan)
     size_t req_len;
     int err, async = bgscan;
 #ifdef AIRPORT_WCL
-    const auto timing = AirportWCL::scanTiming(ic->ic_wcl_scan_away_time_ms, bgscan,
+    const uint32_t awayMs = ic->ic_wcl_scan_away_time_ms;
+#else
+    const uint32_t awayMs = 0;
+#endif
+    const auto timing = AirportWCL::scanTiming(awayMs, bgscan,
         isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_FRAGMENTED_SCAN), itlScanMaxOutTU,
         iwm_scan_bt_coex_2g(sc));
-#endif
     
     req_len = iwm_umac_scan_size(sc);
     if ((req_len < IWM_SCAN_REQ_UMAC_SIZE_V1 +
@@ -747,13 +740,8 @@ iwm_umac_scan(struct iwm_softc *sc, int bgscan)
     }
     
     if (bgscan) {
-#ifdef AIRPORT_WCL
         const uint32_t timeout = htole32(timing.suspendTU);
         const uint32_t maxOut = htole32(timing.maxOutTU);
-#else
-        const uint32_t timeout = htole32(120);
-        const uint32_t maxOut = htole32(iwm_scan_bt_coex_2g(sc) ? 60 : 120);
-#endif
         if (isset(sc->sc_ucode_api,
                   IWM_UCODE_TLV_API_ADAPTIVE_DWELL_V2)) {
             req->v8.max_out_time[IWM_SCAN_LB_LMAC_IDX] = maxOut;
@@ -823,14 +811,12 @@ iwm_umac_scan(struct iwm_softc *sc, int bgscan)
         htole32(IWM_UMAC_SCAN_GEN_FLAGS_EXTENDED_DWELL);
     }
     
-#ifdef AIRPORT_WCL
     if (timing.fragmented) {
         req->general_flags &= ~htole16(IWM_UMAC_SCAN_GEN_FLAGS_EXTENDED_DWELL);
         req->general_flags |= htole16(IWM_UMAC_SCAN_GEN_FLAGS_FRAGMENTED);
         if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_ADAPTIVE_DWELL_V2))
             req->v8.num_of_fragments[IWM_SCAN_LB_LMAC_IDX] = 3;
     }
-#endif
 
     if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_SCAN_EXT_CHAN_VER))
         err = iwm_fill_probe_req(sc, &tail->preq);

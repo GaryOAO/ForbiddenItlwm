@@ -5248,7 +5248,8 @@ iwn_apply_power_state()
         ic->ic_flags |= IEEE80211_F_PMGTON;
     else
         ic->ic_flags &= ~IEEE80211_F_PMGTON;
-    if (!dmaDetaching &&
+    if (!isShutDown() &&
+        !dmaDetaching &&
         (ic->ic_if.if_flags & IFF_RUNNING) &&
         ic->ic_state == IEEE80211_S_RUN &&
         sc->calib.state == IWN_CALIB_STATE_RUN) {
@@ -5281,8 +5282,6 @@ setDhcpGraceActive(bool active)
             }, this, reinterpret_cast<void *>(static_cast<uintptr_t>(active ? 1 : 0)));
         return;
     }
-    if (dhcpGraceActive == active)
-        return;
     dhcpGraceActive = active;
     iwn_apply_power_state();
 }

@@ -6,6 +6,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 iwx_src = (root / "itlwm/hal_iwx/ItlIwx.cpp").read_text()
+iwm_scan_src = (root / "itlwm/hal_iwm/scan.cpp").read_text()
 sky_src = (root / "ForbiddenItlwm/AirportItlwmSkywalkInterface.cpp").read_text()
 v2_src = (root / "ForbiddenItlwm/AirportItlwmV2.cpp").read_text()
 wcl_src = (root / "ForbiddenItlwm/WCL/WCL.cpp").read_text()
@@ -22,14 +23,29 @@ def extract_fn(text: str, signature: str) -> str:
     return text[start:i]
 
 
+iwx_umac_v1_block = iwx_src[
+    iwx_src.index("#ifndef AIRPORT_WCL\nint ItlIwx::iwx_umac_scan(") :
+    iwx_src.index("\n\nint ItlIwx::\niwx_umac_scan_v12(")
+]
+
 iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "bool ItlIwx::\niwx_scan_bt_coex_2g("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_scan_umac_dwell_v10("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_scan_umac_dwell_v11("),
+    iwx_umac_v1_block,
     extract_fn(iwx_src, "int ItlIwx::\niwx_umac_scan_v12("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_umac_scan_v14("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_umac_scan_v17("),
     extract_fn(iwx_src, "bool ItlIwx::\nawdlSchedCh6Ensure("),
+])
+
+iwm_fns = "\n\n".join([
+    extract_fn(iwm_scan_src, "static bool\niwm_scan_bt_coex_2g("),
+    extract_fn(iwm_scan_src, "int ItlIwm::\niwm_lmac_scan("),
+    extract_fn(iwm_scan_src, "int ItlIwm::\niwm_umac_scan_size("),
+    extract_fn(iwm_scan_src, "struct iwm_scan_umac_chan_param *ItlIwm::\niwm_get_scan_req_umac_chan_param("),
+    extract_fn(iwm_scan_src, "void *ItlIwm::\niwm_get_scan_req_umac_data("),
+    extract_fn(iwm_scan_src, "int ItlIwm::\niwm_umac_scan("),
 ])
 
 sky_fns = "\n\n".join([
@@ -43,8 +59,10 @@ sky_fns = "\n\n".join([
 ])
 
 program = r"""
-#define AIRPORT_WCL 1
 #include <WCL.hpp>
+#ifndef AIRPORT_WCL
+#include <ItlNativeScan.hpp>
+#endif
 #include <arpa/inet.h>
 #include <cassert>
 #include <cerrno>
@@ -85,8 +103,11 @@ constexpr IOReturn kIOReturnOffline = -9;
 #endif
 #define isset(a, i) (((a)[(i) / NBBY] & (1U << ((i) % NBBY))) != 0)
 #define setbit(a, i) ((a)[(i) / NBBY] |= (1U << ((i) % NBBY)))
+#define bzero(p, n) memset((p), 0, (n))
+#define ERANGE 34
 #define htole16(x) static_cast<uint16_t>(x)
 #define htole32(x) static_cast<uint32_t>(x)
+#define le32toh(x) static_cast<uint32_t>(x)
 #define cpu_to_le16(x) static_cast<uint16_t>(x)
 #define IEEE80211_ADDR_COPY(dst, src) memcpy((dst), (src), 6)
 
@@ -124,6 +145,27 @@ enum {
 enum {
     IWX_LONG_GROUP = 1,
     IWX_SCAN_REQ_UMAC = 0x0d,
+    IWX_FW_CMD_VER_UNKNOWN = 0xff,
+    IWX_SCAN_REQ_UMAC_SIZE_V1 = 36,
+    IWX_SCAN_REQ_UMAC_SIZE_V7 = 48,
+    IWX_SCAN_REQ_UMAC_SIZE_V8 = 64,
+    IWX_SCAN_REQ_UMAC_SIZE_V9 = 64,
+    IWX_MAX_CMD_PAYLOAD_SIZE = 4096,
+    IWX_SCAN_PRIORITY_HIGH = 2,
+    IWX_UMAC_SCAN_GEN_FLAGS_PASS_ALL = 1 << 1,
+    IWX_UMAC_SCAN_GEN_FLAGS_ITER_COMPLETE = 1 << 2,
+    IWX_UMAC_SCAN_GEN_FLAGS_FRAGMENTED = 1 << 3,
+    IWX_UMAC_SCAN_GEN_FLAGS_LMAC2_FRAGMENTED = 1 << 4,
+    IWX_UMAC_SCAN_GEN_FLAGS_EXTENDED_DWELL = 1 << 6,
+    IWX_UMAC_SCAN_GEN_FLAGS_PRE_CONNECT = 1 << 7,
+    IWX_UMAC_SCAN_GEN_FLAGS_PASSIVE = 1 << 8,
+    IWX_UMAC_SCAN_GEN_FLAGS_ADAPTIVE_DWELL = 1 << 11,
+    IWX_UMAC_SCAN_GEN_FLAGS_RRM_ENABLED = 1 << 14,
+    IWX_UMAC_SCAN_GEN_FLAGS2_ALLOW_CHNL_REORDER = 1 << 1,
+    IWX_UCODE_TLV_API_ADAPTIVE_DWELL = 34,
+    IWX_UCODE_TLV_API_ADWELL_HB_DEF_N_AP = 43,
+    IWX_UCODE_TLV_CAPA_DS_PARAM_SET_IE_SUPPORT = 31,
+    IWX_UCODE_TLV_CAPA_WFA_TPC_REP_IE_SUPPORT = 32,
     IWX_MAC_CONTEXT_CMD = 0x28,
     IWX_BINDING_CONTEXT_CMD = 0x2b,
     IWX_FW_CTXT_ACTION_ADD = 1,
@@ -183,7 +225,7 @@ enum {
 
 static uint8_t etheranyaddr[6] = {};
 struct ieee80211_channel { uint16_t ic_freq = 0; uint32_t ic_flags = 0; };
-struct ieee80211_node { ieee80211_channel *ni_chan = nullptr; };
+struct ieee80211_node { ieee80211_channel *ni_chan = nullptr; int ni_port_valid = 1; };
 struct iwx_phy_ctxt { uint16_t id = 0; uint16_t color = 0; ieee80211_channel *channel = nullptr; };
 struct iwx_node { ieee80211_node in_ni; iwx_phy_ctxt *in_phyctxt = nullptr; };
 struct _ifnet { void *if_softc = nullptr; unsigned if_flags = IFF_RUNNING; };
@@ -243,6 +285,7 @@ static int ieee80211_new_state(ieee80211com *ic, enum ieee80211_state ns, int a)
     return ic->ic_newstate ? ic->ic_newstate(ic, ns, a) : 0;
 }
 
+struct iwx_scan_umac_chan_param { uint8_t flags, count; uint16_t reserved; } __packed;
 struct iwx_scan_channel_cfg_umac { uint32_t flags; uint32_t v; } __packed;
 struct iwx_scan_channel_cfg_umac_v5 { uint32_t flags; uint8_t ch, psd, ic, ii; } __packed;
 struct iwx_scan_general_params_v10 {
@@ -278,6 +321,54 @@ struct iwx_scan_req_params_v17 {
     iwx_scan_general_params_v11 general_params; iwx_scan_channel_params_v7 channel_params;
     iwx_scan_periodic_parms_v1 periodic_params; iwx_scan_probe_params_v4 probe_params;
 } __packed;
+struct iwx_scan_req_umac_tail_v1 {
+    iwx_scan_umac_schedule schedule[2]; uint16_t delay, reserved; iwx_scan_probe_req preq; iwx_ssid_ie direct_scan[20];
+} __packed;
+struct iwx_scan_req_umac_tail_v2 {
+    iwx_scan_umac_schedule schedule[2]; uint16_t delay, reserved; iwx_scan_probe_req preq; iwx_ssid_ie direct_scan[20];
+} __packed;
+struct iwx_scan_req_umac {
+    uint32_t flags, uid, ooc_priority;
+    uint16_t general_flags;
+    uint8_t reserved, scan_start_mac_id;
+    union {
+        struct {
+            uint8_t extended_dwell, active_dwell, passive_dwell, fragmented_dwell;
+            uint32_t max_out_time, suspend_time, scan_priority;
+            iwx_scan_umac_chan_param channel;
+            uint8_t data[];
+        } v1;
+        struct {
+            uint8_t extended_dwell, active_dwell, passive_dwell, fragmented_dwell;
+            uint32_t max_out_time[2], suspend_time[2], scan_priority;
+            iwx_scan_umac_chan_param channel;
+            uint8_t data[];
+        } v6;
+        struct {
+            uint8_t active_dwell, passive_dwell, fragmented_dwell, adwell_default_n_aps, adwell_default_n_aps_social, reserved3;
+            uint16_t adwell_max_budget;
+            uint32_t max_out_time[2], suspend_time[2], scan_priority;
+            iwx_scan_umac_chan_param channel;
+            uint8_t data[];
+        } v7;
+        struct {
+            uint8_t active_dwell[2], reserved2, adwell_default_n_aps, adwell_default_n_aps_social, general_flags2;
+            uint16_t adwell_max_budget;
+            uint32_t max_out_time[2], suspend_time[2], scan_priority;
+            uint8_t passive_dwell[2], num_of_fragments[2];
+            iwx_scan_umac_chan_param channel;
+            uint8_t data[];
+        } v8;
+        struct {
+            uint8_t active_dwell[2], adwell_default_hb_n_aps, adwell_default_lb_n_aps, adwell_default_n_aps_social, general_flags2;
+            uint16_t adwell_max_budget;
+            uint32_t max_out_time[2], suspend_time[2], scan_priority;
+            uint8_t passive_dwell[2], num_of_fragments[2];
+            iwx_scan_umac_chan_param channel;
+            uint8_t data[];
+        } v9;
+    };
+} __packed;
 struct iwx_scan_req_umac_v12 { uint32_t uid, ooc_priority; iwx_scan_req_params_v12 scan_params; } __packed;
 struct iwx_scan_req_umac_v14 { uint32_t uid, ooc_priority; iwx_scan_req_params_v14 scan_params; } __packed;
 struct iwx_scan_req_umac_v17 { uint32_t uid, ooc_priority; iwx_scan_req_params_v17 scan_params; } __packed;
@@ -294,6 +385,7 @@ struct iwx_binding_cmd {
 struct iwx_softc {
     ieee80211com sc_ic;
     int sc_generation = 1;
+    uint32_t sc_capa_n_scan_channels = 8;
     uint32_t sc_flags = 0;
     uint32_t sc_scan_uid = 0;
     uint32_t sc_scan_next_uid = 0;
@@ -323,12 +415,27 @@ public:
     std::vector<SentCmd> cmds;
     int ch6_removes = 0;
     bool ch6_tx_setup_called = false;
+    uint8_t mock_scan_ver = IWX_FW_CMD_VER_UNKNOWN;
+#ifndef AIRPORT_WCL
+    struct {
+        bool pending = false;
+        uint32_t uid = 0;
+        ItlNativeScan::Request request{};
+        bool busy() const { return false; }
+    } nativeScan;
+    bool nativeNormalScanInFlight = false;
+    int iwx_umac_scan_owned(iwx_softc *, int, bool);
+#endif
+    uint8_t iwx_lookup_cmd_ver(iwx_softc *, int, int) { return mock_scan_ver; }
     int iwx_umac_scan_size(iwx_softc *) { return 4096; }
     int iwx_fill_probe_req(iwx_softc *, iwx_scan_probe_req *) { return 0; }
+    int iwx_fill_probe_req_v1(iwx_softc *, iwx_scan_probe_req *) { return 0; }
     void iwx_scan_umac_fill_ch_p_v6(iwx_softc *, iwx_scan_channel_params_v6 *cp, uint32_t, int) { cp->count = 1; }
     void iwx_scan_umac_fill_ch_p_v7(iwx_softc *, iwx_scan_channel_params_v7 *cp, uint32_t, int) { cp->count = 1; }
     uint8_t iwx_umac_scan_fill_channels(iwx_softc *, iwx_scan_channel_cfg_umac *, int, int) { return 1; }
     uint8_t iwx_umac_scan_fill_channels_bounded(iwx_softc *, iwx_scan_channel_cfg_umac *, size_t, int, int) { return 1; }
+    iwx_scan_umac_chan_param *iwx_get_scan_req_umac_chan_param(iwx_softc *, iwx_scan_req_umac *req) { return &req->v8.channel; }
+    void *iwx_get_scan_req_umac_data(iwx_softc *, iwx_scan_req_umac *req) { return req->v8.data; }
     uint16_t iwx_scan_umac_flags_v2(iwx_softc *, int) { return IWX_UMAC_SCAN_GEN_FLAGS_V2_ADAPTIVE_DWELL; }
     void iwx_scan_umac_fill_general_p_v10(iwx_softc *sc, iwx_scan_general_params_v10 *gp, uint16_t gf, int bg) {
         gp->flags = gf;
@@ -358,12 +465,196 @@ public:
     bool iwx_scan_bt_coex_2g(iwx_softc *, int);
     void iwx_scan_umac_dwell_v10(iwx_softc *, iwx_scan_general_params_v10 *, int);
     void iwx_scan_umac_dwell_v11(iwx_softc *, iwx_scan_general_params_v11 *, int);
+    int iwx_umac_scan(iwx_softc *, int);
     int iwx_umac_scan_v12(iwx_softc *, int);
     int iwx_umac_scan_v14(iwx_softc *, int);
     int iwx_umac_scan_v17(iwx_softc *, int);
     bool awdlSchedCh6Ensure(iwx_softc *);
 };
 """ + "\n" + iwx_fns + r"""
+
+// ================= HAL IWM SCAN (P2-4 WCL + non-WCL) =================
+namespace HalIwmScanTest {
+enum {
+    IWM_SCAN_OFFLOAD_REQUEST_CMD = 0x51,
+    IWM_SCAN_REQ_UMAC = 0x0d,
+    IWM_LONG_GROUP = 1,
+    IWM_CMD_ASYNC = 1 << 0,
+    IWM_PHY_BAND_24 = 1 << 0,
+    IWM_PHY_BAND_5 = 1 << 1,
+    IWM_MAC_FILTER_ACCEPT_GRP = 1 << 2,
+    IWM_MAC_FILTER_IN_BEACON = 1 << 0,
+    IWM_TX_CMD_FLG_SEQ_CTL = 1 << 0,
+    IWM_TX_CMD_FLG_BT_DIS = 1 << 1,
+    IWM_AUX_STA_ID = 1,
+    IWM_SCAN_PRIORITY_HIGH = 2,
+    IWM_SCAN_LB_LMAC_IDX = 0,
+    IWM_SCAN_ADWELL_DEFAULT_N_APS_SOCIAL = 10,
+    IWM_SCAN_ADWELL_DEFAULT_LB_N_APS = 2,
+    IWM_SCAN_ADWELL_MAX_BUDGET_DIRECTED_SCAN = 100,
+    IWM_SCAN_ADWELL_MAX_BUDGET_FULL_SCAN = 300,
+    IWM_MAX_CMD_PAYLOAD_SIZE = 4096,
+    IWM_SCAN_REQ_UMAC_SIZE_V1 = 36,
+    IWM_SCAN_REQ_UMAC_SIZE_V7 = 48,
+    IWM_SCAN_REQ_UMAC_SIZE_V8 = 64,
+    IWM_UCODE_TLV_API_FRAGMENTED_SCAN = 8,
+    IWM_UCODE_TLV_API_ADAPTIVE_DWELL = 34,
+    IWM_UCODE_TLV_API_ADAPTIVE_DWELL_V2 = 42,
+    IWM_UCODE_TLV_API_SCAN_EXT_CHAN_VER = 58,
+    IWM_UCODE_TLV_CAPA_DS_PARAM_SET_IE_SUPPORT = 31,
+    IWM_UCODE_TLV_CAPA_WFA_TPC_REP_IE_SUPPORT = 32,
+    IWM_LMAC_SCAN_FLAG_PASS_ALL = 1 << 0,
+    IWM_LMAC_SCAN_FLAG_ITER_COMPLETE = 1 << 1,
+    IWM_LMAC_SCAN_FLAG_FRAGMENTED = 1 << 2,
+    IWM_LMAC_SCAN_FLAG_EXTENDED_DWELL = 1 << 3,
+    IWM_LMAC_SCAN_FLAG_PASSIVE = 1 << 4,
+    IWM_LMAC_SCAN_FLAG_PRE_CONNECTION = 1 << 5,
+    IWM_LMAC_SCAN_FLAGS_RRM_ENABLED = 1 << 6,
+    IWM_UMAC_SCAN_GEN_FLAGS_PASS_ALL = 1 << 1,
+    IWM_UMAC_SCAN_GEN_FLAGS_ITER_COMPLETE = 1 << 2,
+    IWM_UMAC_SCAN_GEN_FLAGS_FRAGMENTED = 1 << 3,
+    IWM_UMAC_SCAN_GEN_FLAGS_EXTENDED_DWELL = 1 << 6,
+    IWM_UMAC_SCAN_GEN_FLAGS_PRE_CONNECT = 1 << 7,
+    IWM_UMAC_SCAN_GEN_FLAGS_PASSIVE = 1 << 8,
+    IWM_UMAC_SCAN_GEN_FLAGS_ADAPTIVE_DWELL = 1 << 11,
+    IWM_UMAC_SCAN_GEN_FLAGS_RRM_ENABLED = 1 << 14,
+    IWM_UMAC_SCAN_GEN_FLAGS2_ALLOW_CHNL_REORDER = 1 << 1,
+    M_DEVBUF = 0,
+};
+#define iwm_cmd_id(sub, grp, ver) (((uint32_t)(grp) << 8) | ((uint32_t)(sub) & 0xff))
+struct iwm_scan_req_tx_cmd { uint32_t tx_flags, rate_n_flags, sta_id; } __packed;
+struct iwm_scan_channel_cfg_lmac { uint32_t flags, channel_num; } __packed;
+struct iwm_scan_channel_cfg_umac { uint32_t flags, v; } __packed;
+struct iwm_scan_probe_req_v1 { uint8_t buf[64]; } __packed;
+struct iwm_scan_probe_req { uint8_t buf[64]; } __packed;
+struct iwm_ssid_ie { uint8_t id, len, ssid[32]; } __packed;
+struct iwm_scan_schedule_lmac { uint8_t iterations, full_scan_mul; } __packed;
+struct iwm_scan_channel_opt { uint16_t non_ebs_ratio, reserved; } __packed;
+struct iwm_scan_req_lmac {
+    uint32_t reserved1;
+    uint8_t n_channels, active_dwell, passive_dwell, fragmented_dwell, extended_dwell, reserved2;
+    uint16_t rx_chain_select;
+    uint32_t scan_flags, max_out_time, suspend_time, flags, filter_flags;
+    iwm_scan_req_tx_cmd tx_cmd[2];
+    iwm_ssid_ie direct_scan[20];
+    uint32_t scan_prio, iter_num, delay;
+    iwm_scan_schedule_lmac schedule[2];
+    iwm_scan_channel_opt channel_opt[2];
+    uint8_t data[];
+} __packed;
+struct iwm_scan_umac_schedule { uint16_t interval; uint8_t iter_count, reserved; } __packed;
+struct iwm_scan_req_umac_tail_v1 {
+    iwm_scan_umac_schedule schedule[2]; uint16_t delay, reserved; iwm_scan_probe_req_v1 preq; iwm_ssid_ie direct_scan[20];
+} __packed;
+struct iwm_scan_req_umac_tail_v2 {
+    iwm_scan_umac_schedule schedule[2]; uint16_t delay, reserved; iwm_scan_probe_req preq; iwm_ssid_ie direct_scan[20];
+} __packed;
+struct iwm_scan_umac_chan_param { uint8_t flags, count; uint16_t reserved; } __packed;
+struct iwm_scan_req_umac {
+    uint32_t flags, uid, ooc_priority;
+    uint16_t general_flags;
+    uint8_t reserved, scan_start_mac_id;
+    union {
+        struct {
+            uint8_t extended_dwell, active_dwell, passive_dwell, fragmented_dwell;
+            uint32_t max_out_time, suspend_time, scan_priority;
+            iwm_scan_umac_chan_param channel;
+            uint8_t data[];
+        } v1;
+        struct {
+            uint8_t extended_dwell, active_dwell, passive_dwell, fragmented_dwell;
+            uint32_t max_out_time[2], suspend_time[2], scan_priority;
+            iwx_scan_umac_chan_param channel;
+            uint8_t data[];
+        } v6;
+        struct {
+            uint8_t active_dwell, passive_dwell, fragmented_dwell, adwell_default_n_aps, adwell_default_n_aps_social, reserved3;
+            uint16_t adwell_max_budget;
+            uint32_t max_out_time[2], suspend_time[2], scan_priority;
+            iwm_scan_umac_chan_param channel;
+            uint8_t data[];
+        } v7;
+        struct {
+            uint8_t active_dwell[2], reserved2, adwell_default_n_aps, adwell_default_n_aps_social, general_flags2;
+            uint16_t adwell_max_budget;
+            uint32_t max_out_time[2], suspend_time[2], scan_priority;
+            uint8_t passive_dwell[2], num_of_fragments[2];
+            iwm_scan_umac_chan_param channel;
+            uint8_t data[];
+        } v8;
+    };
+} __packed;
+struct iwm_host_cmd { uint32_t id; uint16_t len[2]; const void *data[2]; uint32_t flags; };
+struct iwm_softc {
+    ieee80211com sc_ic;
+    uint32_t sc_capa_n_scan_channels = 8;
+    struct { int sku_cap_band_52GHz_enable = 1; } sc_nvm;
+    uint8_t sc_ucode_api[16] = {};
+    uint8_t sc_enabled_capa[16] = {};
+    bool sc_bt_coex_active = false;
+};
+class ItlIwm {
+public:
+    std::vector<SentCmd> cmds;
+    uint16_t iwm_scan_rx_chain(iwm_softc *) { return 1; }
+    uint32_t iwm_scan_rate_n_flags(iwm_softc *, int, int) { return 0; }
+    uint8_t iwm_lmac_scan_fill_channels(iwm_softc *, iwm_scan_channel_cfg_lmac *, int, int) { return 1; }
+    uint8_t iwm_umac_scan_fill_channels(iwm_softc *, iwm_scan_channel_cfg_umac *, int, int) { return 1; }
+    int iwm_fill_probe_req(iwm_softc *, iwm_scan_probe_req *) { return 0; }
+    int iwm_fill_probe_req_v1(iwm_softc *, iwm_scan_probe_req_v1 *) { return 0; }
+    int iwm_send_cmd(iwm_softc *, iwm_host_cmd *h) {
+        cmds.push_back({h->id, std::vector<uint8_t>((const uint8_t *)h->data[0], (const uint8_t *)h->data[0] + h->len[0])});
+        return 0;
+    }
+    int iwm_lmac_scan(iwm_softc *, int);
+    int iwm_umac_scan_size(iwm_softc *);
+    iwm_scan_umac_chan_param *iwm_get_scan_req_umac_chan_param(iwm_softc *, iwm_scan_req_umac *);
+    void *iwm_get_scan_req_umac_data(iwm_softc *, iwm_scan_req_umac *);
+    int iwm_umac_scan(iwm_softc *, int);
+};
+""" + "\n" + iwm_fns + r"""
+static void runIwmScanTests() {
+    ItlIwm drv;
+    iwm_softc sc{};
+    setbit(sc.sc_ucode_api, IWM_UCODE_TLV_API_FRAGMENTED_SCAN);
+    setbit(sc.sc_ucode_api, IWM_UCODE_TLV_API_ADAPTIVE_DWELL);
+    setbit(sc.sc_ucode_api, IWM_UCODE_TLV_API_ADAPTIVE_DWELL_V2);
+    sc.sc_ic.ic_channels[6].ic_freq = 2437;
+    sc.sc_ic.ic_channels[6].ic_flags = IEEE80211_CHAN_2GHZ;
+    sc.sc_ic.ic_channels[36].ic_freq = 5180;
+    sc.sc_ic.ic_channels[36].ic_flags = IEEE80211_CHAN_5GHZ;
+    ieee80211_node bss2g{&sc.sc_ic.ic_channels[6]};
+    ieee80211_node bss5g{&sc.sc_ic.ic_channels[36]};
+
+    // Associated 5 GHz (no 2.4G BT trigger on WCL channel-6 restricted or pure 5G): 50/110 fragmented
+    sc.sc_ic.ic_bss = &bss5g;
+    sc.sc_bt_coex_active = false;
+    drv.cmds.clear();
+    assert(drv.iwm_lmac_scan(&sc, 1) == 0);
+    auto *lmac = (const iwm_scan_req_lmac *)drv.cmds.back().payload.data();
+    assert(lmac->max_out_time == 50 && lmac->suspend_time == 110);
+    assert((lmac->scan_flags & IWM_LMAC_SCAN_FLAG_FRAGMENTED) != 0);
+
+    drv.cmds.clear();
+    assert(drv.iwm_umac_scan(&sc, 1) == 0);
+    auto *umac = (const iwm_scan_req_umac *)drv.cmds.back().payload.data();
+    assert(umac->v8.max_out_time[0] == 50 && umac->v8.suspend_time[0] == 110);
+    assert((umac->general_flags & IWM_UMAC_SCAN_GEN_FLAGS_FRAGMENTED) != 0);
+
+    // Associated 2.4 GHz + sc_bt_coex_active -> 44/120 on both WCL and !AIRPORT_WCL
+    sc.sc_ic.ic_bss = &bss2g;
+    sc.sc_bt_coex_active = true;
+    drv.cmds.clear();
+    assert(drv.iwm_lmac_scan(&sc, 1) == 0);
+    lmac = (const iwm_scan_req_lmac *)drv.cmds.back().payload.data();
+    assert(lmac->max_out_time == 44 && lmac->suspend_time == 120);
+
+    drv.cmds.clear();
+    assert(drv.iwm_umac_scan(&sc, 1) == 0);
+    umac = (const iwm_scan_req_umac *)drv.cmds.back().payload.data();
+    assert(umac->v8.max_out_time[0] == 44 && umac->v8.suspend_time[0] == 120);
+}
+} // namespace HalIwmScanTest
 // Skywalk + DHCP grace filter fixtures
 static uint64_t g_uptime_ns = 1000000000ULL;
 static uint64_t skywalkUptimeNs() { return g_uptime_ns; }
@@ -468,14 +759,20 @@ int main() {
         const auto t_240 = AirportWCL::scanTiming(0, true, true, 240, false);
         assert(!t_240.fragmented && t_240.maxOutTU == 240 && t_240.suspendTU == 120);
 
-        const auto t_nofrag = AirportWCL::scanTiming(0, true, true, 0, false, true);
+        const auto t_nofrag = AirportWCL::scanTiming(400, true, true, 0, false, true);
         assert(!t_nofrag.fragmented && t_nofrag.maxOutTU == 120 && t_nofrag.suspendTU == 120);
+
+        const auto t_nofrag_bt = AirportWCL::scanTiming(400, true, true, 0, true, true);
+        assert(!t_nofrag_bt.fragmented && t_nofrag_bt.maxOutTU == 60 && t_nofrag_bt.suspendTU == 120);
+
+        const auto t_nofrag_240 = AirportWCL::scanTiming(400, true, true, 240, false, true);
+        assert(!t_nofrag_240.fragmented && t_nofrag_240.maxOutTU == 240 && t_nofrag_240.suspendTU == 120);
 
         const auto t_bt = AirportWCL::scanTiming(0, true, true, 0, true);
         assert(t_bt.fragmented && t_bt.maxOutTU == 44 && t_bt.suspendTU == 120);
     }
 
-    // 2. hal_iwx dwell v10/v11 & v12/v14/v17 + BT coex 2.4G vs 5G
+    // 2. hal_iwx dwell v10/v11 & iwx_umac_scan* + BT coex 2.4G vs 5G (both WCL and !AIRPORT_WCL)
     {
         ItlIwx drv;
         iwx_softc sc{};
@@ -500,34 +797,46 @@ int main() {
 
         // v12 / v14 / v17 with btCoexActive on 2.4G scan -> maxOutTU == 44, suspendTU == 120, FRAGMENTED_LMAC1
         sc.sc_bt_coex_active = true;
+#ifdef AIRPORT_WCL
         sc.sc_ic.ic_wcl_scan_requested = 1;
         sc.sc_ic.ic_wcl_scan_restricted = 1;
         setbit(sc.sc_ic.ic_wcl_scan_channels, 6);
+#else
+        drv.nativeScan.pending = true;
+        drv.nativeScan.request.active = true;
+        drv.nativeScan.request.restricted = true;
+        drv.nativeScan.request.channels[6 / 8] |= (1U << (6 % 8));
+#endif
 
-        drv.cmds.clear(); sc.sc_scan_uid = 0;
-        assert(drv.iwx_umac_scan_v12(&sc, 1) == 0);
+        drv.cmds.clear(); sc.sc_scan_uid = 0; drv.mock_scan_ver = 12;
+        assert(drv.iwx_umac_scan(&sc, 1) == 0);
         auto *r12 = (const iwx_scan_req_umac_v12 *)drv.cmds.back().payload.data();
         assert(r12->scan_params.general_params.max_out_of_time[0] == 44);
         assert(r12->scan_params.general_params.suspend_time[0] == 120);
         assert((r12->scan_params.general_params.flags & IWX_UMAC_SCAN_GEN_FLAGS_V2_FRAGMENTED_LMAC1) != 0);
 
-        drv.cmds.clear(); sc.sc_scan_uid = 0;
-        assert(drv.iwx_umac_scan_v14(&sc, 1) == 0);
+        drv.cmds.clear(); sc.sc_scan_uid = 0; drv.mock_scan_ver = 14;
+        assert(drv.iwx_umac_scan(&sc, 1) == 0);
         auto *r14 = (const iwx_scan_req_umac_v14 *)drv.cmds.back().payload.data();
         assert(r14->scan_params.general_params.max_out_of_time[0] == 44);
         assert(r14->scan_params.general_params.suspend_time[0] == 120);
 
-        drv.cmds.clear(); sc.sc_scan_uid = 0;
-        assert(drv.iwx_umac_scan_v17(&sc, 1) == 0);
+        drv.cmds.clear(); sc.sc_scan_uid = 0; drv.mock_scan_ver = 17;
+        assert(drv.iwx_umac_scan(&sc, 1) == 0);
         auto *r17 = (const iwx_scan_req_umac_v17 *)drv.cmds.back().payload.data();
         assert(r17->scan_params.general_params.max_out_of_time[0] == 44);
         assert(r17->scan_params.general_params.suspend_time[0] == 120);
 
         // Pure 5 GHz scan while STA on 5 GHz -> btCoexActive does NOT throttle 5 GHz to 44
+#ifdef AIRPORT_WCL
         memset(sc.sc_ic.ic_wcl_scan_channels, 0, sizeof(sc.sc_ic.ic_wcl_scan_channels));
         setbit(sc.sc_ic.ic_wcl_scan_channels, 36);
-        drv.cmds.clear(); sc.sc_scan_uid = 0;
-        assert(drv.iwx_umac_scan_v17(&sc, 1) == 0);
+#else
+        memset(drv.nativeScan.request.channels, 0, sizeof(drv.nativeScan.request.channels));
+        drv.nativeScan.request.channels[36 / 8] |= (1U << (36 % 8));
+#endif
+        drv.cmds.clear(); sc.sc_scan_uid = 0; drv.mock_scan_ver = 17;
+        assert(drv.iwx_umac_scan(&sc, 1) == 0);
         r17 = (const iwx_scan_req_umac_v17 *)drv.cmds.back().payload.data();
         assert(r17->scan_params.general_params.max_out_of_time[0] == 50);
         assert(r17->scan_params.general_params.suspend_time[0] == 110);
@@ -538,6 +847,9 @@ int main() {
         assert(!drv.awdlSchedCh6Ensure(&sc));
         assert(!awdlSchedCh6Added && drv.ch6_removes == 1);
     }
+
+    // 2b. hal_iwm iwm_lmac_scan / iwm_umac_scan fragmented timing & 2.4G BT protection (WCL + !AIRPORT_WCL)
+    HalIwmScanTest::runIwmScanTests();
 
     // 3. DHCP grace window + hasConfiguredIpv4 + WCL scan deferral
     {
@@ -603,12 +915,15 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix="iwx-stage-a-scan-") as d:
     src = Path(d) / "test.cpp"
-    exe = Path(d) / "test"
     src.write_text(program)
-    subprocess.run([
-        "xcrun", "clang++", "-std=c++14", "-Wall", "-Wextra", "-Wno-unused-parameter",
-        "-I" + str(root / "ForbiddenItlwm/WCL"),
-        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-        str(src), "-o", str(exe),
-    ], check=True)
-    subprocess.run([str(exe)], check=True)
+    for variant, extra_defs in [("wcl", ["-DAIRPORT_WCL=1"]), ("non-wcl", [])]:
+        exe = Path(d) / f"test-{variant}"
+        subprocess.run([
+            "xcrun", "clang++", "-std=c++14", "-Wall", "-Wextra", "-Wno-unused-parameter",
+            "-I" + str(root / "ForbiddenItlwm/WCL"),
+            "-I" + str(root / "include"),
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            *extra_defs,
+            str(src), "-o", str(exe),
+        ], check=True)
+        subprocess.run([str(exe)], check=True)

@@ -571,7 +571,6 @@ struct iwx_phy_ctxt { uint16_t id, color; uint32_t ref; struct ieee80211_channel
 struct iwx_rx_packet { struct { uint8_t code, group_id; uint16_t seq; } hdr; uint8_t data[256]; };
 struct iwx_host_cmd { uint32_t id; uint16_t len[2]; const void *data[2]; uint32_t flags; uint16_t resp_pkt_len; struct iwx_rx_packet *resp_pkt; };
 
-#ifdef AIRPORT_WCL
 namespace AirportWCL {
 struct Timing { uint32_t maxOutTU, suspendTU; bool fragmented; };
 static Timing scanTiming(uint32_t awayMs, int bgscan, bool fragCap, uint32_t capOut, bool = false) {
@@ -579,13 +578,15 @@ static Timing scanTiming(uint32_t awayMs, int bgscan, bool fragCap, uint32_t cap
     if (awayMs) return {awayMs, awayMs, false};
     return {capOut, capOut, false};
 }
+#ifdef AIRPORT_WCL
 static bool scanUsesProbes(int req, int active) { return req ? (active != 0) : false; }
 static bool scanChannelSelected(const uint8_t *bm, bool restricted, unsigned ch) {
     return !restricted || (bm[ch / 8] & (1 << (ch % 8)));
 }
 static bool umacScanSelectsSsid(bool active) { return active; }
+#endif
 }
-#else
+#ifndef AIRPORT_WCL
 namespace ItlNativeScan {
 struct Req { bool active; unsigned count; struct { uint8_t length; uint8_t bytes[32]; } ssids[4]; uint32_t mask; uint8_t ch[4]; };
 static bool selected(const Req &r, unsigned c) { for (int i = 0; i < 4; ++i) if (r.ch[i] == c) return true; return r.ch[0] == 0; }

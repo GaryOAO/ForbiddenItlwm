@@ -190,7 +190,7 @@ public:
     int awdlCoexTxSetup(iwx_softc *);
     static void iwx_newstate_task(void *);
     static void awdlCoexPublish() {}
-    static bool awdlCoexDemandAllowed() { return true; }
+    static bool awdlCoexDemandAllowed(const iwx_softc *) { return true; }
     int awdlCoexPickOwn(iwx_softc *, uint8_t *) { return 0; }
     int iwx_phy_ctxt_cmd(iwx_softc *, iwx_phy_ctxt *, int, int, int, int) { return 0; }
     int iwx_sf_config(iwx_softc *sc, int st) { sc->sc_sf_state = st; return 0; }

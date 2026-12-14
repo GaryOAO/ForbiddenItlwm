@@ -92,13 +92,18 @@ struct CTimeout {
     int last_ms = -1;
     std::vector<int> arms;
 };
-static CTimeout g_tx_timer;
+static CTimeout g_tx_timer, g_cycle_timer;
 static CTimeout *awdlCoexTxTimer = &g_tx_timer;
+static CTimeout *awdlCoexTimer = &g_cycle_timer;
+static unsigned awdlCoexCycleSecs = 0;
 static bool timeout_pending(CTimeout **t) { return (*t)->pending; }
 static void timeout_add_msec(CTimeout **t, int ms) {
     (*t)->pending = true;
     (*t)->last_ms = ms;
     (*t)->arms.push_back(ms);
+}
+static void timeout_add_sec(CTimeout **t, unsigned sec) {
+    timeout_add_msec(t, int(sec * 1000U));
 }
 static void timeout_del(CTimeout **t) { (*t)->pending = false; }
 
@@ -130,6 +135,9 @@ struct iwx_softc {
     task init_task{"init"}, awdl_start_task{"awdl_start"};
     iwx_tx_ring txq[16] = {};
     bool sc_bt_coex_active = false;
+    bool sc_awdl_coex_required = true;
+    bool sc_awdl_coex_active = false;
+    bool sc_awdl_coex_always_on = false;
 };
 
 static int ieee80211_new_state(ieee80211com *ic, enum ieee80211_state ns, int arg) {
@@ -145,13 +153,15 @@ static bool mccEchoDue(bool, uint32_t, uint32_t) { return false; }
 struct PeerSlot { uint32_t epoch = 0; bool paused = false; };
 }
 static struct { struct { bool paused = false; } pause; struct { bool active = false; } bulk; struct { bool bulk = false; } txBulk; uint32_t epoch = 0; int txQueue = -1; } awdlPeer;
+static bool g_sched_current = false;
+static uint64_t g_until_present_aw_us = 0;
 static struct {
     bool calibrated = false;
     bool fresh(uint64_t) const { return false; }
     bool known() const { return false; }
     bool timingUsable(uint64_t, bool) const { return false; }
     bool inPresentAwStart(uint64_t, uint64_t, bool) const { return false; }
-    uint64_t usUntilPresentAw(uint64_t, bool) const { return 0; }
+    uint64_t usUntilPresentAw(uint64_t, bool) const { return g_until_present_aw_us; }
     uint64_t eawUS = 0;
     bool shouldPause(uint64_t) const { return false; }
 } awdlCoexPeerSchedule;
@@ -201,6 +211,8 @@ static uint64_t awdlCoexCountryPollUS = 0, awdlCoexCountryRetryUS = 0, awdlSched
 static uint64_t awdlCoexInFlightUS = 0, awdlCoexLastCompletionUS = 0, awdlCoexTxPauseUntilUS = 0;
 static uint64_t awdlCoexLastDataUS = 0, awdlCoexLastSyncUS = 0, itlAWDLUmiAtUS = 0;
 static uint64_t awdlSyncFirstHoldSinceUS = 0, awdlSyncFirstHoldMaxUS = 0, awdlCoexGateSinceUS = 0;
+static uint64_t awdlCoexGateLimitUS = 0;
+static int awdlCoexGateKind = 0;
 static uint64_t awdlCoexBaTimelineLastUS = 0, awdlCoexBaTimelinePublishedUS = 0, awdlCoexLastRoutinePublishUS = 0;
 static uint64_t awdlSlotNextPublishUS = 0, awdlFrameDumpNextPublishUS = 0, awdlRxLastSampleUS = 0, awdlSchedSpPlannedEndUS = 0;
 static char awdlCoexFaultSnapshot[160] = {};
@@ -221,7 +233,7 @@ static void itlFwDiagPublish() {}
 static void awdlSlotDiagPublish() {}
 static void awdlFrameDumpPublish() {}
 static void awdlAppendFmt(char *, size_t, size_t &, const char *, ...) {}
-static bool awdlCoexScheduleCurrent() { return false; }
+static bool awdlCoexScheduleCurrent() { return g_sched_current; }
 static bool awdlSchedSyncTxGated() { return false; }
 static bool awdlMcastAwPosition(uint64_t, uint32_t *, bool *) { return false; }
 static bool awdlMiDue(uint64_t) { return false; }
@@ -297,7 +309,7 @@ public:
         return 0;
     }
 
-    static bool awdlCoexDemandAllowed();
+    static bool awdlCoexDemandAllowed(const struct iwx_softc *);
     void awdlCoexScheduleStart(iwx_softc *);
     static void awdlCoexStartTask(void *);
     static void awdlCoexTxTask(void *);
@@ -323,8 +335,9 @@ int main() {
 
     // 1. With setAWDLInterfaceActive(false) (AirportItlwm start state):
     // Entering S_RUN + portReady must NOT schedule awdl_start_task, add MAC 1, or arm timer!
-    awdlCoexInterfaceRequired = true;
-    awdlCoexInterfaceActive = true; // force transition to false
+    sc->sc_awdl_coex_required = true;
+    sc->sc_awdl_coex_active = true; // force transition to false
+    sc->sc_awdl_coex_always_on = false;
     drv.setAWDLInterfaceActive(false);
     g_added_tasks.clear();
     g_tx_timer.arms.clear();
@@ -344,22 +357,43 @@ int main() {
     ItlIwx::awdlCoexTxTask(sc);
     assert(!g_tx_timer.pending && g_tx_timer.arms.empty());
 
+    // P1-4: Two independent iwx_softc structs keep isolated sc_awdl_coex_* state
+    {
+        ItlIwx drvA, drvB;
+        drvA.com.sc_awdl_coex_required = true;
+        drvA.com.sc_awdl_coex_active = true;
+        drvA.com.sc_awdl_coex_always_on = false;
+        drvB.com.sc_awdl_coex_required = true;
+        drvB.com.sc_awdl_coex_active = false;
+        drvB.com.sc_awdl_coex_always_on = false;
+        assert(ItlIwx::awdlCoexDemandAllowed(&drvA.com));
+        assert(!ItlIwx::awdlCoexDemandAllowed(&drvB.com));
+        drvB.com.sc_awdl_coex_always_on = true;
+        drvA.com.sc_awdl_coex_active = false;
+        assert(!ItlIwx::awdlCoexDemandAllowed(&drvA.com));
+        assert(ItlIwx::awdlCoexDemandAllowed(&drvB.com));
+        assert(!ItlIwx::awdlCoexDemandAllowed(nullptr));
+    }
+
     // 2. Activating AWDL while S_RUN && portReady arms timer and schedules listener cleanly
     drv.setAWDLInterfaceActive(true);
     assert(g_tx_timer.pending && g_tx_timer.last_ms == int(kAwdlCoexTxPeriodMS));
     assert(g_added_tasks.size() == 1 && g_added_tasks[0] == &sc->awdl_start_task);
 
-    // While !awdlCoexAdded (even with stale awdlCoexGateSinceUS / peer pause / lastData),
-    // awdlCoexTxTask must NEVER drop to 20ms, 2ms, or 1ms!
+    // P2-2: While !coexLive (!awdlCoexAdded), awdlCoexTxTask clears stale awdlCoexGateSinceUS/Kind/Limit
+    // and NEVER drops to 20ms, 2ms, or 1ms!
     awdlCoexAdded = false;
     awdlCoexGate = true;
     awdlCoexGateSinceUS = g_now_us - 1000;
+    awdlCoexGateKind = 2;
+    awdlCoexGateLimitUS = 50000;
     awdlCoexBaPeerPauseEnabled = true;
     awdlPeer.pause.paused = true;
     awdlCoexLastDataUS = g_now_us - 1000;
     awdlCoexStationReadyGen = -1; // keep !awdlCoexAdded across TxTask tick
     g_tx_timer.arms.clear();
     ItlIwx::awdlCoexTxTask(sc);
+    assert(awdlCoexGateSinceUS == 0 && awdlCoexGateKind == 0 && awdlCoexGateLimitUS == 0);
     assert(g_tx_timer.arms.size() == 1);
     assert(g_tx_timer.last_ms == int(kAwdlCoexTxPeriodMS));
     assert(g_tx_timer.last_ms != 20 && g_tx_timer.last_ms != 2 && g_tx_timer.last_ms != 1);
@@ -376,10 +410,84 @@ int main() {
     ItlIwx::awdlCoexStartTask(sc);
     assert(awdlCoexAdded && drv.listener_adds == 1);
 
-    // 3. Deactivating AWDL removes listener cleanly, cancels timer, and stops re-arming
+    // P2-3: BT 2.4 GHz 100 ms pacing applies only when idle and does NOT delay fast wakes
+    {
+        ieee80211_channel ch2g{};
+        ch2g.ic_freq = 2412;
+        ch2g.ic_flags = 0x80U; // 2 GHz
+        bss.in_ni.ni_chan = &ch2g;
+        sc->sc_bt_coex_active = true;
+        itlBtCoexOff = false;
+        awdlCoexAdded = true;
+        awdlCoexGeneration = sc->sc_generation;
+
+        // Clear all fast signals -> 20 ms coex tick clamps to 100 ms
+        awdlCoexData = true;
+        awdlCoexLastDataUS = 0;
+        awdlCoexBaPeerPauseEnabled = false;
+        awdlPeer.pause.paused = false;
+        awdlPeer.bulk.active = false;
+        awdlCoexGate = false;
+        awdlCoexGateSinceUS = 0;
+        awdlAwSync = false;
+        g_sched_current = false;
+        g_until_present_aw_us = 0;
+        awdlSchedHandover = false;
+        awdlSchedSpPlannedEndUS = 0;
+        ItlIwx::awdlCoexTxTask(sc);
+        assert(g_tx_timer.last_ms == 100);
+
+        // dataActive -> 2 ms (NOT 100 ms)
+        awdlCoexLastDataUS = g_now_us - 1000;
+        ItlIwx::awdlCoexTxTask(sc);
+        assert(g_tx_timer.last_ms == 2);
+        awdlCoexLastDataUS = 0;
+
+        // peerPauseFast -> 1 ms (NOT 100 ms)
+        awdlCoexBaPeerPauseEnabled = true;
+        awdlPeer.pause.paused = true;
+        ItlIwx::awdlCoexTxTask(sc);
+        assert(g_tx_timer.last_ms == 1);
+        awdlPeer.pause.paused = false;
+        awdlCoexBaPeerPauseEnabled = false;
+
+        // gateFast -> 1 ms (NOT 100 ms)
+        awdlCoexGate = true;
+        awdlCoexGateSinceUS = g_now_us - 1000;
+        ItlIwx::awdlCoexTxTask(sc);
+        assert(g_tx_timer.last_ms == 1);
+        awdlCoexGate = false;
+        awdlCoexGateSinceUS = 0;
+
+        // awSyncFast -> 5 ms (NOT 100 ms)
+        awdlAwSync = true;
+        g_sched_current = true;
+        g_until_present_aw_us = 5000ULL;
+        ItlIwx::awdlCoexTxTask(sc);
+        assert(g_tx_timer.last_ms == 5);
+        awdlAwSync = false;
+        g_sched_current = false;
+        g_until_present_aw_us = 0;
+
+        // handoverFast -> 4 ms (NOT 100 ms)
+        awdlSchedHandover = true;
+        awdlSchedSpPlannedEndUS = g_now_us + 4000ULL;
+        ItlIwx::awdlCoexTxTask(sc);
+        assert(g_tx_timer.last_ms == 4);
+        awdlSchedHandover = false;
+        awdlSchedSpPlannedEndUS = 0;
+        sc->sc_bt_coex_active = false;
+        bss.in_ni.ni_chan = &ch;
+    }
+
+    // 3. Deactivating AWDL removes listener cleanly, clears gate (P2-2), cancels timer, stops re-arming
+    awdlCoexGateSinceUS = g_now_us - 500;
+    awdlCoexGateKind = 1;
+    awdlCoexGateLimitUS = 10000;
     g_deleted_tasks.clear();
     g_tx_timer.arms.clear();
     drv.setAWDLInterfaceActive(false);
+    assert(awdlCoexGateSinceUS == 0 && awdlCoexGateKind == 0 && awdlCoexGateLimitUS == 0);
     assert(!awdlCoexAdded && drv.listener_removes == 1);
     assert(!g_tx_timer.pending);
     assert(!g_deleted_tasks.empty());

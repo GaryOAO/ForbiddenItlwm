@@ -112,15 +112,61 @@ callback = (root / 'ForbiddenItlwm/AirportItlwmSkywalkInterface.cpp').read_text(
 call = re.search(r'ItlNativeScan::decode\(sd, [^\n]+?, scan\)', callback).group(0)
 # Regression: an unrecognised request, or one that arrives during a directed
 # scan, must keep the old cache path instead of failing macOS's scan.
+# The single kIOReturnBusy in setSCAN_REQ must be the inDhcpGraceWindow() branch,
+# which only defers wildcard/passive background scans and never blocks directed SSID
+# or single-channel probes.
 req_body = callback[callback.index('setSCAN_REQ(struct apple80211_scan_data'):callback.index('void AirportItlwmSkywalkInterface::completeNativeScan')]
-req_body_no_grace = re.sub(r'#ifndef AIRPORT_WCL\s+if \([^)]*inDhcpGraceWindow\(\)[\s\S]*?#endif\s*', '', req_body)
-assert 'kIOReturnBusy' not in req_body_no_grace, 'setSCAN_REQ must not refuse a scan during a directed scan'
+grace_match = re.search(
+    r'if\s*\([^\n]*inDhcpGraceWindow\(\)[\s\S]*?return kIOReturnBusy;\s*\}',
+    req_body,
+)
+assert grace_match is not None, 'expected inDhcpGraceWindow() branch in setSCAN_REQ'
+grace_guard = grace_match.group(0)
+assert req_body.count('kIOReturnBusy') == 1, 'kIOReturnBusy must appear only in the inDhcpGraceWindow() branch'
+assert 'inDhcpGraceWindow()' in grace_guard
 assert re.search(r'decode\([^\n]*\)\)\n\s*scan = \{\};', req_body), 'decode failure must fall back to the cache path'
 callback_fixture = r'''
 struct LegacyScanPrefix { uint8_t bytes[0x648]; };
 static bool decodeNativeCallback(const void *input, ItlNativeScan::Request &scan) {
     const auto *sd = static_cast<const LegacyScanPrefix *>(input);
     return CALLBACK_DECODE;
+}
+struct MockDhcpScanGate {
+    struct IcState { int ic_state = 5; } ic_storage, *ic = &ic_storage;
+    static constexpr int IEEE80211_S_RUN = 5;
+    static constexpr int kIOReturnBusy = -536870187;
+    void *instance = nullptr;
+    bool grace = false;
+    int published = 0;
+    bool inDhcpGraceWindow() const { return grace; }
+    void staScanPublish(void *) { ++published; }
+    int evalGraceGuard(const ItlNativeScan::Request &scan) {
+        GRACE_GUARD
+        return kIOReturnSuccess;
+    }
+};
+static void checkSetScanReqDhcpGrace() {
+    MockDhcpScanGate gate;
+    ItlNativeScan::Request wildcardPassive{};
+    ItlNativeScan::Request wildcardActive{};
+    wildcardActive.active = true;
+    wildcardActive.count = 0;
+    wildcardActive.restricted = false;
+    ItlNativeScan::Request directedSsid{};
+    directedSsid.active = true;
+    directedSsid.count = 1;
+    ItlNativeScan::Request restricted{};
+    restricted.active = true;
+    restricted.count = 0;
+    restricted.restricted = true;
+
+    gate.grace = true;
+    assert(gate.evalGraceGuard(wildcardPassive) == MockDhcpScanGate::kIOReturnBusy);
+    assert(gate.evalGraceGuard(wildcardActive) == MockDhcpScanGate::kIOReturnBusy);
+    assert(gate.evalGraceGuard(directedSsid) == kIOReturnSuccess);
+    assert(gate.evalGraceGuard(restricted) == kIOReturnSuccess);
+    gate.grace = false;
+    assert(gate.evalGraceGuard(wildcardPassive) == kIOReturnSuccess);
 }
 static void checkNativeCallbackBuffer() {
     uint8_t bytes[ItlNativeScan::NativeSize] = {};
@@ -129,8 +175,8 @@ static void checkNativeCallbackBuffer() {
     ItlNativeScan::Request scan = {};
     assert(decodeNativeCallback(bytes, scan));
 }
-'''.replace('CALLBACK_DECODE', call)
-program = program.replace('int main() {', callback_fixture + '\nint main() {\n    checkNativeCallbackBuffer();')
+'''.replace('CALLBACK_DECODE', call).replace('GRACE_GUARD', grace_guard)
+program = program.replace('int main() {', callback_fixture + '\nint main() {\n    checkNativeCallbackBuffer();\n    checkSetScanReqDhcpGrace();')
 with tempfile.TemporaryDirectory(prefix='native-scan-driver-') as directory:
     p = Path(directory)
     (p / 'test.cpp').write_text(program)

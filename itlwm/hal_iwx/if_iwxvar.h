@@ -845,6 +845,9 @@ struct iwx_softc {
     bool sc_dhcp_grace_active;
     bool sc_bt_coex_active;
     uint32_t sc_bt_coex_profile_mask;
+    bool sc_awdl_coex_required;
+    bool sc_awdl_coex_active;
+    bool sc_awdl_coex_always_on;
 
 #if NBPFILTER > 0
 	caddr_t			sc_drvbpf;

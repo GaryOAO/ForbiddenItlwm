@@ -2973,8 +2973,6 @@ bool AirportItlwm::init(OSDictionary *properties)
     power_state = 0;
     adapterStopping = false;
     linkStateGeneration = 0;
-    btcMode = 0;
-    btcOptions = 0;
     memset(geo_location_cc, 0, sizeof(geo_location_cc));
     return ret;
 }
@@ -3283,14 +3281,6 @@ bool AirportItlwm::startDriver(IOService *provider)
         itlDisableFragScan = PE_parse_boot_argn("-itlwmnoscandefrag", &noDefrag, sizeof(noDefrag)) != 0;
         setProperty("ItlwmScanFragDisabled", itlDisableFragScan);
     }
-
-#ifdef AIRPORT_WCL
-    itlMccProbeReadBios(pciNub);
-    extern int itlwmHeRuntime;
-    int he_enabled = 0;
-    itlwmHeRuntime = (PE_parse_boot_argn("itlwm_he", &he_enabled, sizeof(he_enabled)) && he_enabled == 1) ? 1 : 0;
-    if (itlwmHeRuntime)
-        fHalService->get80211Controller()->ic_userflags |= IEEE80211_F_HEON;
     // itlwm_scanout=N (120..480 TU): longer visits off the home channel during full scans while
     // associated, so several passive channels are covered per visit. Out of range or unset: 120.
     {
@@ -3300,6 +3290,14 @@ bool AirportItlwm::startDriver(IOService *provider)
             itlScanMaxOutTU = scanOut;
         setProperty("ItlwmScanMaxOutTU", itlScanMaxOutTU ? itlScanMaxOutTU : 120U, 32);
     }
+
+#ifdef AIRPORT_WCL
+    itlMccProbeReadBios(pciNub);
+    extern int itlwmHeRuntime;
+    int he_enabled = 0;
+    itlwmHeRuntime = (PE_parse_boot_argn("itlwm_he", &he_enabled, sizeof(he_enabled)) && he_enabled == 1) ? 1 : 0;
+    if (itlwmHeRuntime)
+        fHalService->get80211Controller()->ic_userflags |= IEEE80211_F_HEON;
     // itlwm_lqmint=N (1..60 s): link-quality updates to WCL only on a 3 dB RSSI change or every N s.
     {
         extern uint32_t itlLqmMinIntervalSec;
@@ -3822,13 +3820,16 @@ setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *ar
     that->fNetIf->postMessage(APPLE80211_M_SSID_CHANGED, NULL, 0, false);
     if ((IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp) {
         that->fNetIf->reportLinkStatus(3, 0x80);
-        static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->startDhcpGraceWindow();
     } else {
         that->fNetIf->reportLinkStatus(1, 0);
-        static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->clearDhcpGraceWindow();
     }
     if (that->bsdInterface)
         that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
+    if ((IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp) {
+        static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->startDhcpGraceWindow();
+    } else {
+        static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->clearDhcpGraceWindow();
+    }
     return ret;
 #endif
 }
