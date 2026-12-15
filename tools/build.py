@@ -87,14 +87,33 @@ __attribute__((visibility("hidden"))) int _kext_apple_cc=__APPLE_CC__;
     kext=out/(NAME+'.kext')/'Contents';(kext/'MacOS').mkdir(parents=True,exist_ok=True)
     exe=kext/'MacOS'/NAME
     subprocess.run(['xcrun','clang++','-arch','x86_64','-mmacosx-version-min=10.15','-nostdlib','-Xlinker','-kext','-Xlinker','-no_fixup_chains','-lkmodc++','-lkmod','-lcc_kext','-L'+str(sdk/'Library/x86_64'),'-o',exe,*objs],check=True)
-    # A kext links with undefined symbols (the kernel binds them at load), so a method declared and never defined
-    # in this target links too and leaves its vtable slot pointing nowhere (#114: Sonoma 0.7.0-alpha.4 panicked
-    # at boot). Fail on any undefined symbol of a class this kext defines.
+    # A kext links with undefined symbols (the kernel binds them at load), so any method, namespace global,
+    # or function declared and never defined in this target links silently and leaves a fatal unresolved GOT/vtable
+    # entry at runtime (#114 Sonoma boot panic; AirportWCL::itlDisableFragScan bgscan page fault). Fail on any
+    # undefined symbol belonging to any class, namespace, or driver prefix this kext defines, and when building
+    # on a matching macOS host with KernelCollections present, verify every undefined symbol against the KC exports.
     defined=subprocess.run(['nm','-m',exe],capture_output=True,text=True,check=True).stdout
     own={m.group(1) for m in re.finditer(r'\(__DATA,__const\) (?:non-)?external __ZTV(\d+[A-Za-z_]\w*)$',defined,re.M)}
+    for m in re.finditer(r'\(__[A-Z]+,__[a-z_]+\) (?:non-)?external __ZNK?(\d+)([A-Za-z_]\w*)',defined):
+        n=int(m.group(1));scope=m.group(2)[:n]
+        if not scope.startswith(('IO','OS')):own.add(f'{n}{scope}')
+    own.update({'10AirportWCL','7ItlAWDL'})
     undefined=subprocess.run(['nm','-u',exe],capture_output=True,text=True,check=True).stdout.split()
-    missing=[u for u in undefined if any(u.startswith(('__ZN'+c,'__ZNK'+c)) for c in own)]
-    if missing:print('--- undefined methods of this kext\'s own classes:\n'+'\n'.join(missing));raise SystemExit(1)
+    drv_c_prefixes=('_itl','_Itl','_awdl','_AWDL','_iwx_','_iwm_','_iwn_','_ieee80211_')
+    drv_cxx_re=re.compile(r'^__Z\d+(?:itl|Itl|awdl|AWDL|iwx_|iwm_|iwn_|ieee80211_)')
+    missing=[u for u in undefined if any(u.startswith(('__ZN'+c,'__ZNK'+c)) for c in own) or u.startswith(drv_c_prefixes) or drv_cxx_re.match(u)]
+    if missing:print('--- undefined symbols of this kext\'s own classes/namespaces:\n'+'\n'.join(missing));raise SystemExit(1)
+    host_darwin_for_target={'tahoe':'25.','sequoia':'24.','sonoma':'23.','ventura':'22.'}[a.target]
+    boot_kc=Path('/System/Library/KernelCollections/BootKernelExtensions.kc')
+    if os.uname().release.startswith(host_darwin_for_target) and boot_kc.exists():
+        kc_syms=set()
+        for kc in (boot_kc,Path('/System/Library/KernelCollections/SystemKernelExtensions.kc')):
+            if kc.exists():
+                for line in subprocess.run(['nm','-g',str(kc)],capture_output=True,text=True,errors='ignore',check=True).stdout.splitlines():
+                    parts=line.split()
+                    if len(parts)>=3 and parts[1]!='U':kc_syms.add(parts[2])
+        kc_missing=[u for u in undefined if u not in kc_syms]
+        if kc_missing:print(f'--- undefined symbols missing from host {a.target} KernelCollections:\n'+'\n'.join(kc_missing));raise SystemExit(1)
     p=plistlib.loads((R/'ForbiddenItlwm/WCL/Info.plist').read_bytes())
     def sub(v):
         if isinstance(v,dict):return {k:sub(x) for k,x in v.items()}

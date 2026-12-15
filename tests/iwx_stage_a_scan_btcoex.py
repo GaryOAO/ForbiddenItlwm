@@ -48,7 +48,10 @@ iwm_fns = "\n\n".join([
     extract_fn(iwm_scan_src, "int ItlIwm::\niwm_umac_scan("),
 ])
 
+v2_frag_global = extract_fn(v2_src, "namespace AirportWCL {\nbool itlDisableFragScan")
+
 sky_fns = "\n\n".join([
+    v2_frag_global,
     extract_fn(v2_src, "bool AirportItlwm::hasConfiguredIpv4() const"),
     extract_fn(sky_src, "bool AirportItlwmSkywalkInterface::refreshDhcpGraceWindow()"),
     extract_fn(sky_src, "bool AirportItlwmSkywalkInterface::inDhcpGraceWindow()"),
@@ -770,6 +773,12 @@ int main() {
 
         const auto t_bt = AirportWCL::scanTiming(0, true, true, 0, true);
         assert(t_bt.fragmented && t_bt.maxOutTU == 44 && t_bt.suspendTU == 120);
+
+        // Verify kernel global AirportWCL::itlDisableFragScan linkage & toggle
+        AirportWCL::itlDisableFragScan = true;
+        const auto t_glob_off = AirportWCL::scanTiming(0, true, true, 0, false);
+        assert(!t_glob_off.fragmented && t_glob_off.maxOutTU == 120 && t_glob_off.suspendTU == 120);
+        AirportWCL::itlDisableFragScan = false;
     }
 
     // 2. hal_iwx dwell v10/v11 & iwx_umac_scan* + BT coex 2.4G vs 5G (both WCL and !AIRPORT_WCL)
@@ -922,6 +931,7 @@ with tempfile.TemporaryDirectory(prefix="iwx-stage-a-scan-") as d:
             "xcrun", "clang++", "-std=c++14", "-Wall", "-Wextra", "-Wno-unused-parameter",
             "-I" + str(root / "ForbiddenItlwm/WCL"),
             "-I" + str(root / "include"),
+            "-DITL_TEST_KERNEL_SCAN_GLOBALS=1",
             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
             *extra_defs,
             str(src), "-o", str(exe),

@@ -358,7 +358,9 @@ extern void itlSkywalkSetCompanionInterfaceId(IO80211SkywalkInterface *, UInt32)
 
 IO80211WorkQueue *_fWorkloop;
 IOCommandGate *_fCommandGate;
+namespace AirportWCL {
 bool itlDisableFragScan = false;
+}
 
 #if defined(ITL_AWDL_NATIVE)
 IOReturn ItlAWDLInterface::getAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *data)
@@ -4297,8 +4299,8 @@ bool AirportItlwm::startDriver(IOService *provider)
         fHalService->get80211Controller()->ic_userflags |= IEEE80211_F_NOHT40;
     {
         int noDefrag = 0;
-        itlDisableFragScan = PE_parse_boot_argn("-itlwmnoscandefrag", &noDefrag, sizeof(noDefrag)) != 0;
-        setProperty("ItlwmScanFragDisabled", itlDisableFragScan);
+        AirportWCL::itlDisableFragScan = PE_parse_boot_argn("-itlwmnoscandefrag", &noDefrag, sizeof(noDefrag)) != 0;
+        setProperty("ItlwmScanFragDisabled", AirportWCL::itlDisableFragScan);
     }
     // itlwm_scanout=N (120..480 TU): longer visits off the home channel during full scans while
     // associated, so several passive channels are covered per visit. Out of range or unset: 120.

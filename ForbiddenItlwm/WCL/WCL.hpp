@@ -381,7 +381,7 @@ struct ScanTiming {
 // home window coincided with firmware resets on AX210, so suspendTU stays >= 110 TU.
 // When fragmentation is unsupported or disableFragScan is set, awayMilliseconds is
 // ignored and unfragmented {btCoex2GActive ? 60 : 120, false, 120} is returned.
-#ifdef KERNEL
+#if defined(KERNEL) || defined(ITL_TEST_KERNEL_SCAN_GLOBALS)
 extern bool itlDisableFragScan;
 #endif
 inline ScanTiming scanTiming(uint32_t awayMilliseconds, bool associated,
@@ -392,7 +392,7 @@ inline ScanTiming scanTiming(uint32_t awayMilliseconds, bool associated,
         return {0, false, 0};
     if (maxOutOverrideTU > 120)
         return {maxOutOverrideTU, false, 120};
-#ifdef KERNEL
+#if defined(KERNEL) || defined(ITL_TEST_KERNEL_SCAN_GLOBALS)
     const bool fragDisabled = disableFragScan || itlDisableFragScan;
 #else
     const bool fragDisabled = disableFragScan;
