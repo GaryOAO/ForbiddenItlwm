@@ -13485,7 +13485,8 @@ awdlRxTask(void *arg)
     struct ieee80211com *ic = &sc->sc_ic;
     const bool running = ic->ic_opmode == IEEE80211_M_MONITOR && ic->ic_state == IEEE80211_S_RUN &&
         (sc->sc_flags & IWX_FLAG_MAC_ACTIVE) && sc->sc_phyctxt[0].channel;
-    if (running && awdlRadioProbe && !awdlBackgroundScanActive) {
+    if (running && awdlRadioProbe && !awdlBackgroundScanActive &&
+        that->iwx_lookup_cmd_ver(sc, IWX_SYSTEM_GROUP, IWX_SYSTEM_STATISTICS_CMD) == IWX_FW_CMD_VER_UNKNOWN) {
         static uint64_t lastRequestUS;
         const uint64_t nowUS = awdlUptimeUS();
         if (!lastRequestUS || nowUS - lastRequestUS >= 2000000) {
@@ -21198,6 +21199,9 @@ iwx_clear_statistics(struct iwx_softc *sc)
         return iwx_send_statistics_cmd_clear(sc);
     case 1:
         return iwx_send_system_statistics_cmd_clear(sc);
+    case 2:
+        DPRINTF(("%s: skipping system statistics v2 clear\n", DEVNAME(sc)));
+        break;
     default:
         printf("%s: unknown statistics command version %u\n",
                DEVNAME(sc), version);

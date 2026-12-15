@@ -4834,6 +4834,8 @@ IOReturn AirportItlwm::
 setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3)
 {
     AirportItlwm *that = OSDynamicCast(AirportItlwm, target);
+    if (!that)
+        return kIOReturnNotReady;
 #ifdef AIRPORT_WCL
     const IO80211LinkState linkState = (IO80211LinkState)(uint64_t)arg0;
     const bool up = (linkState == kIO80211NetworkLinkUp);
