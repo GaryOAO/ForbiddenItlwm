@@ -2803,7 +2803,7 @@ iwx_read_firmware(struct iwx_softc *sc)
         const char *baseName = (sc->sc_cfg && sc->sc_cfg->fwname) ? sc->sc_cfg->fwname : sc->sc_fwname;
         const size_t baseLen = baseName ? strlen(baseName) : 0;
         const bool is77 = (baseLen > 9 && strcmp(baseName + baseLen - 9, "-77.ucode") == 0);
-        if (is77 && itlwmIwxApi68) {
+        if (is77 && (itlwmIwxApi68 || sc->sc_force_api68)) {
             snprintf(sc->sc_fwname_buf, sizeof(sc->sc_fwname_buf), "%.*s-68.ucode",
                      (int)(baseLen - 9), baseName);
             sc->sc_fwname = sc->sc_fwname_buf;
@@ -3637,6 +3637,8 @@ iwx_load_pnvm(struct iwx_softc *sc)
     int err = 0;
     struct iwx_fw_info *fw = &sc->sc_fw;
 
+    sc->sc_pnvm_status = 0;
+
     /* if the SKU_ID is empty, there's nothing to do */
     if (!sc->sku_id[0] && !sc->sku_id[1] && !sc->sku_id[2])
         return 0;
@@ -3653,9 +3655,27 @@ iwx_load_pnvm(struct iwx_softc *sc)
             }
         } else {
             err = iwx_read_pnvm(sc);
-            if (err && err != ENOENT) {
-                iwx_pnvm_free(fw);
-                return err;
+            if (err) {
+                if (err != ENOENT) {
+                    iwx_pnvm_free(fw);
+                    return err;
+                }
+                if (sc->pnvm_dma.vaddr == NULL && sc->sc_fwname) {
+                    const size_t fwLen = strlen(sc->sc_fwname);
+                    bool hasGf = false;
+                    for (const char *p = sc->sc_fwname; p[0] && p[1] && p[2] && p[3]; ++p) {
+                        if (strncmp(p, "-gf-", 4) == 0) {
+                            hasGf = true;
+                            break;
+                        }
+                    }
+                    if (hasGf && fwLen > 9 && strcmp(sc->sc_fwname + fwLen - 9, "-77.ucode") == 0) {
+                        XYLog("%s: PNVM missing for %s (err=%d)\n",
+                              DEVNAME(sc), sc->sc_fwname, err);
+                        iwx_pnvm_free(fw);
+                        return ENOENT;
+                    }
+                }
             }
         }
     } else {
@@ -3671,6 +3691,11 @@ iwx_load_pnvm(struct iwx_softc *sc)
     }
 
     err = iwx_wait_notification(sc, &sc->sc_init_complete, IWX_PNVM_COMPLETE, 2000);
+    if (!err && sc->sc_pnvm_status != 0) {
+        XYLog("%s: PNVM init failed with status 0x%x\n",
+              DEVNAME(sc), sc->sc_pnvm_status);
+        err = EIO;
+    }
     iwx_pnvm_free(fw);
     return err;
 }
@@ -29903,14 +29928,17 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 break;
             }
                 
-            case IWX_WIDE_ID(IWX_REGULATORY_AND_NVM_GROUP, IWX_PNVM_INIT_COMPLETE_NTFY):
-                sc->sc_init_complete |= IWX_PNVM_COMPLETE;
-                getMainCommandGate()->commandWakeup(&sc->sc_init_complete);
+            case IWX_WIDE_ID(IWX_REGULATORY_AND_NVM_GROUP, IWX_PNVM_INIT_COMPLETE_NTFY): {
                 struct iwl_pnvm_init_complete_ntfy *pnvm_ntf;
                 SYNC_RESP_STRUCT(pnvm_ntf, pkt, struct iwl_pnvm_init_complete_ntfy *);
+                sc->sc_pnvm_status = IWX_NOTIF_FITS(pkt, struct iwl_pnvm_init_complete_ntfy)
+                    ? le32toh(pnvm_ntf->status) : 0;
                 if (IWX_NOTIF_FITS(pkt, struct iwl_pnvm_init_complete_ntfy))
-                    XYLog("PNVM complete notification received with status 0x%0x\n", le32toh(pnvm_ntf->status));
+                    XYLog("PNVM complete notification received with status 0x%0x\n", sc->sc_pnvm_status);
+                sc->sc_init_complete |= IWX_PNVM_COMPLETE;
+                getMainCommandGate()->commandWakeup(&sc->sc_init_complete);
                 break;
+            }
                 
             case IWX_INIT_COMPLETE_NOTIF:
                 sc->sc_init_complete |= IWX_INIT_COMPLETE;
@@ -31859,8 +31887,48 @@ iwx_preinit(struct iwx_softc *sc)
     if (generation != sc->sc_generation)
         return ENXIO;
     iwx_stop_device(sc);
-    if (err)
-        return err;
+    if (err) {
+        const char *baseName = (sc->sc_cfg && sc->sc_cfg->fwname) ? sc->sc_cfg->fwname : sc->sc_fwname;
+        const size_t baseLen = baseName ? strlen(baseName) : 0;
+        if (!sc->sc_force_api68 && !itlwmIwxApi68 &&
+            baseLen > 9 && strcmp(baseName + baseLen - 9, "-77.ucode") == 0) {
+            char fallbackName[64];
+            snprintf(fallbackName, sizeof(fallbackName), "%.*s-68.ucode",
+                     (int)(baseLen - 9), baseName);
+            if (getFWDescByName(fallbackName) != NULL) {
+                XYLog("%s: %s init failed (err=%d), falling back to %.*s-68.ucode\n",
+                      DEVNAME(sc), sc->sc_fwname ? sc->sc_fwname : baseName,
+                      err, (int)(baseLen - 9), baseName);
+                iwx_fw_info_free(&sc->sc_fw);
+                sc->sc_fw.fw_status = IWX_FW_STATUS_NONE;
+                iwx_pnvm_free_dma(sc);
+                iwx_dma_contig_free(&sc->iml_dma);
+                iwx_ctxt_info_free_paging(sc);
+                memset(sc->sc_fwver, 0, sizeof(sc->sc_fwver));
+                sc->sc_capaflags = 0;
+                sc->sc_capa_max_probe_len = 0;
+                sc->sc_capa_n_scan_channels = 0;
+                sc->sc_capa_num_stations = 0;
+                memset(sc->sc_ucode_api, 0, sizeof(sc->sc_ucode_api));
+                memset(sc->sc_enabled_capa, 0, sizeof(sc->sc_enabled_capa));
+                memset(sc->cmd_versions, 0, sizeof(sc->cmd_versions));
+                sc->n_cmd_versions = 0;
+                sc->sc_force_api68 = true;
+                sc->sc_init_complete = 0;
+                err = iwx_start_hw(sc);
+                if (err) {
+                    XYLog("%s: could not initialize hardware\n", DEVNAME(sc));
+                    return err;
+                }
+                err = iwx_run_init_mvm_ucode(sc, 1);
+                if (generation != sc->sc_generation)
+                    return ENXIO;
+                iwx_stop_device(sc);
+            }
+        }
+        if (err)
+            return err;
+    }
     
     /* Print version info and MAC address on first successful fw load. */
     sc->attached = 1;

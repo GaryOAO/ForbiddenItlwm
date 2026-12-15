@@ -90,13 +90,18 @@ static inline int fls64(UInt64 x)
 
 static inline const char *reverse_strchr(const char *s, int c)
 {
-    char *find = NULL;
-    const char *ss = s;
-    
-    while (*ss != '\0' && (find = strchr(ss, c))) {
-        ss = ++find;
+    const char *last = NULL;
+    const char ch = (char)c;
+    if (s == NULL)
+        return NULL;
+    for (;;) {
+        if (*s == ch)
+            last = s;
+        if (*s == '\0')
+            break;
+        ++s;
     }
-    return ss;
+    return last;
 }
 
 #ifndef strrchr

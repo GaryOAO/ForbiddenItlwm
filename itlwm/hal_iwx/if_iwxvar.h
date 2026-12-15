@@ -774,6 +774,8 @@ struct iwx_softc {
     uint16_t sc_fw_mcc_int;
     const char *sc_pnvm_name;
     uint32_t sc_pnvm_ver;
+    bool sc_force_api68;
+    uint32_t sc_pnvm_status;
 
 	int sc_intmask;
 	int sc_flags;

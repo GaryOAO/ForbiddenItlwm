@@ -386,6 +386,8 @@ struct iwx_softc {
     char sc_fwver[64] = {};
     char sc_fw_mcc[3] = {};
     uint16_t sc_fw_mcc_int = 0;
+    bool sc_force_api68 = false;
+    uint32_t sc_pnvm_status = 0;
     int sc_hw_rev = 0;
     int sc_device_family = IWX_DEVICE_FAMILY_22000;
     int sc_integrated = 1;

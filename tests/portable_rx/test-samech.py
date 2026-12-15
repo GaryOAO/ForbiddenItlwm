@@ -361,6 +361,27 @@ u1_m2_rx_pkt_hunks = [
                 break;
             }''',
     ),
+    (
+        '''            case IWX_WIDE_ID(IWX_REGULATORY_AND_NVM_GROUP, IWX_PNVM_INIT_COMPLETE_NTFY): {
+                struct iwl_pnvm_init_complete_ntfy *pnvm_ntf;
+                SYNC_RESP_STRUCT(pnvm_ntf, pkt, struct iwl_pnvm_init_complete_ntfy *);
+                sc->sc_pnvm_status = IWX_NOTIF_FITS(pkt, struct iwl_pnvm_init_complete_ntfy)
+                    ? le32toh(pnvm_ntf->status) : 0;
+                if (IWX_NOTIF_FITS(pkt, struct iwl_pnvm_init_complete_ntfy))
+                    XYLog("PNVM complete notification received with status 0x%0x\\n", sc->sc_pnvm_status);
+                sc->sc_init_complete |= IWX_PNVM_COMPLETE;
+                getMainCommandGate()->commandWakeup(&sc->sc_init_complete);
+                break;
+            }''',
+        '''            case IWX_WIDE_ID(IWX_REGULATORY_AND_NVM_GROUP, IWX_PNVM_INIT_COMPLETE_NTFY):
+                sc->sc_init_complete |= IWX_PNVM_COMPLETE;
+                getMainCommandGate()->commandWakeup(&sc->sc_init_complete);
+                struct iwl_pnvm_init_complete_ntfy *pnvm_ntf;
+                SYNC_RESP_STRUCT(pnvm_ntf, pkt, struct iwl_pnvm_init_complete_ntfy *);
+                if (IWX_NOTIF_FITS(pkt, struct iwl_pnvm_init_complete_ntfy))
+                    XYLog("PNVM complete notification received with status 0x%0x\\n", le32toh(pnvm_ntf->status));
+                break;''',
+    ),
 ]
 for old_hunk, new_hunk in u1_m2_rx_pkt_hunks:
     assert wcl_dispatch.count(old_hunk) == 1

@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Verify Stage U2-FW + 5A: -77/-68 fallback, itlwm_iwx_api68, PNVM fix & fragmented DMA, and IML gating."""
 from pathlib import Path
+import re
 import subprocess
 import tempfile
+import zlib
 
 root = Path(__file__).resolve().parents[1]
 iwx_src = (root / "itlwm/hal_iwx/ItlIwx.cpp").read_text()
+kernel_h = (root / "itl80211/linux/kernel.h").read_text()
+fwbin_src = (root / "include/FwBinary.cpp").read_text()
 
 # Verify -77 defaults across Qu/QuZ/Cc/Ty/So configs and API 68 fallback presence.
 for sku in [
@@ -61,6 +65,15 @@ vtd_block = detach_fn[vtd_block_start:vtd_block_end]
 assert "sc->sc_dmat->reclaim()" in vtd_block
 assert "iwx_pnvm_free_dma" not in vtd_block and "iwx_fw_info_free" not in vtd_block
 
+reverse_strchr_fn = extract_fn(kernel_h, "static inline const char *reverse_strchr(")
+
+m_pnvm = re.search(r"const unsigned char iwlwifi_ty_a0_gf_a0_pnvm\[\] = \{([^}]*)\};", fwbin_src)
+assert m_pnvm, "missing iwlwifi_ty_a0_gf_a0_pnvm in FwBinary.cpp"
+pnvm_compressed = bytes(int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", m_pnvm.group(1)))
+pnvm_decompressed = zlib.decompress(pnvm_compressed)
+assert len(pnvm_decompressed) > 1024
+pnvm_c_bytes = ", ".join(f"0x{b:02x}" for b in pnvm_decompressed)
+
 iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "void ItlIwx::\niwx_fw_info_free("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_pnvm_free("),
@@ -74,6 +87,7 @@ iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "int ItlIwx::\niwx_read_pnvm("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_load_pnvm("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_ctxt_info_gen3_init("),
+    extract_fn(iwx_src, "int ItlIwx::\niwx_preinit("),
 ])
 
 program = r"""
@@ -94,6 +108,7 @@ using u_char = unsigned char;
 using uint = unsigned int;
 using bus_size_t = size_t;
 using OSObject = void;
+using IOReturn = int;
 
 #define XYLog(...) ((void)0)
 #define DPRINTF(x) ((void)0)
@@ -121,6 +136,10 @@ using OSObject = void;
 #define le16_to_cpup(p) le16toh(*(const uint16_t *)(p))
 #define le32_to_cpup(p) le32toh(*(const uint32_t *)(p))
 #define malloc(len, t, f) calloc(1, (len))
+
+// REVERSE_STRCHR_HERE
+#undef strrchr
+#define strrchr(x, y) reverse_strchr((x), (y))
 
 enum {
     IWX_DEVICE_FAMILY_22000 = 1,
@@ -214,7 +233,11 @@ enum {
     IWX_ERROR_EVENT_TABLE_UMAC = 1,
     IWX_ERROR_EVENT_TABLE_LMAC1 = 2,
     IWX_MAX_NUM_CMD_VERSIONS = 800,
+    IWX_CSR_HW_REV_TYPE_MSK = 0x000fff0,
 };
+
+#define IEEE80211_MODE_11A 0
+#define IEEE80211_ADDR_COPY(d, s) memcpy((d), (s), 6)
 
 #define IWX_RX_QUEUE_CB_SIZE(x) (9)
 #define IWX_TFD_QUEUE_CB_SIZE(x) (5)
@@ -296,12 +319,21 @@ struct iwx_tx_ring { int qid = 0; struct iwx_dma_info desc_dma; };
 struct iwx_rx_ring { struct iwx_dma_info free_desc_dma; struct iwx_dma_info used_desc_dma; struct iwx_dma_info stat_dma; };
 struct iwl_cfg { const char *fwname = nullptr; const char *pnvm_name = nullptr; };
 
+struct _ifnet { int if_flags = 0; };
+struct arpcom { struct _ifnet ac_if; uint8_t ac_enaddr[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01}; };
+struct ieee80211com {
+    struct arpcom ic_ac;
+    uint8_t ic_myaddr[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+    uint8_t ic_sup_rates[4][16] = {};
+};
 struct iwx_softc {
     const struct iwl_cfg *sc_cfg = nullptr;
     const char *sc_fwname = nullptr;
     char sc_fwname_buf[64] = {};
     const char *sc_pnvm_name = nullptr;
     uint32_t sc_pnvm_ver = 0;
+    bool sc_force_api68 = false;
+    uint32_t sc_pnvm_status = 0;
     uint32_t sku_id[3] = {};
     char sc_fwver[64] = {};
     char sc_fw_mcc[3] = {};
@@ -310,6 +342,8 @@ struct iwx_softc {
     int sc_hw_rf_id = 0;
     int sc_device_family = IWX_DEVICE_FAMILY_AX210;
     int sc_init_complete = 0;
+    int sc_generation = 1;
+    int attached = 0;
     uint32_t sc_capaflags = 0;
     uint32_t sc_capa_max_probe_len = 0;
     uint32_t sc_capa_n_scan_channels = IWX_DEFAULT_SCAN_CHANNELS;
@@ -334,9 +368,22 @@ struct iwx_softc {
         uint32_t uc_lmac_error_event_table[1] = {};
         uint32_t error_event_table_tlv_status = 0;
     } sc_uc;
+    struct {
+        uint8_t hw_addr[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+        bool sku_cap_11n_enable = false;
+        bool sku_cap_11ac_enable = false;
+        bool sku_cap_11ax_enable = false;
+        bool sku_cap_band_52GHz_enable = true;
+    } sc_nvm;
+    struct ieee80211com sc_ic;
     struct iwx_tx_ring txq[4];
     struct iwx_rx_ring rxq;
 };
+#define IC2IFP(ic) (&(ic)->ic_ac.ac_if)
+static const char *ether_sprintf(const uint8_t *) { return "02:00:00:00:00:01"; }
+static void ieee80211_channel_init(struct _ifnet *) {}
+static int if_setlladdr(struct _ifnet *, uint8_t *) { return 0; }
+static void ieee80211_media_init(struct _ifnet *) {}
 
 struct OSData {
     std::vector<uint8_t> bytes;
@@ -372,6 +419,7 @@ static uint64_t g_next_paddr = 0x100000ULL;
 static bool g_nic_lock_ok = true;
 static int g_init_fw_sec_ret = 0;
 static int g_wait_notif_ret = 0;
+static uint32_t g_wait_pnvm_status = 0;
 
 static uint32_t IWX_READ(struct iwx_softc *, uint32_t reg) { return g_csr[reg]; }
 static void IWX_WRITE(struct iwx_softc *, uint32_t reg, uint32_t val) { g_csr[reg] = val; }
@@ -383,13 +431,48 @@ static void IWX_SETBITS(struct iwx_softc *s, uint32_t r, uint32_t b) { g_csr[r] 
 
 class ItlIwx {
 public:
+    struct IOWorkLoop { bool inGate() { return true; } } wl;
+    struct IOCommandGate {
+        template <typename Fn>
+        int runAction(Fn, void *, void *) { return 0; }
+    } gate;
     struct iwx_softc com;
     struct iwx_context_info_gen3 ctxt_gen3_buf = {};
+    int preinit_start_hw_calls = 0;
+    int preinit_run_ucode_calls = 0;
+    int preinit_fail_on_77 = 0;
 
     ItlIwx() {
         com.ctxt_info_dma.vaddr = &ctxt_gen3_buf;
         com.ctxt_info_dma.size = sizeof(ctxt_gen3_buf);
     }
+
+    IOWorkLoop *getMainWorkLoop() { return &wl; }
+    IOCommandGate *getMainCommandGate() { return &gate; }
+    int iwx_prepare_card_hw(struct iwx_softc *) { return 0; }
+    int iwx_start_hw(struct iwx_softc *) { ++preinit_start_hw_calls; return 0; }
+    void iwx_stop_device(struct iwx_softc *) {}
+    int iwx_run_init_mvm_ucode(struct iwx_softc *sc, int) {
+        ++preinit_run_ucode_calls;
+        int r = iwx_read_firmware(sc);
+        if (r) return r;
+        // Simulate parsed FW/CAPA/DMA state from init image
+        sc->sc_capaflags = 0x1234;
+        sc->sc_capa_max_probe_len = 512;
+        sc->sc_capa_n_scan_channels = 67;
+        sc->sc_capa_num_stations = 16;
+        setbit(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG);
+        sc->n_cmd_versions = 3;
+        if (!sc->sc_force_api68 && preinit_fail_on_77 != 0) {
+            (void)iwx_dma_contig_alloc(nullptr, &sc->iml_dma, 16, 0);
+            (void)iwx_dma_contig_alloc(nullptr, &sc->pnvm_dma, 16, 0);
+            return preinit_fail_on_77;
+        }
+        return 0;
+    }
+    void iwx_setup_ht_rates(struct iwx_softc *) {}
+    void iwx_setup_vht_rates(struct iwx_softc *) {}
+    void iwx_setup_he_rates(struct iwx_softc *) {}
 
     int iwx_nic_lock(struct iwx_softc *) { return g_nic_lock_ok ? 1 : 0; }
     void iwx_nic_unlock(struct iwx_softc *) {}
@@ -406,7 +489,11 @@ public:
     void iwx_fw_version_str(char *buf, size_t len, uint32_t maj, uint32_t min, uint32_t api) {
         snprintf(buf, len, "%u.%u.%u", maj, min, api);
     }
-    int iwx_wait_notification(struct iwx_softc *, int *, int, int) { return g_wait_notif_ret; }
+    int iwx_wait_notification(struct iwx_softc *sc, int *, int, int) {
+        if (g_wait_pnvm_status != 0)
+            sc->sc_pnvm_status = g_wait_pnvm_status;
+        return g_wait_notif_ret;
+    }
 
     int iwx_dma_contig_alloc(void *, struct iwx_dma_info *d, size_t sz, size_t) {
         ++g_dma_alloc_count;
@@ -443,6 +530,7 @@ public:
     int iwx_read_pnvm(struct iwx_softc *);
     int iwx_load_pnvm(struct iwx_softc *);
     int iwx_ctxt_info_gen3_init(struct iwx_softc *, const struct iwx_fw_sects *);
+    int iwx_preinit(struct iwx_softc *);
 };
 
 // IWX_FNS_HERE
@@ -500,8 +588,33 @@ static std::vector<uint8_t> make_pnvm_blob(uint32_t sku0, uint16_t mac_type, uin
     return out;
 }
 
+static const uint8_t g_real_ty_pnvm[] = {
+    // REAL_TY_PNVM_HERE
+};
+
 int main() {
-    // 1. iwx_read_pnvm name truncation fix (-77 and -68 both -> -ty-a0-gf-a0.pnvm) & uncompress fail.
+    // 0. Real reverse_strchr() from kernel.h + strrchr macro unit edge cases
+    {
+        const char *fw77 = "iwlwifi-ty-a0-gf-a0-77.ucode";
+        const char *p = strrchr(fw77, '-');
+        assert(p && strcmp(p, "-77.ucode") == 0);
+
+        const char *so77 = "so-a0-gf-a0-77.ucode";
+        const char *ps = strrchr(so77, '-');
+        assert(ps && strcmp(ps, "-77.ucode") == 0);
+
+        assert(strrchr("nodelim", '-') == nullptr);
+        assert(strrchr(nullptr, '-') == nullptr);
+
+        const char *nul_src = "abc";
+        const char *pn = strrchr(nul_src, '\0');
+        assert(pn == nul_src + 3 && *pn == '\0');
+
+        const char *lead = "-abc";
+        assert(strrchr(lead, '-') == lead);
+    }
+
+    // 1. iwx_read_pnvm name truncation fix (-77 and -68 both -> -ty-a0-gf-a0.pnvm, so-a0-gf-a0-77 -> so-a0-gf-a0.pnvm, error edge cases) & uncompress fail.
     {
         ItlIwx drv;
         g_fw_map.clear();
@@ -509,6 +622,7 @@ int main() {
         OSData pnvm;
         pnvm.bytes = make_pnvm_blob(0x1111, 0x42, 0x10d, 1);
         g_fw_map["iwlwifi-ty-a0-gf-a0.pnvm"] = &pnvm;
+        g_fw_map["so-a0-gf-a0.pnvm"] = &pnvm;
         drv.com.sku_id[0] = 0x1111; drv.com.sku_id[1] = 2; drv.com.sku_id[2] = 3;
         drv.com.sc_hw_rev = 0x42 << 4;
         drv.com.sc_hw_rf_id = 0x10d << 12;
@@ -522,6 +636,24 @@ int main() {
         drv.iwx_pnvm_free(&drv.com.sc_fw);
         drv.iwx_pnvm_free_dma(&drv.com);
         assert(g_active_dma.empty());
+
+        // With so-a0-gf-a0-77.ucode -> so-a0-gf-a0.pnvm
+        g_fw_lookups.clear();
+        drv.com.sc_fwname = "so-a0-gf-a0-77.ucode";
+        assert(drv.iwx_read_pnvm(&drv.com) == 0);
+        assert(g_fw_lookups.back() == "so-a0-gf-a0.pnvm");
+        drv.iwx_pnvm_free(&drv.com.sc_fw);
+        drv.iwx_pnvm_free_dma(&drv.com);
+        assert(g_active_dma.empty());
+
+        // No delimiter or leading '-' returns EINVAL without consulting getFWDescByName
+        g_fw_lookups.clear();
+        drv.com.sc_fwname = "nodelim.ucode";
+        assert(drv.iwx_read_pnvm(&drv.com) == EINVAL);
+        assert(g_fw_lookups.empty());
+        drv.com.sc_fwname = "-leading.ucode";
+        assert(drv.iwx_read_pnvm(&drv.com) == EINVAL);
+        assert(g_fw_lookups.empty());
 
         // With -68.ucode
         g_fw_lookups.clear();
@@ -673,11 +805,24 @@ int main() {
         auto bad_hw = make_pnvm_blob(0x99, 0x37, 0x10d, 1);
         assert(drv.iwx_pnvm_parse(&drv.com, bad_hw.data(), bad_hw.size()) == ENOENT);
 
-        // Missing external .pnvm (ENOENT) still rings PNVM doorbell cleanly
+        // Missing external .pnvm for -gf- + -77.ucode returns ENOENT WITHOUT ringing PNVM doorbell
         g_fw_map.clear();
         g_prph.clear();
+        drv.com.sc_fwname = "iwlwifi-ty-a0-gf-a0-77.ucode";
+        assert(drv.iwx_load_pnvm(&drv.com) == ENOENT);
+        assert(g_prph.find(IWX_UREG_DOORBELL_TO_ISR6) == g_prph.end());
+
+        // Missing external .pnvm for non-'-gf-' preserves ENOENT passthrough & rings PNVM doorbell cleanly
+        g_prph.clear();
+        drv.com.sc_fwname = "iwlwifi-so-a0-hr-b0-77.ucode";
         assert(drv.iwx_load_pnvm(&drv.com) == 0);
         assert(g_prph[IWX_UREG_DOORBELL_TO_ISR6] == IWX_UREG_DOORBELL_TO_ISR6_PNVM);
+
+        // Non-zero sc_pnvm_status after wait returns EIO
+        g_wait_pnvm_status = 0xdeadbeefU;
+        assert(drv.iwx_load_pnvm(&drv.com) == EIO);
+        assert(drv.com.sc_pnvm_status == 0xdeadbeefU);
+        g_wait_pnvm_status = 0;
 
         // MAX_DRAM_ENTRY=64 overflow -> ERANGE
         auto too_many = make_pnvm_blob(0x99, 0x44, 0x10d, IWX_MAX_DRAM_ENTRY + 1);
@@ -785,10 +930,100 @@ int main() {
         assert(g_active_dma.empty());
     }
 
+    // 5. End-to-end real FwBinary.cpp iwlwifi-ty-a0-gf-a0.pnvm parsing + segmented DMA for AX210
+    {
+        ItlIwx drv;
+        drv.com.sc_device_family = IWX_DEVICE_FAMILY_AX210;
+        drv.com.sc_hw_rev = 0x420;
+        drv.com.sc_hw_rf_id = 0x10d000;
+        drv.com.sku_id[0] = 0x0510d0;
+        drv.com.sku_id[1] = 0;
+        drv.com.sku_id[2] = 0;
+        setbit(drv.com.sc_enabled_capa, IWX_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG);
+        g_dma_alloc_count = 0;
+        g_dma_alloc_fail_at = -1;
+        assert(drv.iwx_dma_contig_alloc(nullptr, &drv.com.prph_scratch_dma, sizeof(struct iwx_prph_scratch), 0) == 0);
+
+        // Direct iwx_pnvm_parse() -> iwx_pnvm_handle_section() on real decompressed FwBinary blob
+        assert(drv.iwx_pnvm_parse(&drv.com, g_real_ty_pnvm, sizeof(g_real_ty_pnvm)) == 0);
+        assert(drv.com.pnvm_segs > 0 && drv.com.pnvm_segs <= IWX_MAX_DRAM_ENTRY);
+        assert(drv.com.pnvm_size > 0);
+        assert(drv.com.pnvm_dma.vaddr != nullptr && drv.com.pnvm_dma.paddr != 0);
+        const auto *dram = reinterpret_cast<const struct iwx_pnvm_info_dram *>(drv.com.pnvm_dma.vaddr);
+        for (int i = 0; i < drv.com.pnvm_segs; ++i) {
+            assert(drv.com.pnvm_seg_dma[i].vaddr != nullptr && drv.com.pnvm_seg_dma[i].paddr != 0);
+            assert(le64toh(dram->pnvm_img[i]) == drv.com.pnvm_seg_dma[i].paddr);
+        }
+        const auto *prph = reinterpret_cast<const struct iwx_prph_scratch *>(drv.com.prph_scratch_dma.vaddr);
+        assert(le64toh(prph->ctrl_cfg.pnvm_cfg.pnvm_base_addr) == drv.com.pnvm_dma.paddr);
+        assert(le32toh(prph->ctrl_cfg.pnvm_cfg.pnvm_size) == static_cast<uint32_t>(drv.com.pnvm_size));
+        drv.iwx_pnvm_free_dma(&drv.com);
+
+        // Full iwx_read_pnvm() path from iwlwifi-ty-a0-gf-a0-77.ucode -> iwlwifi-ty-a0-gf-a0.pnvm
+        OSData real_pnvm;
+        real_pnvm.bytes.assign(g_real_ty_pnvm, g_real_ty_pnvm + sizeof(g_real_ty_pnvm));
+        g_fw_map.clear();
+        g_fw_lookups.clear();
+        g_fw_map["iwlwifi-ty-a0-gf-a0.pnvm"] = &real_pnvm;
+        drv.com.sc_fwname = "iwlwifi-ty-a0-gf-a0-77.ucode";
+        drv.com.sc_pnvm_name = nullptr;
+        assert(drv.iwx_read_pnvm(&drv.com) == 0);
+        assert(g_fw_lookups.size() == 1 && g_fw_lookups[0] == "iwlwifi-ty-a0-gf-a0.pnvm");
+        assert(drv.com.pnvm_segs > 0 && drv.com.pnvm_size > 0);
+        drv.iwx_pnvm_free(&drv.com.sc_fw);
+        drv.iwx_pnvm_free_dma(&drv.com);
+        drv.iwx_dma_contig_free(&drv.com.prph_scratch_dma);
+        assert(g_active_dma.empty());
+    }
+
+    // 6. iwx_preinit() -77 -> -68 single fallback (clears parsed FW/CAPA/DMA state and sets sc_force_api68=true)
+    {
+        ItlIwx drv;
+        iwl_cfg cfg{"iwlwifi-ty-a0-gf-a0-77.ucode", nullptr};
+        drv.com.sc_cfg = &cfg;
+        drv.com.sc_fwname = cfg.fwname;
+        drv.com.sc_fw.fw_status = IWX_FW_STATUS_NONE;
+        OSData d77, d68;
+        d77.bytes = make_fw_blob(true, true);
+        d68.bytes = make_fw_blob(false, false);
+        g_fw_map.clear();
+        g_fw_map["iwlwifi-ty-a0-gf-a0-77.ucode"] = &d77;
+        g_fw_map["iwlwifi-ty-a0-gf-a0-68.ucode"] = &d68;
+        itlwmIwxApi68 = 0;
+        drv.preinit_fail_on_77 = EIO;
+
+        assert(drv.iwx_preinit(&drv.com) == 0);
+        assert(drv.com.sc_force_api68 == true);
+        assert(drv.preinit_start_hw_calls == 2);
+        assert(drv.preinit_run_ucode_calls == 2);
+        assert(std::string(drv.com.sc_fwname) == "iwlwifi-ty-a0-gf-a0-68.ucode");
+        assert(drv.com.attached == 1);
+        assert(drv.com.sc_fw.iml == nullptr && drv.com.sc_fw.pnvm == nullptr);
+        assert(g_active_dma.empty());
+        drv.iwx_fw_info_free(&drv.com.sc_fw);
+
+        // If -68.ucode blob is NOT bundled, iwx_preinit() returns the original error without retrying
+        ItlIwx drvNo68;
+        drvNo68.com.sc_cfg = &cfg;
+        drvNo68.com.sc_fwname = cfg.fwname;
+        drvNo68.com.sc_fw.fw_status = IWX_FW_STATUS_NONE;
+        g_fw_map.clear();
+        g_fw_map["iwlwifi-ty-a0-gf-a0-77.ucode"] = &d77;
+        drvNo68.preinit_fail_on_77 = EIO;
+        assert(drvNo68.iwx_preinit(&drvNo68.com) == EIO);
+        assert(drvNo68.com.sc_force_api68 == false);
+        assert(drvNo68.preinit_start_hw_calls == 1);
+        assert(drvNo68.preinit_run_ucode_calls == 1);
+        drvNo68.iwx_dma_contig_free(&drvNo68.com.iml_dma);
+        drvNo68.iwx_dma_contig_free(&drvNo68.com.pnvm_dma);
+        drvNo68.iwx_fw_info_free(&drvNo68.com.sc_fw);
+        assert(g_active_dma.empty());
+    }
+
     puts("iwx_u2_pnvm_fw: passed (ASan/UBSan)");
     return 0;
 }
-""".replace("// IWX_FNS_HERE", iwx_fns)
+""".replace("// IWX_FNS_HERE", iwx_fns).replace("// REVERSE_STRCHR_HERE", reverse_strchr_fn).replace("// REAL_TY_PNVM_HERE", pnvm_c_bytes)
 
 with tempfile.TemporaryDirectory(prefix="iwx-u2-pnvm-") as d:
     src = Path(d) / "test.cpp"
