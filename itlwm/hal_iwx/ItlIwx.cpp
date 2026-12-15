@@ -3691,11 +3691,13 @@ iwx_load_pnvm(struct iwx_softc *sc)
     }
 
     err = iwx_wait_notification(sc, &sc->sc_init_complete, IWX_PNVM_COMPLETE, 2000);
-    if (!err && sc->sc_pnvm_status != 0) {
-        XYLog("%s: PNVM init failed with status 0x%x\n",
-              DEVNAME(sc), sc->sc_pnvm_status);
-        err = EIO;
-    }
+    if (err == ENXIO)
+        return err;
+    /*
+     * Linux iwl_pnvm_complete_fn() and OpenBSD if_iwx 1.230 log pnvm_ntf->status
+     * strictly for diagnostics and never fail on non-zero values: AX210 firmware
+     * reports informational bitmasks such as 0x20001 on normal DRAM PNVM load.
+     */
     iwx_pnvm_free(fw);
     return err;
 }
@@ -31895,7 +31897,9 @@ iwx_preinit(struct iwx_softc *sc)
             char fallbackName[64];
             snprintf(fallbackName, sizeof(fallbackName), "%.*s-68.ucode",
                      (int)(baseLen - 9), baseName);
-            if (getFWDescByName(fallbackName) != NULL) {
+            OSData *fbData = getFWDescByName(fallbackName);
+            if (fbData != NULL) {
+                OSSafeReleaseNULL(fbData);
                 XYLog("%s: %s init failed (err=%d), falling back to %.*s-68.ucode\n",
                       DEVNAME(sc), sc->sc_fwname ? sc->sc_fwname : baseName,
                       err, (int)(baseLen - 9), baseName);

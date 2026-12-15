@@ -818,10 +818,10 @@ int main() {
         assert(drv.iwx_load_pnvm(&drv.com) == 0);
         assert(g_prph[IWX_UREG_DOORBELL_TO_ISR6] == IWX_UREG_DOORBELL_TO_ISR6_PNVM);
 
-        // Non-zero sc_pnvm_status after wait returns EIO
-        g_wait_pnvm_status = 0xdeadbeefU;
-        assert(drv.iwx_load_pnvm(&drv.com) == EIO);
-        assert(drv.com.sc_pnvm_status == 0xdeadbeefU);
+        // Non-zero informational PNVM status bitmasks (e.g. AX210 0x20001) succeed per Linux/OpenBSD
+        g_wait_pnvm_status = 0x20001U;
+        assert(drv.iwx_load_pnvm(&drv.com) == 0);
+        assert(drv.com.sc_pnvm_status == 0x20001U);
         g_wait_pnvm_status = 0;
 
         // MAX_DRAM_ENTRY=64 overflow -> ERANGE
