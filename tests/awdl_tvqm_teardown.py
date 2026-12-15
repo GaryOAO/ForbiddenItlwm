@@ -204,6 +204,7 @@ struct iwx_softc {
     uint8_t sc_tvqm_q_state[8] = {};
     int8_t sc_tvqm_q_tid[8] = {};
     int sc_tvqm_q_gen[8] = {};
+    uint64_t sc_tvqm_q_epoch[8] = {}; uint64_t sc_tvqm_alloc_seq = 0; uint32_t sc_sta_epoch = 0; int sc_awdl_rx_baid_gen = -1; uint8_t sc_awdl_rx_baid[16][8] = {};
     TidData sc_tid_data[8];
 };
 

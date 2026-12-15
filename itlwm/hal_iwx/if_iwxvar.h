@@ -614,6 +614,7 @@ struct iwx_ba_task_data {
     uint32_t        start_tidmask;
     uint32_t        stop_tidmask;
     uint16_t        stop_qid[IWX_MAX_TID_COUNT];
+    uint64_t        stop_epoch[IWX_MAX_TID_COUNT];   /* the stop_qid allocation (sc_tvqm_q_epoch), 0 = none */
     uint8_t         lock_retries;
     CTimeout        *lock_retry_to;
 };
@@ -681,6 +682,20 @@ struct iwx_softc {
     uint8_t            sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES];
     int8_t             sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES];
     int                sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES];
+    /* Which allocation owns a queue: a new number for every TVQM queue iwx_tvqm_alloc_txq hands out (0 = none),
+     * so a close that slept can't mistake the same QID given again to the same TID, in the same generation,
+     * for its own. */
+    uint64_t           sc_tvqm_q_epoch[IWX_MAX_TVQM_QUEUES];
+    uint64_t           sc_tvqm_alloc_seq;
+    /* Bumped on every ADD (not modify) and REMOVE of the BSS station: the firmware's station is the same one
+     * only while this is unchanged. */
+    uint32_t           sc_sta_epoch;
+    /* AWDL peers' receive Block Ack sessions on BAID_ML firmware (RX_BAID_ALLOCATION_CONFIG_CMD): BAID + 1 per
+     * station and TID, 0 = none, valid for firmware generation sc_awdl_rx_baid_gen only. A record left after a
+     * removal that wasn't confirmed keeps the station number from being given to a new peer until the firmware
+     * restarts. */
+    int                sc_awdl_rx_baid_gen;
+    uint8_t            sc_awdl_rx_baid[IWX_STATION_COUNT][IWX_MAX_TID_COUNT];
     uint32_t           sc_assoc_gen;
     uint32_t           sc_fw_key_table;
     int8_t             sc_gtk_key_offsets[IEEE80211_WEP_NKID + 1];

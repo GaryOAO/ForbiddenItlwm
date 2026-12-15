@@ -392,12 +392,13 @@ struct iwx_softc {
     uint32_t port_auth_gen = 0, port_auth_assoc_gen = 0, port_auth_m4_gen = 0;
     ieee80211_state ns_nstate = IEEE80211_S_INIT;
     int ns_arg = 0;
-    struct { uint32_t start_tidmask = 0, stop_tidmask = 0; uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; } ba_rx, ba_tx;
+    struct { uint32_t start_tidmask = 0, stop_tidmask = 0; uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; uint64_t stop_epoch[IWX_MAX_TID_COUNT] = {}; } ba_rx, ba_tx;
     struct { uint16_t qid = IWX_INVALID_QUEUE; } sc_tid_data[IWX_MAX_TID_COUNT + 1];
     uint16_t sc_tid_disable_tx = 0xffff, sc_tid_disable_tx_desired = 0xffff;
     uint8_t sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES] = {};
     int8_t sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES] = {};
     int sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES] = {};
+    uint64_t sc_tvqm_q_epoch[IWX_MAX_TVQM_QUEUES] = {}; uint64_t sc_tvqm_alloc_seq = 0; uint32_t sc_sta_epoch = 0; int sc_awdl_rx_baid_gen = -1; uint8_t sc_awdl_rx_baid[16][8] = {};
     uint32_t sc_assoc_gen = 0, sc_fw_key_table = 0;
     int8_t sc_gtk_key_offsets[IEEE80211_WEP_NKID + 1] = {-1, -1, -1, -1, -1};
     iwx_diag_stats sc_diag;

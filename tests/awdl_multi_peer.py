@@ -29,7 +29,7 @@ bodies = "\n".join([
     source[source.index("struct AwdlSendingPeer {"):source.index("\n};\n", source.index("struct AwdlSendingPeer {")) + 4],
     static("static bool awdlPeerAnyAdded()"),
     static("static void awdlCoexBaFail(ItlAWDL::PeerSlot &slot, int gen)"),
-    source[source.index("static uint8_t awdlRxBaid["):source.index("\n}\n", source.index("static void awdlRxBaidSync(")) + 3],
+    source[source.index("static uint32_t awdlRxBaidHeldRefusals;"):source.index("\n}\n", source.index("static bool awdlRxBaidHeld(")) + 3],
     method("int ItlIwx::\nawdlRxBaidCmd("),
     method("int ItlIwx::\nawdlRxBaSend("),
     method("int ItlIwx::\nawdlRxBaDropAll("),
@@ -117,7 +117,8 @@ struct iwx_add_sta_cmd { uint8_t add_modify; uint16_t tid_disable_tx; uint32_t m
 struct iwx_rm_sta_cmd { uint8_t sta_id; };
 struct iwx_tx_ring { int queued, cur; };
 struct ieee80211com { void *ic_bss = nullptr; };
-struct iwx_softc { int sc_generation = 7; iwx_tx_ring txq[8] = {}; ieee80211com sc_ic; uint8_t sc_enabled_capa[16] = {}; };
+struct iwx_softc { int sc_generation = 7; iwx_tx_ring txq[8] = {}; ieee80211com sc_ic; uint8_t sc_enabled_capa[16] = {};
+                  int sc_awdl_rx_baid_gen = -1; uint8_t sc_awdl_rx_baid[IWX_STATION_COUNT][IWX_MAX_TID_COUNT] = {}; };
 static ItlAWDL::PeerSlot awdlPeers[ItlAWDL::kMaxPeerSlots];
 static ItlAWDL::PeerSlot &awdlPeer = awdlPeers[0];
 static unsigned awdlPeerSlotsUsable = 3;
@@ -362,8 +363,7 @@ static void reset() {
     addStaBaFields = 0;
     baidAnswerAdd = baidAnswerRemove = kBaidNormal;
     duringBaid = nullptr;
-    memset(awdlRxBaid, 0, sizeof(awdlRxBaid));
-    awdlRxBaidGen = -1;
+    awdlRxBaidHeldRefusals = 0;
     duringAdd = nullptr;
     awdlCoexBaFailedGen = -1;
     awdlPeerSlotsUsable = 3;
@@ -891,12 +891,28 @@ int main() {
             const uint32_t declinedBefore = awdlCoexBaRxDeclined;
             assert(deliver(request(10, 0, 1)));
             pass();
-            assert(awdlPeers[0].added && awdlPeers[0].rxTids == 0 && !awdlRxBaid[3][0]);
+            // A refusal leaves no session; an add without a usable answer may have made one, under a number
+            // nobody knows: it is recorded as such and holds station 3 (review of round 2, item 5).
+            assert(awdlPeers[0].added && awdlPeers[0].rxTids == 0);
+            assert(hardware.sc_awdl_rx_baid[3][0] == (row.declined ? 0 : 0xff));
             if (row.declined) {
                 assert(awdlCoexBaRxDeclined == declinedBefore + 1 && awdlCoexBaFailedGen != hardware.sc_generation);
             } else {
                 assert(awdlCoexBaRxDeclined == declinedBefore && awdlCoexBaFailedGen == hardware.sc_generation);
                 assert(awdlCoexBaStatus == row.status);
+            }
+            if (!row.declined) {
+                // Its removal sends nothing (no number to name) and fails, so the slot's teardown fails and the
+                // number isn't given to a new peer; a restart clears it.
+                const size_t baidBefore = baidCmds.size();
+                assert(driver.awdlRxBaDropAll(&hardware, 3, 0x1) == EIO && baidCmds.size() == baidBefore);
+                assert(hardware.sc_awdl_rx_baid[3][0] == 0xff);
+                const uint8_t newcomer[6] = {2, 0, 0, 0, 0, 13};
+                awdlPeers[0].added = false;
+                const uint32_t refusals = awdlRxBaidHeldRefusals;
+                assert(driver.awdlCoexBaAddPeer(&hardware, awdlPeers[0], newcomer) == EBUSY);
+                assert(awdlRxBaidHeldRefusals == refusals + 1);
+                awdlPeers[0].added = true;
             }
             assert(allocatedResponses == freedResponses);
             ++cases;
@@ -909,10 +925,10 @@ int main() {
     {
         assert(deliver(request(10, 0, 1)) && deliver(request(11, 0, 2)));
         settle();
-        assert(awdlPeers[1].station == 5 && awdlPeers[1].rxTids == 0x01 && awdlRxBaid[5][0]);
+        assert(awdlPeers[1].station == 5 && awdlPeers[1].rxTids == 0x01 && hardware.sc_awdl_rx_baid[5][0]);
         baidAnswerRemove = kBaidFailedBit;
         assert(driver.awdlCoexBaRemovePeer(&hardware, awdlPeers[1]) == EIO);
-        assert(awdlPeers[1].failedGen == hardware.sc_generation && awdlRxBaid[5][0]);
+        assert(awdlPeers[1].failedGen == hardware.sc_generation && hardware.sc_awdl_rx_baid[5][0]);
         assert(!commands.empty() && commands.back().id == 0x19 && commands.back().sta == 5);   // the station still goes
         baidAnswerRemove = kBaidNormal;
         iwx_add_sta_cmd add{};
@@ -929,7 +945,40 @@ int main() {
         baidAnswerRemove = kBaidTimeout;
         const size_t before2 = baidCmds.size();
         assert(driver.awdlRxBaSend(&hardware, &add, &status) == EWOULDBLOCK);
-        assert(baidCmds.size() == before2 + 1 && baidCmds.back().action == IWX_RX_BAID_ACTION_REMOVE && awdlRxBaid[5][0]);
+        assert(baidCmds.size() == before2 + 1 && baidCmds.back().action == IWX_RX_BAID_ACTION_REMOVE && hardware.sc_awdl_rx_baid[5][0]);
+        assert(allocatedResponses == freedResponses);
+    }
+    ++cases;
+    // Station lifecycle (codex review of 8600814, item 6): while a session of station 5's last peer may still be in
+    // the firmware (its removal refused), no new peer gets station 5: no ADD_STA is sent, the slot fails. After a
+    // restart (the firmware's sessions are gone) the number is given again.
+    reset();
+    setbit(hardware.sc_enabled_capa, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT);
+    {
+        assert(deliver(request(10, 0, 1)) && deliver(request(11, 0, 2)));
+        settle();
+        assert(awdlPeers[1].station == 5 && hardware.sc_awdl_rx_baid[5][0]);
+        baidAnswerRemove = kBaidFailedBit;
+        assert(driver.awdlCoexBaRemovePeer(&hardware, awdlPeers[1]) == EIO);
+        baidAnswerRemove = kBaidNormal;
+        assert(!awdlPeers[1].added && hardware.sc_awdl_rx_baid[5][0]);
+        const uint8_t newcomer[6] = {2, 0, 0, 0, 0, 12};
+        const size_t before = commands.size();
+        assert(driver.awdlCoexBaAddPeer(&hardware, awdlPeers[1], newcomer) == EBUSY);
+        for (size_t i = before; i < commands.size(); ++i)
+            assert(!(commands[i].id == IWX_ADD_STA && commands[i].sta == 5));
+        assert(!awdlPeers[1].added && awdlPeers[1].failedGen == hardware.sc_generation && awdlRxBaidHeldRefusals == 1);
+        // The other slots' numbers are unaffected.
+        assert(awdlPeers[0].added && hardware.sc_awdl_rx_baid[3][0]);
+        ++hardware.sc_generation;                                      // a restart: every session is gone
+        awdlPeers[1].failedGen = -1;
+        const size_t before2 = commands.size();
+        assert(driver.awdlCoexBaAddPeer(&hardware, awdlPeers[1], newcomer) == 0);
+        bool added = false;
+        for (size_t i = before2; i < commands.size(); ++i)
+            added |= commands[i].id == IWX_ADD_STA && commands[i].sta == 5 && commands[i].mask == 0;
+        assert(added && awdlPeers[1].added && awdlRxBaidHeldRefusals == 1);
+        hardware.sc_generation = 7;
         assert(allocatedResponses == freedResponses);
     }
     ++cases;
@@ -940,16 +989,16 @@ int main() {
     {
         assert(deliver(request(10, 0, 1)) && deliver(request(11, 0, 2)) && deliver(request(11, 5, 3)));
         settle();
-        assert(awdlPeers[1].rxTids == 0x21 && awdlRxBaid[5][0] && awdlRxBaid[5][5]);
+        assert(awdlPeers[1].rxTids == 0x21 && hardware.sc_awdl_rx_baid[5][0] && hardware.sc_awdl_rx_baid[5][5]);
         duringBaid = [] {
             ++hardware.sc_generation;                                  // the firmware restarts meanwhile ...
-            awdlRxBaidSync(hardware.sc_generation);
-            awdlRxBaid[5][5] = 7;                                      // ... and the new generation records a session
+            awdlRxBaidSync(&hardware);
+            hardware.sc_awdl_rx_baid[5][5] = 7;                                      // ... and the new generation records a session
             duringBaid = nullptr;
         };
         const size_t before = baidCmds.size();
         assert(driver.awdlRxBaDropAll(&hardware, 5, 0x21) == ECANCELED);
-        assert(baidCmds.size() == before + 1 && awdlRxBaid[5][5] == 7 && awdlRxBaidGen == hardware.sc_generation);
+        assert(baidCmds.size() == before + 1 && hardware.sc_awdl_rx_baid[5][5] == 7 && hardware.sc_awdl_rx_baid_gen == hardware.sc_generation);
         hardware.sc_generation = 7;
     }
     ++cases;

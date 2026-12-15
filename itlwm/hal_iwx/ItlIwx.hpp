@@ -309,7 +309,7 @@ public:
     struct CoexBaQueueOwner { int generation; uint32_t listener, peer; uint8_t slot; };
     int     iwx_tvqm_enable_txq(struct iwx_softc *, int, int, uint32_t, int = IWX_STATION_ID,
                                const CoexBaQueueOwner * = nullptr);
-    void    iwx_tvqm_disable_txq(struct iwx_softc *, int, int, int);
+    void    iwx_tvqm_disable_txq(struct iwx_softc *, int, int, int, uint64_t);
     struct StaDiagSnapshot {
         uint64_t tx_completed_ok;
         uint64_t tx_completed_fail;

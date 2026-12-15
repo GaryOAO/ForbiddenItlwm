@@ -377,7 +377,7 @@ struct iwx_softc {
     int sc_capa_n_scan_channels = 64;
     uint8_t sc_ucode_api[8] = {};
     int sc_rx_ba_sessions = 0;
-    struct { uint16_t start_tidmask = 0; uint16_t stop_tidmask = 0; uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; } ba_rx, ba_tx;
+    struct { uint16_t start_tidmask = 0; uint16_t stop_tidmask = 0; uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; uint64_t stop_epoch[IWX_MAX_TID_COUNT] = {}; } ba_rx, ba_tx;
     uint16_t sc_tid_disable_tx = 0xffff;
     uint16_t sc_tid_disable_tx_desired = 0xffff;
     uint32_t sc_fw_key_table = 0;
@@ -387,6 +387,7 @@ struct iwx_softc {
     uint8_t sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES] = {};
     int8_t sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES] = {};
     int sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES] = {};
+    uint64_t sc_tvqm_q_epoch[IWX_MAX_TVQM_QUEUES] = {}; uint64_t sc_tvqm_alloc_seq = 0; uint32_t sc_sta_epoch = 0; int sc_awdl_rx_baid_gen = -1; uint8_t sc_awdl_rx_baid[16][8] = {};
     int8_t sc_gtk_key_offsets[5] = {-1, -1, -1, -1, -1};
     struct iwx_rxba_data sc_rxba_data[IWX_MAX_BAID];
     int sc_tx_timer[IWX_MAX_TVQM_QUEUES] = {};

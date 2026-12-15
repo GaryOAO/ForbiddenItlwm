@@ -36,7 +36,7 @@ assert "sc->txq[fwqid].qid != IWX_INVALID_QUEUE" in tvqm_enable_fn, "P0 guardrai
 
 tvqm_alloc_fn = extract_fn("int ItlIwx::\niwx_tvqm_alloc_txq(")
 tvqm_enable_raw_fn = extract_fn("int ItlIwx::\niwx_tvqm_enable_txq(")
-disable_txq_fn = extract_fn("void ItlIwx::\niwx_tvqm_disable_txq(")
+disable_txq_fn = extract_fn("static bool iwx_tvqm_stop_owns(") + "\n\n" + extract_fn("void ItlIwx::\niwx_tvqm_disable_txq(")
 ba_lock_retry_fn = extract_fn("void ItlIwx::\niwx_ba_lock_retry_timeout(")
 ba_task_fn = extract_fn("void ItlIwx::\niwx_ba_task(")
 ampdu_stop_fn = extract_fn("void ItlIwx::\niwx_ampdu_tx_stop(")
@@ -353,7 +353,7 @@ struct iwx_tid_data {
 struct iwx_ba_task_data {
     uint32_t start_tidmask = 0;
     uint32_t stop_tidmask = 0;
-    uint16_t stop_qid[IWX_MAX_TID_COUNT] = {};
+    uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; uint64_t stop_epoch[IWX_MAX_TID_COUNT] = {};
     uint8_t lock_retries = 0;
     CTimeout *lock_retry_to = nullptr;
 };
@@ -461,6 +461,7 @@ struct iwx_softc {
     uint8_t sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES] = {};
     int8_t sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES] = {};
     int sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES] = {};
+    uint64_t sc_tvqm_q_epoch[IWX_MAX_TVQM_QUEUES] = {}; uint64_t sc_tvqm_alloc_seq = 0; uint32_t sc_sta_epoch = 0; int sc_awdl_rx_baid_gen = -1; uint8_t sc_awdl_rx_baid[16][8] = {};
     int sc_sf_state = IWX_SF_UNINIT;
     int sc_rx_ba_sessions = 0;
     struct iwx_diag_stats sc_diag;
@@ -491,6 +492,7 @@ static int enable_fw_qid = 3;
 static int rm_sta_cmd_err = 0;
 static int rm_sta_flush_err = 0;
 static bool drop_sta_active_in_add_sta = false;
+static void (*during_add_sta)(struct iwx_softc *) = nullptr;   // runs once while an ADD_STA waits
 
 static void ieee80211_addba_resp_accept(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t tid) {
     events.push_back("addba-accept:" + std::to_string(tid));
@@ -649,6 +651,7 @@ public:
         events.push_back(buf);
         if (bump_gen_in_add_sta) sc->sc_generation++;
         if (drop_sta_active_in_add_sta) sc->sc_flags &= ~IWX_FLAG_STA_ACTIVE;
+        if (during_add_sta) { auto f = during_add_sta; during_add_sta = nullptr; f(sc); }
         *status = add_sta_status;
         return add_sta_err;
     }
@@ -662,7 +665,7 @@ public:
     int iwx_disable_txq(struct iwx_softc *, int, int, uint8_t) { return 0; }
     int awdlRxBaDropAll(struct iwx_softc *, uint8_t, uint8_t) { return 0; }
     int iwx_tvqm_alloc_txq(struct iwx_softc *, int, int);
-    void iwx_tvqm_disable_txq(struct iwx_softc *, int, int, int);
+    void iwx_tvqm_disable_txq(struct iwx_softc *, int, int, int, uint64_t);
     static void iwx_ba_lock_retry_timeout(void *);
     static void iwx_ba_task(void *);
     static void iwx_ampdu_tx_stop(struct ieee80211com *, struct ieee80211_node *, uint8_t);
@@ -722,6 +725,7 @@ static void initTest(ItlIwx &drv, iwx_node &node) {
     set_hw_err_in_flush = false;
     set_hw_err_in_disable = false;
     drop_sta_active_in_add_sta = false;
+    during_add_sta = nullptr;
     drv.com = iwx_softc{};
     node = iwx_node{};
     drv.com.sc_ic.ic_if.if_softc = &drv.com;
@@ -1099,6 +1103,110 @@ int main() {
     add_sta_status = IWX_ADD_STA_SUCCESS;
     assert(drv.iwx_add_sta_cmd(&drv.com, &node, 0) == 0);
     assert((drv.com.sc_flags & IWX_FLAG_STA_ACTIVE) != 0);
+
+    // 14. codex review (8600814) P0-2: a stop for a queue that is already QUARANTINED doesn't turn it back into
+    //     STOP_PENDING, and the stop path doesn't close it (no flush, remove or free): it waits for the device stop.
+    initTest(drv, node);
+    startTid(drv, node, 2, 6);
+    drv.com.sc_tvqm_q_state[6] = IWX_TXQ_QUARANTINED;
+    ItlIwx::iwx_ampdu_tx_stop(&drv.com.sc_ic, &node.in_ni, 2);
+    assert(drv.com.sc_tvqm_q_state[6] == IWX_TXQ_QUARANTINED);
+    assert(drv.com.ba_tx.stop_qid[2] == 6 && drv.com.ba_tx.stop_epoch[2] == 0);
+    assert(drv.com.sc_tid_data[2].qid == IWX_INVALID_QUEUE);
+    events.clear();
+    ItlIwx::iwx_ba_task(&drv.com);
+    assert(hasEvent("add-sta:mod=1:mask=0x2:dis=0xffff"));              // the TID is still turned off
+    assert(!hasEvent("flush:") && !hasEvent("scd-disable:") && !hasEvent("ring-free:"));
+    assert(drv.com.sc_tvqm_q_state[6] == IWX_TXQ_QUARANTINED && drv.com.txq[6].qid == 6);
+    assert(drv.com.ba_tx.stop_tidmask == 0 && drv.com.ba_tx.stop_epoch[2] == 0);
+
+    // 15. P1-3: the stop path's own quarantine (here HW_ERR) applies only to the allocation it was handed: a queue
+    //     given again (same QID and TID, same generation) between iwx_ampdu_tx_stop and the task is left alone.
+    initTest(drv, node);
+    startTid(drv, node, 1, 4);
+    const uint64_t handed = drv.com.sc_tvqm_q_epoch[4];
+    ItlIwx::iwx_ampdu_tx_stop(&drv.com.sc_ic, &node.in_ni, 1);
+    assert(drv.com.ba_tx.stop_epoch[1] == handed && drv.com.sc_tvqm_q_state[4] == IWX_TXQ_STOP_PENDING);
+    drv.com.sc_tvqm_q_state[4] = IWX_TXQ_ACTIVE;                          // closed and given again meanwhile
+    drv.com.sc_tvqm_q_epoch[4] = ++drv.com.sc_tvqm_alloc_seq;
+    drv.com.sc_flags |= IWX_FLAG_HW_ERR;
+    ItlIwx::iwx_ba_task(&drv.com);
+    assert(drv.com.sc_tvqm_q_state[4] == IWX_TXQ_ACTIVE && drv.com.sc_tvqm_q_epoch[4] != handed);
+    assert(drv.com.ba_tx.stop_tidmask == 0 && drv.com.ba_tx.stop_epoch[1] == 0);
+    drv.com.sc_flags &= ~IWX_FLAG_HW_ERR;
+    //     ... the same when the other allocation is itself STOP_PENDING: only the number tells them apart.
+    initTest(drv, node);
+    startTid(drv, node, 1, 4);
+    ItlIwx::iwx_ampdu_tx_stop(&drv.com.sc_ic, &node.in_ni, 1);
+    drv.com.sc_tvqm_q_epoch[4] = ++drv.com.sc_tvqm_alloc_seq;
+    drv.com.sc_flags |= IWX_FLAG_HW_ERR;
+    ItlIwx::iwx_ba_task(&drv.com);
+    assert(drv.com.sc_tvqm_q_state[4] == IWX_TXQ_STOP_PENDING);
+    drv.com.sc_flags &= ~IWX_FLAG_HW_ERR;
+    //     ... and its own allocation is quarantined as before.
+    initTest(drv, node);
+    startTid(drv, node, 1, 4);
+    ItlIwx::iwx_ampdu_tx_stop(&drv.com.sc_ic, &node.in_ni, 1);
+    drv.com.sc_flags |= IWX_FLAG_HW_ERR;
+    ItlIwx::iwx_ba_task(&drv.com);
+    assert(drv.com.sc_tvqm_q_state[4] == IWX_TXQ_QUARANTINED);
+    drv.com.sc_flags &= ~IWX_FLAG_HW_ERR;
+
+    // 15b. The stop is taken over while its ADD_STA(tid_disable_tx) waits: the station removed (which clears the
+    //      hand-over) and a new agreement on the TID stopped again. The new hand-over is left for the next run, its
+    //      queue STOP_PENDING; nothing of the old one is written.
+    initTest(drv, node);
+    startTid(drv, node, 2, 6);
+    ItlIwx::iwx_ampdu_tx_stop(&drv.com.sc_ic, &node.in_ni, 2);
+    during_add_sta = [](struct iwx_softc *s) {
+        s->ba_tx.stop_epoch[2] = 0;                                     // iwx_rm_sta cleared it and freed queue 6
+        s->sc_tvqm_q_state[6] = IWX_TXQ_FREE;
+        s->sc_tvqm_q_epoch[6] = 0;
+        s->sc_tvqm_q_state[7] = IWX_TXQ_STOP_PENDING;                   // a new agreement's queue, stopped again
+        s->sc_tvqm_q_tid[7] = 2;
+        s->sc_tvqm_q_gen[7] = s->sc_generation;
+        s->sc_tvqm_q_epoch[7] = ++s->sc_tvqm_alloc_seq;
+        s->ba_tx.stop_qid[2] = 7;
+        s->ba_tx.stop_epoch[2] = s->sc_tvqm_q_epoch[7];
+        s->ba_tx.stop_tidmask |= 1U << 2;
+    };
+    {
+        const uint16_t disableBefore = drv.com.sc_tid_disable_tx;
+        events.clear();
+        ItlIwx::iwx_ba_task(&drv.com);
+        assert(drv.com.ba_tx.stop_tidmask == (1U << 2) && drv.com.ba_tx.stop_qid[2] == 7);
+        assert(drv.com.ba_tx.stop_epoch[2] == drv.com.sc_tvqm_q_epoch[7] && drv.com.sc_tvqm_q_state[7] == IWX_TXQ_STOP_PENDING);
+        assert(!hasEvent("flush:") && !hasEvent("scd-disable:"));
+        assert(drv.com.sc_tid_disable_tx == disableBefore);
+        assert(drv.com.sc_nic_locks == 0);
+    }
+    //      ... and the same hand-over with the station removed and added again meanwhile: the answer was about the
+    //      old station, so the stop fails (its own queue quarantined, the hand-over cleared).
+    initTest(drv, node);
+    startTid(drv, node, 2, 6);
+    ItlIwx::iwx_ampdu_tx_stop(&drv.com.sc_ic, &node.in_ni, 2);
+    during_add_sta = [](struct iwx_softc *s) { s->sc_sta_epoch += 2; };
+    events.clear();
+    ItlIwx::iwx_ba_task(&drv.com);
+    assert(drv.com.ba_tx.stop_tidmask == 0 && drv.com.ba_tx.stop_epoch[2] == 0);
+    assert(drv.com.sc_tvqm_q_state[6] == IWX_TXQ_QUARANTINED && !hasEvent("flush:"));
+
+    // 16. Every allocation gets its own number; a station ADD (not a modify) or REMOVE moves the station's.
+    initTest(drv, node);
+    startTid(drv, node, 0, 3);
+    const uint64_t a1 = drv.com.sc_tvqm_q_epoch[3];
+    ItlIwx::iwx_ampdu_tx_stop(&drv.com.sc_ic, &node.in_ni, 0);
+    ItlIwx::iwx_ba_task(&drv.com);
+    assert(drv.com.sc_tvqm_q_state[3] == IWX_TXQ_FREE && drv.com.sc_tvqm_q_epoch[3] == 0);
+    node.in_ni.ni_tx_ba[0].ba_state = IEEE80211_BA_INIT;
+    startTid(drv, node, 0, 3);
+    assert(drv.com.sc_tvqm_q_epoch[3] != 0 && drv.com.sc_tvqm_q_epoch[3] != a1);
+    {
+        const uint32_t s0 = drv.com.sc_sta_epoch;
+        assert(drv.iwx_add_sta_cmd(&drv.com, &node, 1) == 0 && drv.com.sc_sta_epoch == s0);
+        drv.com.sc_flags &= ~IWX_FLAG_STA_ACTIVE;
+        assert(drv.iwx_add_sta_cmd(&drv.com, &node, 0) == 0 && drv.com.sc_sta_epoch != s0);
+    }
 
     std::puts("Station tid_disable_tx BA lifecycle, DMA ownership/quarantine (7 modes x 8 TIDs), P1-1 reconnect, P2-6/7/12/13/14, and P0 guardrails: passed");
     return 0;

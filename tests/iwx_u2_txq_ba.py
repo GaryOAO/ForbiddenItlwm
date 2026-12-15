@@ -377,6 +377,8 @@ static uint32_t awdlReclaimRefused = 0;
 static bool awdlCoexTx = false;
 static bool awdlCoexData = false;
 static bool awdlBaStationAdded = false;
+struct iwx_softc;
+static struct iwx_softc *g_hook_sc;
 static int awdlBaGeneration = 0, awdlBaResponseLength = 0, awdlBaTxState = 0, awdlBaTxQueue = -1;
 static uint32_t awdlBaTids;   // the monitor peer's receive sessions (awdlRxBaDropAll)
 static uint64_t awdlBaTxLastAskUS = 0, awdlBaTxRestUntilUS = 0;
@@ -421,10 +423,11 @@ struct iwx_softc {
     struct { uint32_t txq_quarantine = 0; } sc_diag;
     struct iwx_rxba_data sc_rxba_data[IWX_MAX_BAID] = {};
     struct { uint16_t qid = IWX_INVALID_QUEUE; } sc_tid_data[16] = {};
-    struct { uint16_t start_tidmask = 0, stop_tidmask = 0; uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; } ba_rx, ba_tx;
+    struct { uint16_t start_tidmask = 0, stop_tidmask = 0; uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; uint64_t stop_epoch[IWX_MAX_TID_COUNT] = {}; } ba_rx, ba_tx;
     int sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES] = {};
     int8_t sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES] = {};
     int sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES] = {};
+    uint64_t sc_tvqm_q_epoch[IWX_MAX_TVQM_QUEUES] = {}; uint64_t sc_tvqm_alloc_seq = 0; uint32_t sc_sta_epoch = 0; int sc_awdl_rx_baid_gen = -1; uint8_t sc_awdl_rx_baid[16][8] = {};
     int sc_tx_timer[IWX_MAX_TVQM_QUEUES] = {};
     void *sc_cmd_resp_pkt[256] = {};
     size_t sc_cmd_resp_len[256] = {};
@@ -504,6 +507,14 @@ struct ItlIwx {
             s.payload.assign(p, p + hcmd->len[0]);
         }
         cmds.push_back(s);
+        if (hcmd->id == IWX_REMOVE_STA && g_hook_sc && hcmd->data[0] && *(const uint8_t *)hcmd->data[0] == IWX_STATION_ID)
+            q7_at_sta_remove = g_hook_sc->txq[7].qid;
+        if (remove_hook && hcmd->id == IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_SCD_QUEUE_CONFIG_CMD) && hcmd->data[0] &&
+            ((const struct iwx_scd_queue_cfg_cmd *)hcmd->data[0])->operation == IWX_SCD_QUEUE_REMOVE) {
+            auto hook = remove_hook;
+            remove_hook = nullptr;
+            hook(g_hook_sc);
+        }
         if (drop_owner_on_add &&
             hcmd->id == IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_SCD_QUEUE_CONFIG_CMD) &&
             hcmd->data[0] &&
@@ -544,9 +555,17 @@ struct ItlIwx {
     int iwx_enable_txq(struct iwx_softc *, int, int, int, int);
     int iwx_tvqm_alloc_txq(struct iwx_softc *, int, int);
     int iwx_tvqm_enable_txq(struct iwx_softc *, int, int, uint32_t, int = IWX_STATION_ID, const CoexBaQueueOwner * = nullptr);
-    void iwx_tvqm_disable_txq(struct iwx_softc *, int, int, int);
+    void iwx_tvqm_disable_txq(struct iwx_softc *, int, int, int, uint64_t);
     int iwx_disable_txq(struct iwx_softc *, int, int, uint8_t);
-    int awdlRxBaDropAll(struct iwx_softc *, uint8_t, uint8_t) { return 0; }
+    int dropall_err = 0, dropall_calls = 0;
+    void (*dropall_hook)(struct iwx_softc *) = nullptr;
+    void (*remove_hook)(struct iwx_softc *) = nullptr;   // runs while an SCD REMOVE waits
+    int q7_at_sta_remove = -2;   // txq[7].qid when the BSS station's REMOVE_STA went out
+    int awdlRxBaDropAll(struct iwx_softc *sc, uint8_t, uint8_t) {
+        ++dropall_calls;
+        if (dropall_hook) dropall_hook(sc);
+        return dropall_err;
+    }
     int iwx_disable_mgmt_queue(struct iwx_softc *);
     int iwx_rm_sta(struct iwx_softc *, struct iwx_node *);
     int iwx_schedule_protect_session(struct iwx_softc *, struct iwx_node *, uint32_t);
@@ -606,6 +625,7 @@ static void test_scd_queue_versions() {
     // 3. TVQM dynamic allocation + disable under v3 (-77)
     drv.cmds.clear();
     drv.assign_qid = 7;
+    static struct iwx_node bss_625{};  sc.sc_ic.ic_bss = &bss_625.in_ni;   // the station's node
     sc.sc_flags |= IWX_FLAG_STA_ACTIVE;
     int q = drv.iwx_tvqm_alloc_txq(&sc, 0, 0);
     assert(q == 7 && sc.sc_tid_data[0].qid == 7 && sc.sc_tvqm_q_state[7] == IWX_TXQ_ACTIVE);
@@ -614,7 +634,7 @@ static void test_scd_queue_versions() {
     assert(tadd->operation == IWX_SCD_QUEUE_ADD && tadd->u.add.sta_mask == (1U << IWX_STATION_ID));
 
     drv.cmds.clear();
-    drv.iwx_tvqm_disable_txq(&sc, 0, 7, sc.sc_generation);
+    drv.iwx_tvqm_disable_txq(&sc, 0, 7, sc.sc_generation, sc.sc_tvqm_q_epoch[7]);
     assert(sc.sc_tvqm_q_state[7] == IWX_TXQ_FREE && sc.sc_tid_data[0].qid == IWX_INVALID_QUEUE);
     auto *trm = (const struct iwx_scd_queue_cfg_cmd *)drv.cmds[0].payload.data();
     assert(trm->operation == IWX_SCD_QUEUE_REMOVE && trm->u.remove.sta_mask == (1U << IWX_STATION_ID) && trm->u.remove.tid == 0);
@@ -764,20 +784,21 @@ static void test_p1_rx_baid_copy_tvqm_rollback_and_rm_sta() {
         drv.cmds.clear();
         drv.assign_qid = 8;
         drv.assign_wr = 0;
+        static struct iwx_node bss_783{};  sc.sc_ic.ic_bss = &bss_783.in_ni;   // the station's node
         sc.sc_flags |= IWX_FLAG_STA_ACTIVE;
         for (size_t ack_len : {size_t(0), size_t(4), size_t(8)}) {
             drv.override_payload_len = false;
             assert(drv.iwx_tvqm_alloc_txq(&sc, 4, 0) == 8);
             drv.override_payload_len = true;
             drv.next_payload_len = ack_len;
-            drv.iwx_tvqm_disable_txq(&sc, 4, 8, sc.sc_generation);
+            drv.iwx_tvqm_disable_txq(&sc, 4, 8, sc.sc_generation, sc.sc_tvqm_q_epoch[8]);
             assert(sc.sc_tvqm_q_state[8] == IWX_TXQ_FREE);
         }
         // Failed v3 REMOVE must quarantine
         drv.override_payload_len = false;
         assert(drv.iwx_tvqm_alloc_txq(&sc, 4, 0) == 8);
         drv.fail_next_resp = true;
-        drv.iwx_tvqm_disable_txq(&sc, 4, 8, sc.sc_generation);
+        drv.iwx_tvqm_disable_txq(&sc, 4, 8, sc.sc_generation, sc.sc_tvqm_q_epoch[8]);
         assert(sc.sc_tvqm_q_state[8] == IWX_TXQ_QUARANTINED);
         drv.iwx_free_tx_ring(&sc, &sc.txq[8]);
     }
@@ -881,6 +902,116 @@ static void test_p1_rx_baid_copy_tvqm_rollback_and_rm_sta() {
         assert(((const struct iwx_scd_queue_cfg_cmd *)drv.cmds[1].payload.data())->u.remove.tid == 3);
         assert(drv.cmds[2].id == IWX_REMOVE_STA);
         assert(sc.sc_tvqm_q_state[7] == IWX_TXQ_FREE && sc.txq[7].qid == IWX_INVALID_QUEUE);
+    }
+
+    // codex review (8600814) P1-1: the standalone AWDL peer's removal in iwx_rm_sta. A BAID removal the firmware
+    // didn't confirm fails iwx_rm_sta (iwx_deauth's error path restarts the firmware) after the peer's own station
+    // is removed; a restart while it waits stops iwx_rm_sta there, leaving everything to the restart.
+    for (int mode = 0; mode < 3; ++mode) {
+        ItlIwx drv;
+        struct iwx_softc sc{};
+        g_hook_sc = &sc;
+        for (int i = 0; i < IWX_MAX_TVQM_QUEUES; ++i)
+            sc.txq[i].qid = IWX_INVALID_QUEUE;
+        struct iwx_node in{};
+        sc.sc_ic.ic_bss = &in.in_ni;
+        sc.sc_flags |= IWX_FLAG_STA_ACTIVE;
+        sc.sc_generation = 4;
+        drv.cmd_vers[((uint32_t)IWX_DATA_PATH_GROUP << 8) | IWX_SCD_QUEUE_CONFIG_CMD] = 3;
+        drv.assign_qid = 7;
+        assert(drv.iwx_tvqm_alloc_txq(&sc, 3, 0) == 7);
+        awdlBaStationAdded = true;
+        awdlBaGeneration = sc.sc_generation;
+        awdlBaTids = 0x1;
+        awdlBaTxQueue = -1;
+        drv.cmds.clear();
+        if (mode == 0) {
+            drv.dropall_err = EIO;
+        } else if (mode == 1) {
+            drv.dropall_hook = [](struct iwx_softc *s) { ++s->sc_generation; };
+        }
+        const int gen = sc.sc_generation;
+        const int err = drv.iwx_rm_sta(&sc, &in);
+        drv.dropall_hook = nullptr;
+        drv.dropall_err = 0;
+        assert(drv.dropall_calls == 1);
+        auto removes = [&](uint8_t sta) {
+            int n = 0;
+            for (auto &c : drv.cmds)
+                if (c.id == IWX_REMOVE_STA && !c.payload.empty() && c.payload[0] == sta) ++n;
+            return n;
+        };
+        if (mode == 0) {
+            assert(err == EIO);
+            assert(removes(kAwdlBaStationId) == 1 && removes(IWX_STATION_ID) == 0);   // the peer's, not the BSS's
+            assert(!awdlBaStationAdded && awdlBaTids == 0);
+            assert(sc.sc_flags & IWX_FLAG_STA_ACTIVE);                              // left to the restart
+            assert(sc.sc_tvqm_q_state[7] == IWX_TXQ_ACTIVE);
+        } else if (mode == 1) {
+            assert(err == ECANCELED && sc.sc_generation == gen + 1);
+            assert(drv.cmds.empty());                                               // nothing after the restart
+            assert(awdlBaStationAdded && awdlBaGeneration == gen);                  // the restart's to clear
+            assert(sc.sc_tvqm_q_state[7] == IWX_TXQ_ACTIVE);
+        } else {
+            assert(err == 0 && removes(kAwdlBaStationId) == 1 && removes(IWX_STATION_ID) == 1);
+            assert(!awdlBaStationAdded && sc.sc_tvqm_q_state[7] == IWX_TXQ_FREE);
+        }
+        awdlBaStationAdded = false;
+        if (sc.txq[7].qid != IWX_INVALID_QUEUE)
+            drv.iwx_free_tx_ring(&sc, &sc.txq[7]);
+    }
+
+    // iwx_rm_sta's queue loop: a queue freed and given again while its SCD REMOVE waits is not freed under its new
+    // owner; a restart while it waits stops iwx_rm_sta; a queue a concurrent close quarantined meanwhile is freed
+    // on this remove's confirmation.
+    for (int mode = 0; mode < 3; ++mode) {
+        ItlIwx drv;
+        struct iwx_softc sc{};
+        g_hook_sc = &sc;
+        for (int i = 0; i < IWX_MAX_TVQM_QUEUES; ++i)
+            sc.txq[i].qid = IWX_INVALID_QUEUE;
+        struct iwx_node in{};
+        sc.sc_ic.ic_bss = &in.in_ni;
+        sc.sc_flags |= IWX_FLAG_STA_ACTIVE;
+        drv.cmd_vers[((uint32_t)IWX_DATA_PATH_GROUP << 8) | IWX_SCD_QUEUE_CONFIG_CMD] = 3;
+        drv.assign_qid = 7;
+        assert(drv.iwx_tvqm_alloc_txq(&sc, 3, 0) == 7);
+        drv.cmds.clear();
+        int removesSeen = 0;
+        (void)removesSeen;
+        // The first SCD REMOVE is the management queue's; the hook is armed for the second (queue 7's).
+        static ItlIwx *g_drv;
+        g_drv = &drv;
+        static int g_mode;
+        g_mode = mode;
+        drv.remove_hook = [](struct iwx_softc *) {
+            g_drv->remove_hook = [](struct iwx_softc *s) {
+                if (g_mode == 0) {
+                    s->sc_tvqm_q_epoch[7] = ++s->sc_tvqm_alloc_seq;   // freed and given again meanwhile
+                } else if (g_mode == 1) {
+                    ++s->sc_generation;
+                } else {
+                    s->sc_tvqm_q_state[7] = IWX_TXQ_QUARANTINED;      // a close's drain failed meanwhile
+                }
+            };
+        };
+        const int gen = sc.sc_generation;
+        const int err = drv.iwx_rm_sta(&sc, &in);
+        if (mode == 0) {
+            assert(err == 0);
+            assert(drv.q7_at_sta_remove == 7);                // not freed by the loop under its new owner ...
+            assert(sc.sc_tvqm_q_state[7] == IWX_TXQ_FREE);   // ... only by the sweep after REMOVE_STA
+        } else if (mode == 2) {
+            assert(err == 0 && drv.q7_at_sta_remove == IWX_INVALID_QUEUE);   // freed on the confirmed remove
+            assert(sc.sc_tvqm_q_state[7] == IWX_TXQ_FREE && sc.sc_tvqm_q_epoch[7] == 0);
+        } else {
+            assert(err == ECANCELED && sc.sc_generation == gen + 1);
+            assert(sc.sc_tvqm_q_state[7] == IWX_TXQ_ACTIVE && sc.txq[7].qid == 7);   // left to the restart
+            int bssRemoves = 0;
+            for (auto &c : drv.cmds) if (c.id == IWX_REMOVE_STA) ++bssRemoves;
+            assert(bssRemoves == 0);
+            drv.iwx_free_tx_ring(&sc, &sc.txq[7]);
+        }
     }
 }
 

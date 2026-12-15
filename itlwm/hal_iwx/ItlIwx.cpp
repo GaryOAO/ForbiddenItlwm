@@ -5370,6 +5370,7 @@ iwx_tvqm_alloc_txq(struct iwx_softc *sc, int tid, int ssn)
     sc->sc_tvqm_q_state[queue] = IWX_TXQ_ACTIVE;
     sc->sc_tvqm_q_tid[queue] = int8_t(tid);
     sc->sc_tvqm_q_gen[queue] = sc->sc_generation;
+    sc->sc_tvqm_q_epoch[queue] = ++sc->sc_tvqm_alloc_seq;   // 64 bits: never wraps back to 0 ("none")
     return queue;
 }
 
@@ -5776,6 +5777,7 @@ fail:
                             sc->sc_tvqm_q_tid[fwqid] =
                                 (tid >= 0 && tid < IWX_MAX_TID_COUNT) ? int8_t(tid) : -1;
                             sc->sc_tvqm_q_gen[fwqid] = enableGen;
+                            sc->sc_tvqm_q_epoch[fwqid] = 0;   // no allocation owns an orphan
                         }
                     } else if (sc->sc_orphan_quarantined_count < int(nitems(sc->sc_orphan_quarantined_rings))) {
                         sc->sc_orphan_quarantined_rings[sc->sc_orphan_quarantined_count++] = *ring;
@@ -5817,78 +5819,90 @@ fail:
     return err;
 }
 
+// The stop path's queue while it is still the allocation iwx_ampdu_tx_stop handed over, untouched since: only
+// then may the stop path quarantine it or close it.
+static bool iwx_tvqm_stop_owns(struct iwx_softc *sc, int tid, int qid, int generation, uint64_t epoch)
+{
+    return epoch != 0 && qid >= 0 && qid < int(nitems(sc->sc_tvqm_q_state)) && tid >= 0 &&
+        tid < IWX_MAX_TID_COUNT && generation == sc->sc_generation &&
+        sc->sc_tvqm_q_state[qid] == IWX_TXQ_STOP_PENDING && sc->sc_tvqm_q_tid[qid] == int8_t(tid) &&
+        sc->sc_tvqm_q_gen[qid] == generation && sc->sc_tvqm_q_epoch[qid] == epoch;
+}
+
+// Closes one TID's aggregation queue: Linux's iwl_mvm_sta_tx_agg_flush (drain the station, flush the TID,
+// undrain), then SCD remove, then the ring. `allocEpoch` names the allocation the caller owns.
+// - Only ACTIVE (a rollback right after the allocation) or STOP_PENDING (iwx_ampdu_tx_stop) starts a close.
+//   FLUSHING and DISABLING belong to a close already under way, RELEASED to one about to free the ring,
+//   QUARANTINED to nobody until the device stops (the firmware may still read it), FREE to nobody.
+// - After every firmware wait the queue (state, TID, generation, allocation) and the station (firmware
+//   generation, the same node, no ADD or REMOVE of it since) are checked again. A queue that changed hands is
+//   left exactly as found; a station that changed gets no further command from here.
 void ItlIwx::
-iwx_tvqm_disable_txq(struct iwx_softc *sc, int tid, int qid, int generation)
+iwx_tvqm_disable_txq(struct iwx_softc *sc, int tid, int qid, int generation, uint64_t allocEpoch)
 {
     // A call from an earlier generation (a task that slept through a restart) owns nothing any more: it must not
     // touch the current generation's mapping or queues. This check comes before any change.
     if (generation != sc->sc_generation)
         return;
-    const bool validQid = (qid >= 0 && qid < int(nitems(sc->txq)));
-    const bool validTid = tid >= 0 && tid < IWX_MAX_TID_COUNT;
-    // Only a mapping that still names this queue is cleared (the stop path cleared its own before queueing the
-    // stop, ba_tx.stop_qid keeps the number).
-    if (validTid && validQid && sc->sc_tid_data[tid].qid == qid)
-        sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
-    // The queue has to be this TID's, from this generation: a number the station never had (FREE), or one given
-    // since to another TID, is not ours to flush or remove. Checked again after every command wait.
-    const auto ownsQueue = [&]() {
-        return generation == sc->sc_generation && validQid && validTid &&
-            sc->sc_tvqm_q_state[qid] != IWX_TXQ_FREE && sc->sc_tvqm_q_tid[qid] == int8_t(tid) &&
-            sc->sc_tvqm_q_gen[qid] == generation;
+    if (qid < 0 || qid >= int(nitems(sc->txq)) || qid >= int(nitems(sc->sc_tvqm_q_state)) ||
+        tid < 0 || tid >= IWX_MAX_TID_COUNT || allocEpoch == 0)
+        return;
+    const auto sameAllocation = [&]() {
+        return generation == sc->sc_generation && sc->sc_tvqm_q_tid[qid] == int8_t(tid) &&
+            sc->sc_tvqm_q_gen[qid] == generation && sc->sc_tvqm_q_epoch[qid] == allocEpoch;
     };
-    if (!ownsQueue())
+    const auto isOurs = [&](uint8_t state) {
+        return sameAllocation() && sc->sc_tvqm_q_state[qid] == state;
+    };
+    if (!sameAllocation())
+        return;
+    // The TID's mapping goes with its queue (the stop path cleared its own before queueing the stop).
+    if (sc->sc_tid_data[tid].qid == qid)
+        sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
+    const uint8_t entryState = sc->sc_tvqm_q_state[qid];
+    if (entryState != IWX_TXQ_ACTIVE && entryState != IWX_TXQ_STOP_PENDING)
         return;
 
-    if ((sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR)) ||
-        !(sc->sc_flags & IWX_FLAG_STA_ACTIVE)) {
+    struct iwx_node *in = (struct iwx_node *)sc->sc_ic.ic_bss;
+    const uint32_t staEpoch = sc->sc_sta_epoch;
+    const auto stationOk = [&]() {
+        return generation == sc->sc_generation && in != NULL && sc->sc_ic.ic_bss == &in->in_ni &&
+            sc->sc_sta_epoch == staEpoch && (sc->sc_flags & IWX_FLAG_STA_ACTIVE) &&
+            !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR));
+    };
+    if (!stationOk()) {
         sc->sc_tvqm_q_state[qid] = IWX_TXQ_QUARANTINED;
         return;
     }
 
     sc->sc_tvqm_q_state[qid] = IWX_TXQ_FLUSHING;
 
-    // Linux's iwl_mvm_sta_tx_agg_flush: drain the station, flush the TID, undrain.
-    int err = 0;
-    {
-        struct iwx_node *in = (struct iwx_node *)sc->sc_ic.ic_bss;
-        bool drained = false;
-        if (in != NULL) {
-            err = iwx_drain_sta(sc, in, 1);
-            drained = (err == 0);
+    // Once the drain is sent the station may be draining, whatever the answer said (a timeout doesn't say):
+    // it is undrained below whenever it is still the same station, even if the queue changed hands meanwhile.
+    int err = iwx_drain_sta(sc, in, 1);
+    if (!err && !(isOurs(IWX_TXQ_FLUSHING) && stationOk()))
+        err = ECANCELED;
+    if (!err)
+        err = iwx_flush_sta_tids(sc, IWX_STATION_ID, uint16_t(1U << tid));
+    if (stationOk()) {
+        // A station left draining sends nothing at all, on any TID: try twice, then restart the firmware,
+        // which is the only other way out of it short of the link dropping.
+        int undrainErr = iwx_drain_sta(sc, in, 0);
+        if (undrainErr && stationOk())
+            undrainErr = iwx_drain_sta(sc, in, 0);
+        if (undrainErr && stationOk()) {
+            XYLog("%s: station still draining after TID %d flush (error %d), restarting\n",
+                  DEVNAME(sc), tid, undrainErr);
+            itlFwNoteRestart(14);
+            task_add(systq, &sc->init_task);
         }
-        if (err == 0 && generation == sc->sc_generation &&
-            !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR))) {
-            err = iwx_flush_sta_tids(sc, IWX_STATION_ID, uint16_t(1U << tid));
-        }
-        if (drained && generation == sc->sc_generation &&
-            !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR)) &&
-            (sc->sc_flags & IWX_FLAG_STA_ACTIVE) &&
-            sc->sc_ic.ic_bss == &in->in_ni) {
-            // A station left draining sends nothing at all, on any TID: try twice, then restart the firmware,
-            // which is the only other way out of it short of the link dropping.
-            int undrainErr = iwx_drain_sta(sc, in, 0);
-            if (undrainErr && generation == sc->sc_generation &&
-                !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR)) &&
-                sc->sc_ic.ic_bss == &in->in_ni)
-                undrainErr = iwx_drain_sta(sc, in, 0);
-            if (undrainErr && generation == sc->sc_generation &&
-                !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR))) {
-                XYLog("%s: station still draining after TID %d flush (error %d), restarting\n",
-                      DEVNAME(sc), tid, undrainErr);
-                itlFwNoteRestart(14);
-                task_add(systq, &sc->init_task);
-            }
-            if (err == 0)
-                err = undrainErr;
-        }
+        if (!err)
+            err = undrainErr;
     }
 
-    if (!ownsQueue())
+    if (!isOurs(IWX_TXQ_FLUSHING))
         return;
-
-    if (err != 0 || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR)) ||
-        !(sc->sc_flags & IWX_FLAG_STA_ACTIVE)) {
+    if (err || !stationOk()) {
         sc->sc_tvqm_q_state[qid] = IWX_TXQ_QUARANTINED;
         return;
     }
@@ -5951,11 +5965,11 @@ iwx_tvqm_disable_txq(struct iwx_softc *sc, int tid, int qid, int generation)
     if (pkt != NULL)
         iwx_free_resp(sc, &disableHcmd);
 
-    if (!ownsQueue())
+    if (!isOurs(IWX_TXQ_DISABLING))
         return;
-
-    if (!disableOk || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR)) ||
-        !(sc->sc_flags & IWX_FLAG_STA_ACTIVE)) {
+    // The firmware's answer says it let go of the queue: the ring is freed even if the station changed meanwhile
+    // (the answer is about the queue). Without one, or with the device in error, nobody knows: quarantined.
+    if (!disableOk || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR))) {
         sc->sc_tvqm_q_state[qid] = IWX_TXQ_QUARANTINED;
         return;
     }
@@ -5968,6 +5982,7 @@ iwx_tvqm_disable_txq(struct iwx_softc *sc, int tid, int qid, int generation)
         sc->sc_tvqm_q_state[qid] = IWX_TXQ_FREE;
         sc->sc_tvqm_q_tid[qid] = -1;
         sc->sc_tvqm_q_gen[qid] = 0;
+        sc->sc_tvqm_q_epoch[qid] = 0;
     }
 }
 
@@ -7100,26 +7115,23 @@ iwx_ba_task(void *arg)
             break;
         if (sc->ba_tx.stop_tidmask & (1U << tid)) {
             int stop_qid = sc->ba_tx.stop_qid[tid];
+            const uint64_t stop_epoch = sc->ba_tx.stop_epoch[tid];
             if (sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR)) {
                 sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
                 sc->sc_tid_disable_tx_desired |= (1U << tid);
-                if (stop_qid >= 0 && stop_qid < int(nitems(sc->sc_tvqm_q_state)) &&
-                    (sc->sc_tvqm_q_state[stop_qid] != IWX_TXQ_FREE ||
-                     sc->txq[stop_qid].qid != IWX_INVALID_QUEUE)) {
+                if (iwx_tvqm_stop_owns(sc, tid, stop_qid, generation, stop_epoch))
                     sc->sc_tvqm_q_state[stop_qid] = IWX_TXQ_QUARANTINED;
-                }
                 sc->ba_tx.stop_tidmask &= ~(1U << tid);
                 sc->ba_tx.stop_qid[tid] = IWX_INVALID_QUEUE;
+                sc->ba_tx.stop_epoch[tid] = 0;
             } else if (!(sc->sc_flags & IWX_FLAG_STA_ACTIVE) || ic->ic_bss == NULL) {
                 sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
                 sc->sc_tid_disable_tx_desired |= (1U << tid);
-                if (stop_qid >= 0 && stop_qid < int(nitems(sc->sc_tvqm_q_state)) &&
-                    (sc->sc_tvqm_q_state[stop_qid] != IWX_TXQ_FREE ||
-                     sc->txq[stop_qid].qid != IWX_INVALID_QUEUE)) {
+                if (iwx_tvqm_stop_owns(sc, tid, stop_qid, generation, stop_epoch))
                     sc->sc_tvqm_q_state[stop_qid] = IWX_TXQ_QUARANTINED;
-                }
                 sc->ba_tx.stop_tidmask &= ~(1U << tid);
                 sc->ba_tx.stop_qid[tid] = IWX_INVALID_QUEUE;
+                sc->ba_tx.stop_epoch[tid] = 0;
             } else {
                 if (!that->iwx_nic_lock(sc)) {
 #if defined(_ITLWMX_H) || defined(IWX_TEST_BA_EXTENDED)
@@ -7132,13 +7144,11 @@ iwx_ba_task(void *arg)
                     }
                     sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
                     sc->sc_tid_disable_tx_desired |= (1U << tid);
-                    if (stop_qid >= 0 && stop_qid < int(nitems(sc->sc_tvqm_q_state)) &&
-                        (sc->sc_tvqm_q_state[stop_qid] != IWX_TXQ_FREE ||
-                         sc->txq[stop_qid].qid != IWX_INVALID_QUEUE)) {
+                    if (iwx_tvqm_stop_owns(sc, tid, stop_qid, generation, stop_epoch))
                         sc->sc_tvqm_q_state[stop_qid] = IWX_TXQ_QUARANTINED;
-                    }
                     sc->ba_tx.stop_tidmask &= ~(1U << tid);
                     sc->ba_tx.stop_qid[tid] = IWX_INVALID_QUEUE;
+                    sc->ba_tx.stop_epoch[tid] = 0;
                     sc->sc_diag.sta_tid_ba_mask &= ~(1U << tid);
                     sc->ba_tx.lock_retries = 0;
                     continue;
@@ -7164,30 +7174,39 @@ iwx_ba_task(void *arg)
                 cmd.add_modify = IWX_STA_MODE_MODIFY;
                 cmd.tid_disable_tx = htole16(desired);
                 cmd.modify_mask = IWX_STA_MODIFY_TID_DISABLE_TX;
+                const uint32_t staEpoch = sc->sc_sta_epoch;
                 err = that->iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
                 if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
                     that->iwx_nic_unlock(sc);
                     splx(s);
                     return;
                 }
-                if (err != 0 || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
-                    if (stop_qid >= 0 && stop_qid < int(nitems(sc->sc_tvqm_q_state)) &&
-                        (sc->sc_tvqm_q_state[stop_qid] != IWX_TXQ_FREE ||
-                         sc->txq[stop_qid].qid != IWX_INVALID_QUEUE)) {
+                // ADD_STA waited: the stop may have been taken over meanwhile (the station removed, which clears
+                // it, then a new agreement on this TID stopped again). That one is the next run's, untouched here.
+                if (!(sc->ba_tx.stop_tidmask & (1U << tid)) || sc->ba_tx.stop_qid[tid] != stop_qid ||
+                    sc->ba_tx.stop_epoch[tid] != stop_epoch) {
+                    that->iwx_nic_unlock(sc);
+                    continue;
+                }
+                // The same stop, but the answer was about a station since removed: as if it had failed.
+                if (err != 0 || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS ||
+                    sc->sc_sta_epoch != staEpoch) {
+                    if (iwx_tvqm_stop_owns(sc, tid, stop_qid, generation, stop_epoch))
                         sc->sc_tvqm_q_state[stop_qid] = IWX_TXQ_QUARANTINED;
-                    }
                     sc->ba_tx.stop_tidmask &= ~(1U << tid);
                     sc->ba_tx.stop_qid[tid] = IWX_INVALID_QUEUE;
+                    sc->ba_tx.stop_epoch[tid] = 0;
                     that->iwx_nic_unlock(sc);
                     continue;
                 }
                 sc->sc_tid_disable_tx = desired;
                 sc->ba_tx.stop_tidmask &= ~(1U << tid);
                 sc->ba_tx.stop_qid[tid] = IWX_INVALID_QUEUE;
+                sc->ba_tx.stop_epoch[tid] = 0;
 #if defined(_ITLWMX_H) || defined(IWX_TEST_BA_EXTENDED)
                 sc->sc_diag.sta_tid_ba_mask &= ~(1U << tid);
 #endif
-                that->iwx_tvqm_disable_txq(sc, tid, stop_qid, generation);
+                that->iwx_tvqm_disable_txq(sc, tid, stop_qid, generation, stop_epoch);
                 if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
                     that->iwx_nic_unlock(sc);
                     splx(s);
@@ -7235,6 +7254,7 @@ iwx_ba_task(void *arg)
             break;
         if (sc->ba_tx.start_tidmask & (1 << tid)) {
             bool locked = false;
+            uint64_t qepoch = 0;
             err = 0;
             qid = -1;
             ba = &ni->ni_tx_ba[tid];
@@ -7254,6 +7274,7 @@ iwx_ba_task(void *arg)
                 err = -1;
                 goto out;
             }
+            qepoch = sc->sc_tvqm_q_epoch[qid];   // the allocation a rollback below may close
             if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
                 that->iwx_nic_unlock(sc);
                 splx(s);
@@ -7302,7 +7323,7 @@ iwx_ba_task(void *arg)
             goto out;
         out_rollback_queue:
             sc->sc_tid_disable_tx_desired |= (1U << tid);
-            that->iwx_tvqm_disable_txq(sc, tid, qid, generation);
+            that->iwx_tvqm_disable_txq(sc, tid, qid, generation, qepoch);
             if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
                 that->iwx_nic_unlock(sc);
                 splx(s);
@@ -7418,12 +7439,18 @@ iwx_ampdu_tx_stop(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t ti
 
     uint16_t stop_qid = sc->sc_tid_data[tid].qid;
     sc->ba_tx.stop_qid[tid] = stop_qid;
+    sc->ba_tx.stop_epoch[tid] = 0;
     sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
     sc->sc_tid_disable_tx_desired |= (1U << tid);
-    if (stop_qid < nitems(sc->sc_tvqm_q_state)) {
+    // Only the TID's own running queue is handed to the stop. Any other state belongs to a close already under
+    // way, or to nobody (QUARANTINED waits for the device to stop): the stop then finds no allocation to close.
+    if (stop_qid < nitems(sc->sc_tvqm_q_state) &&
+        sc->sc_tvqm_q_state[stop_qid] == IWX_TXQ_ACTIVE &&
+        sc->sc_tvqm_q_tid[stop_qid] == int8_t(tid) &&
+        sc->sc_tvqm_q_gen[stop_qid] == sc->sc_generation &&
+        sc->sc_tvqm_q_epoch[stop_qid] != 0) {
         sc->sc_tvqm_q_state[stop_qid] = IWX_TXQ_STOP_PENDING;
-        sc->sc_tvqm_q_tid[stop_qid] = int8_t(tid);
-        sc->sc_tvqm_q_gen[stop_qid] = sc->sc_generation;
+        sc->ba_tx.stop_epoch[tid] = sc->sc_tvqm_q_epoch[stop_qid];
     }
     ic->ic_stats.is_ht_tx_ba_agreements--;
     sc->ba_tx.stop_tidmask |= (1U << tid);
@@ -12272,19 +12299,36 @@ static int awdlCoexBaWidth(struct ieee80211com *ic)
 // timeout, a firmware error or restart, an answer of the wrong size), which the callers treat as the slot failing.
 // Only `cmd`'s sta_id, modify_mask and the BA fields are read. The receive path is unchanged: these BAIDs are not
 // the station's, so iwx_rx_reorder passes the peers' frames through, as it did with the BAIDs ADD_STA allocated.
-// The BAIDs the current firmware generation allocated for the peers (baid + 1, 0 = none), by station and TID. An
-// entry goes only when the firmware confirms its removal, or with the generation (a restart drops every session):
-// while its removal is unconfirmed, the slot that held it has failed for the generation (awdlCoexBaFail), so its
-// station number isn't given out again before the restart. A file-level table like the rest of the AWDL state
-// (one device); every write checks the generation it was read in.
-static uint8_t awdlRxBaid[IWX_STATION_COUNT][IWX_MAX_TID_COUNT];
-static int awdlRxBaidGen = -1;
-static void awdlRxBaidSync(int generation)
+// Peer stations refused because a session of their number's last peer may still be in the firmware.
+static uint32_t awdlRxBaidHeldRefusals;
+// The BAIDs the current firmware generation allocated for the peers are the softc's (sc_awdl_rx_baid: baid + 1,
+// 0 = none, by station and TID). A record goes only when the firmware confirms the session's removal, or with the
+// generation (a restart drops every session). One whose removal is unconfirmed keeps its station number from being
+// given to a new peer (awdlRxBaidHeld) until the firmware restarts. Every write checks the generation it was read
+// in.
+// The record of a session the firmware may hold under a BAID nobody knows: its add got no usable answer (a timeout,
+// no packet, an unreadable one, a number out of range). Nothing is sent to remove it (there is no number to name,
+// and a remove for a session that may not exist is not something to try on this firmware); it holds the station
+// number until the firmware restarts.
+constexpr uint8_t kAwdlRxBaidUnknown = 0xff;
+static void awdlRxBaidSync(struct iwx_softc *sc)
 {
-    if (awdlRxBaidGen != generation) {
-        memset(awdlRxBaid, 0, sizeof(awdlRxBaid));
-        awdlRxBaidGen = generation;
+    if (sc->sc_awdl_rx_baid_gen != sc->sc_generation) {
+        memset(sc->sc_awdl_rx_baid, 0, sizeof(sc->sc_awdl_rx_baid));
+        sc->sc_awdl_rx_baid_gen = sc->sc_generation;
     }
+}
+
+// Whether the firmware may still hold a receive session for `station` this generation: a new peer must not get
+// the number (its station would inherit the session's BAID and window).
+static bool awdlRxBaidHeld(struct iwx_softc *sc, uint8_t station)
+{
+    if (station >= IWX_STATION_COUNT || sc->sc_awdl_rx_baid_gen != sc->sc_generation)
+        return false;
+    for (unsigned tid = 0; tid < IWX_MAX_TID_COUNT; ++tid)
+        if (sc->sc_awdl_rx_baid[station][tid])
+            return true;
+    return false;
 }
 
 // One RX_BAID_ALLOCATION_CONFIG_CMD and its answer. 0 with *refused false: answered, *baid holds the answer's BAID
@@ -12324,13 +12368,13 @@ awdlRxBaSend(struct iwx_softc *sc, const struct iwx_add_sta_cmd *cmd, uint32_t *
     if (!isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT))
         return iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(*cmd), cmd, status);
     const int generation = sc->sc_generation;
-    awdlRxBaidSync(generation);
+    awdlRxBaidSync(sc);
     const bool start = (cmd->modify_mask & IWX_STA_MODIFY_ADD_BA_TID) != 0;
     const uint8_t station = cmd->sta_id;
     const uint8_t tid = start ? cmd->add_immediate_ba_tid : cmd->remove_immediate_ba_tid;
     if (station >= IWX_STATION_COUNT || tid >= IWX_MAX_TID_COUNT)
         return EINVAL;
-    if (start && awdlRxBaid[station][tid]) {
+    if (start && sc->sc_awdl_rx_baid[station][tid]) {
         // This generation still has a session recorded for the station and TID (a remove that wasn't confirmed, or
         // never sent): remove it first, so the firmware never holds two for one pair. If that fails, so does this.
         struct iwx_add_sta_cmd remove;
@@ -12354,13 +12398,15 @@ awdlRxBaSend(struct iwx_softc *sc, const struct iwx_add_sta_cmd *cmd, uint32_t *
         baidCmd.alloc.ssn = cmd->add_immediate_ba_ssn;          // both already little-endian
         baidCmd.alloc.win_size = cmd->rx_ba_window;
     } else {
-        const uint8_t stored = awdlRxBaid[station][tid];
+        const uint8_t stored = sc->sc_awdl_rx_baid[station][tid];
         if (!stored) {
             // Nothing this firmware generation allocated for it: nothing to remove (and a remove of an unknown
             // session is not something to try on firmware that asserts on unexpected BA requests).
             *status = IWX_ADD_STA_SUCCESS;
             return 0;
         }
+        if (stored == kAwdlRxBaidUnknown)
+            return EIO;
         baidCmd.action = htole32(IWX_RX_BAID_ACTION_REMOVE);
         if (iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP, IWX_RX_BAID_ALLOCATION_CONFIG_CMD) == 1) {
             baidCmd.remove_v1.baid = htole32(uint32_t(stored - 1));
@@ -12374,21 +12420,27 @@ awdlRxBaSend(struct iwx_softc *sc, const struct iwx_add_sta_cmd *cmd, uint32_t *
     const int err = awdlRxBaidCmd(sc, &baidCmd, &baid, &refused);
     if (generation != sc->sc_generation)
         return err ? err : ECANCELED;   // the firmware restarted meanwhile: its sessions, and this answer, are gone
-    if (err)
-        return err;                      // no usable answer: the slot fails, the record (if any) stays
+    if (err) {
+        // No usable answer: the slot fails. A remove's record stays; an add may have made a session after all.
+        if (start)
+            sc->sc_awdl_rx_baid[station][tid] = kAwdlRxBaidUnknown;
+        return err;
+    }
     if (!start) {
         if (refused)
             return EIO;                  // the firmware refused the remove: the session's state is unknown
-        awdlRxBaid[station][tid] = 0;
+        sc->sc_awdl_rx_baid[station][tid] = 0;
         *status = IWX_ADD_STA_SUCCESS;
         return 0;
     }
+    if (!refused && baid != IWX_RX_REORDER_DATA_INVALID_BAID && baid >= IWX_MAX_BAID)
+        sc->sc_awdl_rx_baid[station][tid] = kAwdlRxBaidUnknown;   // a session under a number out of range
     if (refused || baid == IWX_RX_REORDER_DATA_INVALID_BAID || baid >= IWX_MAX_BAID) {
         // The firmware's own answer: no session (no BAID left). Decline, as ADD_STA's IMMEDIATE_BA_FAILURE does.
         *status = IWX_ADD_STA_IMMEDIATE_BA_FAILURE;
         return 0;
     }
-    awdlRxBaid[station][tid] = uint8_t(baid + 1);
+    sc->sc_awdl_rx_baid[station][tid] = uint8_t(baid + 1);
     *status = IWX_ADD_STA_SUCCESS | IWX_ADD_STA_BAID_VALID_MASK |
         ((baid << IWX_ADD_STA_BAID_SHIFT) & IWX_ADD_STA_BAID_MASK);
     return 0;
@@ -12405,10 +12457,10 @@ awdlRxBaDropAll(struct iwx_softc *sc, uint8_t station, uint8_t tids)
     if (station >= IWX_STATION_COUNT || !isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT))
         return 0;
     const int gen = sc->sc_generation;
-    awdlRxBaidSync(gen);
+    awdlRxBaidSync(sc);
     int firstErr = 0;
     for (uint8_t tid = 0; tid < IWX_MAX_TID_COUNT; ++tid) {
-        if (!(tids & (1U << tid)) && !awdlRxBaid[station][tid])
+        if (!(tids & (1U << tid)) && !sc->sc_awdl_rx_baid[station][tid])
             continue;
         struct iwx_add_sta_cmd cmd;
         memset(&cmd, 0, sizeof(cmd));
@@ -12451,6 +12503,14 @@ awdlCoexBaAddPeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, const uint8
     // requests and DELBA find it (ItlAWDL::slotForRequest, ownedSlotFor).
     memcpy(awdlPeer.addr, peer, sizeof(awdlPeer.addr));
     ItlAWDL::CacheStations::begin(awdlPeer);
+    // A session of the station's last peer whose removal wasn't confirmed: the firmware may still hold its BAID,
+    // which the new station would inherit. The slot fails as if ADD_STA had, until the firmware restarts.
+    if (awdlRxBaidHeld(sc, awdlPeer.station)) {
+        ++awdlRxBaidHeldRefusals;
+        awdlCoexBaStatus = 0x80000000U | uint32_t(EBUSY);
+        awdlCoexBaFail(awdlPeer, gen);
+        return EBUSY;
+    }
     awdlPeer.adding = true;
     const int err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
     awdlPeer.adding = false;
@@ -13889,6 +13949,7 @@ awdlRxTask(void *arg)
             root->setProperty("ITLAWDLBaStationStatus", awdlBaStationStatus, 32);
             root->setProperty("ITLAWDLBaSessionStatus", awdlBaSessionStatus, 32);
             root->setProperty("ITLAWDLBaTids", awdlBaTids, 32);
+            root->setProperty("ITLAWDLRxBaidHeldRefusals", awdlRxBaidHeldRefusals, 32);
             root->setProperty("ITLAWDLBaResponsesSent", awdlBaResponsesSent, 32);
             root->setProperty("ITLAWDLBaResponsesAcked", awdlBaResponsesAcked, 32);
             root->setProperty("ITLAWDLBaResponseLastStatus", awdlBaResponseLastStatus, 32);
@@ -19088,6 +19149,9 @@ iwx_add_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
         }
     }
     
+    // A new station (whatever the answer) is not the one any earlier drain or queue close was talking to.
+    if (!update)
+        ++sc->sc_sta_epoch;
     status = IWX_ADD_STA_SUCCESS;
     err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(add_sta_cmd),
                                   &add_sta_cmd, &status);
@@ -19177,6 +19241,7 @@ iwx_rm_sta_cmd(struct iwx_softc *sc, struct iwx_node *in)
     else
         rm_sta_cmd.sta_id = IWX_STATION_ID;
     
+    ++sc->sc_sta_epoch;   // removed or not, it is no longer the station a close in progress drained
     err = iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm_sta_cmd),
                            &rm_sta_cmd);
     
@@ -19192,8 +19257,13 @@ iwx_rm_sta(struct iwx_softc *sc, struct iwx_node *in)
     struct ieee80211com *ic = &sc->sc_ic;
     struct ieee80211_node *ni = &in->in_ni;
     int err, i;
+    // Every wait below may span a firmware restart; what follows one belongs to the restart (iwx_stop frees the
+    // rings and clears the tables), so this stops there.
+    const int generation = sc->sc_generation;
 
     err = iwx_flush_sta(sc, in);
+    if (generation != sc->sc_generation)
+        return ECANCELED;
     if (err) {
         XYLog("%s: could not flush Tx path (error %d)\n",
             __FUNCTION__, err);
@@ -19205,12 +19275,23 @@ iwx_rm_sta(struct iwx_softc *sc, struct iwx_node *in)
         if (scdVer != 0 && scdVer != IWX_FW_CMD_VER_UNKNOWN &&
             awdlBaTxQueue >= 0 && awdlBaTxQueue < int(nitems(sc->txq)))
             (void)iwx_disable_txq(sc, kAwdlBaStationId, awdlBaTxQueue, sc->txq[awdlBaTxQueue].tid);
-        (void)awdlRxBaDropAll(sc, kAwdlBaStationId, uint8_t(awdlBaTids));   // best effort: the station goes anyway
+        if (generation != sc->sc_generation)
+            return ECANCELED;
+        // The receive sessions go before the station (as in awdlCoexBaRemovePeer). One whose removal isn't
+        // confirmed keeps its record, so station 3 isn't given to a new peer while the firmware may still hold
+        // it, and fails this removal: the caller's error path restarts the firmware, which clears it.
+        const int baidErr = awdlRxBaDropAll(sc, kAwdlBaStationId, uint8_t(awdlBaTids));
+        if (generation != sc->sc_generation)
+            return ECANCELED;
         struct iwx_rm_sta_cmd removePeer;
         memset(&removePeer, 0, sizeof(removePeer));
         removePeer.sta_id = kAwdlBaStationId;
-        (void)iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(removePeer), &removePeer);
+        const int peerErr = iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(removePeer), &removePeer);
+        if (generation != sc->sc_generation)
+            return ECANCELED;
+        // The peer is gone for the driver either way: nothing more is sent for it.
         awdlBaStationAdded = false;
+        awdlBaTids = 0;
         awdlBaGeneration = 0;
         awdlBaResponseLength = 0;
         awdlBaPeerAccepted = false;
@@ -19222,9 +19303,16 @@ iwx_rm_sta(struct iwx_softc *sc, struct iwx_node *in)
         awdlBaTxAsks = 0;
         awdlBaTxRestUntilUS = 0;
         ++awdlBaTxToken;
+        if (baidErr || peerErr) {
+            XYLog("%s: AWDL station %d not removed cleanly (Block Ack %d, station %d), restarting\n",
+                  DEVNAME(sc), kAwdlBaStationId, baidErr, peerErr);
+            return baidErr ? baidErr : peerErr;
+        }
     }
     if (scdVer != 0 && scdVer != IWX_FW_CMD_VER_UNKNOWN) {
         err = iwx_disable_mgmt_queue(sc);
+        if (generation != sc->sc_generation)
+            return ECANCELED;
         if (err)
             return err;
         for (i = 0; i < int(nitems(sc->txq)); i++) {
@@ -19236,24 +19324,36 @@ iwx_rm_sta(struct iwx_softc *sc, struct iwx_node *in)
                 continue;
             if (i == IWX_DQA_CMD_QUEUE || i == sc->first_data_qid)
                 continue;
+            // The allocation this removes: a close running meanwhile may free it, and the number be given out
+            // again, before the answer comes.
+            const uint64_t epoch = sc->sc_tvqm_q_epoch[i];
+            const int8_t qtid = sc->sc_tvqm_q_tid[i];
             err = iwx_disable_txq(sc, IWX_STATION_ID, ring->qid, ring->tid);
+            if (generation != sc->sc_generation)
+                return ECANCELED;
+            // Still the same allocation (a close may have quarantined it meanwhile: this remove's answer settles it).
+            const bool same = sc->sc_tvqm_q_state[i] != IWX_TXQ_FREE &&
+                sc->sc_tvqm_q_epoch[i] == epoch && sc->sc_tvqm_q_tid[i] == qtid;
             if (err) {
                 XYLog("%s: could not disable Tx queue %d (error %d)\n",
-                      DEVNAME(sc), ring->qid, err);
-                if (i < int(nitems(sc->sc_tvqm_q_state)))
+                      DEVNAME(sc), i, err);
+                if (same)
                     sc->sc_tvqm_q_state[i] = IWX_TXQ_QUARANTINED;
                 return err;
             }
+            if (!same)
+                continue;   // freed by the close that had it, maybe given again: not this one's to free
             iwx_clear_oactive(sc, ring);
             iwx_free_tx_ring(sc, ring);
-            if (i < int(nitems(sc->sc_tvqm_q_state))) {
-                sc->sc_tvqm_q_state[i] = IWX_TXQ_FREE;
-                sc->sc_tvqm_q_tid[i] = -1;
-                sc->sc_tvqm_q_gen[i] = 0;
-            }
+            sc->sc_tvqm_q_state[i] = IWX_TXQ_FREE;
+            sc->sc_tvqm_q_tid[i] = -1;
+            sc->sc_tvqm_q_gen[i] = 0;
+            sc->sc_tvqm_q_epoch[i] = 0;
         }
     }
     err = iwx_rm_sta_cmd(sc, in);
+    if (generation != sc->sc_generation)
+        return ECANCELED;
     if (err) {
         printf("%s: could not remove STA (error %d)\n",
             DEVNAME(sc), err);
@@ -19276,8 +19376,10 @@ iwx_rm_sta(struct iwx_softc *sc, struct iwx_node *in)
 #ifdef AIRPORT_WCL
     ic->ic_wcl_scan_preempt = 0;
 #endif
-    for (i = 0; i < IWX_MAX_TID_COUNT; i++)
+    for (i = 0; i < IWX_MAX_TID_COUNT; i++) {
         sc->ba_tx.stop_qid[i] = IWX_INVALID_QUEUE;
+        sc->ba_tx.stop_epoch[i] = 0;
+    }
     for (i = 0; i < nitems(sc->sc_tid_data); i++)
         sc->sc_tid_data[i].qid = IWX_INVALID_QUEUE;
     for (i = 0; i < int(nitems(sc->sc_tvqm_q_state)); i++) {
@@ -19293,6 +19395,7 @@ iwx_rm_sta(struct iwx_softc *sc, struct iwx_node *in)
             sc->sc_tvqm_q_state[i] = IWX_TXQ_FREE;
             sc->sc_tvqm_q_tid[i] = -1;
             sc->sc_tvqm_q_gen[i] = 0;
+            sc->sc_tvqm_q_epoch[i] = 0;
         }
     }
     for (i = 0; i < IEEE80211_NUM_TID; i++) {
@@ -28492,6 +28595,13 @@ awdlBaHandle(struct iwx_softc *sc)
                                                     << IWX_STA_FLG_MAX_AGG_SIZE_SHIFT : 0U));
         cmd.station_flags_msk = htole32(IWX_STA_FLG_FAT_EN_MSK | IWX_STA_FLG_MIMO_EN_MSK |
                                         (awdlBaTx ? IWX_STA_FLG_MAX_AGG_SIZE_MSK | IWX_STA_FLG_AGG_MPDU_DENS_MSK : 0U));
+        // As in awdlCoexBaAddPeer: not over a session the firmware may still hold for the last peer. Not a failure
+        // (awdlBaFailed is for good): a later request tries again, after the restart has cleared it.
+        if (awdlRxBaidHeld(sc, kAwdlBaStationId)) {
+            ++awdlRxBaidHeldRefusals;
+            awdlBaStationStatus = 0x80000000U | uint32_t(EBUSY);
+            return;
+        }
         status = IWX_ADD_STA_SUCCESS;
         err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
         awdlBaStationStatus = err ? 0x80000000U | uint32_t(err) : status;
@@ -29394,6 +29504,7 @@ iwx_stop(struct _ifnet *ifp)
     sc->sc_flags &= ~IWX_FLAG_MAC_ACTIVE;
     sc->sc_flags &= ~IWX_FLAG_BINDING_ACTIVE;
     sc->sc_flags &= ~IWX_FLAG_STA_ACTIVE;
+    ++sc->sc_sta_epoch;
     sc->sc_flags &= ~IWX_FLAG_TE_ACTIVE;
     sc->sc_flags &= ~(IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR);
     sc->sc_flags &= ~IWX_FLAG_TXFLUSH;
@@ -29419,8 +29530,10 @@ iwx_stop(struct _ifnet *ifp)
     sc->sc_scan_abort_uid = 0;
     sc->sc_scan_aborting = 0;
 #endif
-    for (i = 0; i < IWX_MAX_TID_COUNT; i++)
+    for (i = 0; i < IWX_MAX_TID_COUNT; i++) {
         sc->ba_tx.stop_qid[i] = IWX_INVALID_QUEUE;
+        sc->ba_tx.stop_epoch[i] = 0;
+    }
     for (i = 0; i < nitems(sc->sc_tid_data); i++)
         sc->sc_tid_data[i].qid = IWX_INVALID_QUEUE;
     const int staticMaxQid =
@@ -29435,8 +29548,12 @@ iwx_stop(struct _ifnet *ifp)
             sc->sc_tvqm_q_state[i] = IWX_TXQ_FREE;
             sc->sc_tvqm_q_tid[i] = -1;
             sc->sc_tvqm_q_gen[i] = 0;
+            sc->sc_tvqm_q_epoch[i] = 0;
         }
     }
+    // The firmware's receive sessions go with it.
+    sc->sc_awdl_rx_baid_gen = -1;
+    memset(sc->sc_awdl_rx_baid, 0, sizeof(sc->sc_awdl_rx_baid));
     for (i = 0; i < nitems(sc->sc_gtk_key_offsets); i++)
         sc->sc_gtk_key_offsets[i] = -1;
     iwx_clear_sta_keys(sc, in);
@@ -33139,9 +33256,16 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         sc->sc_tvqm_q_state[i] = IWX_TXQ_FREE;
         sc->sc_tvqm_q_tid[i] = -1;
         sc->sc_tvqm_q_gen[i] = 0;
+        sc->sc_tvqm_q_epoch[i] = 0;
     }
-    for (i = 0; i < IWX_MAX_TID_COUNT; i++)
+    sc->sc_tvqm_alloc_seq = 0;
+    sc->sc_sta_epoch = 0;
+    sc->sc_awdl_rx_baid_gen = -1;
+    memset(sc->sc_awdl_rx_baid, 0, sizeof(sc->sc_awdl_rx_baid));
+    for (i = 0; i < IWX_MAX_TID_COUNT; i++) {
         sc->ba_tx.stop_qid[i] = IWX_INVALID_QUEUE;
+        sc->ba_tx.stop_epoch[i] = 0;
+    }
     for (i = 0; i < nitems(sc->sc_tid_data); i++)
         sc->sc_tid_data[i].qid = IWX_INVALID_QUEUE;
     for (i = 0; i < nitems(sc->sc_gtk_key_offsets); i++)

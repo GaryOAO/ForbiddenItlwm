@@ -340,11 +340,12 @@ struct iwx_softc {
     struct { int uc_intr = 0; } sc_uc;
     struct { int refs = 1; } task_refs;
     struct { uint32_t start_tidmask = 0, stop_tidmask = 0; } ba_rx;
-    struct { uint32_t start_tidmask = 0, stop_tidmask = 0; uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; CTimeout lock_retry_to; } ba_tx;
+    struct { uint32_t start_tidmask = 0, stop_tidmask = 0; uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; uint64_t stop_epoch[IWX_MAX_TID_COUNT] = {}; CTimeout lock_retry_to; } ba_tx;
     struct { uint16_t qid = IWX_INVALID_QUEUE; } sc_tid_data[9];
     uint8_t sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES] = {};
     int8_t sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES] = {};
     int sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES] = {};
+    uint64_t sc_tvqm_q_epoch[IWX_MAX_TVQM_QUEUES] = {}; uint64_t sc_tvqm_alloc_seq = 0; uint32_t sc_sta_epoch = 0; int sc_awdl_rx_baid_gen = -1; uint8_t sc_awdl_rx_baid[16][8] = {};
     uint16_t sc_tid_disable_tx = 0xffff, sc_tid_disable_tx_desired = 0xffff;
     iwx_rxba_data sc_rxba_data[16] = {};
     iwx_tx_ring sc_orphan_quarantined_rings[4] = {};

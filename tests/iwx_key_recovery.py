@@ -445,6 +445,7 @@ struct iwx_softc {
     uint8_t sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES] = {};
     int8_t sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES] = {};
     int sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES] = {};
+    uint64_t sc_tvqm_q_epoch[IWX_MAX_TVQM_QUEUES] = {}; uint64_t sc_tvqm_alloc_seq = 0; uint32_t sc_sta_epoch = 0; int sc_awdl_rx_baid_gen = -1; uint8_t sc_awdl_rx_baid[16][8] = {};
     uint32_t sc_assoc_gen = 0;
     uint32_t sc_fw_key_table = 0;
     int8_t sc_gtk_key_offsets[IEEE80211_WEP_NKID + 1] = {-1, -1, -1, -1, -1};
@@ -455,7 +456,7 @@ struct iwx_softc {
     struct {
         uint16_t start_tidmask = 0;
         uint16_t stop_tidmask = 0;
-        uint16_t stop_qid[IWX_MAX_TID_COUNT] = {};
+        uint16_t stop_qid[IWX_MAX_TID_COUNT] = {}; uint64_t stop_epoch[IWX_MAX_TID_COUNT] = {};
         uint8_t lock_retries = 0;
         int lock_retry_to = 0;
     } ba_rx, ba_tx;
