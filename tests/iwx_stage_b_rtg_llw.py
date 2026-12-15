@@ -76,10 +76,13 @@ dma_fns = "\n\n".join([
     extract_fn(dma_src, "uint32_t ItlDmaArena::highWaterBytes() const"),
     extract_fn(dma_src, "uint32_t ItlDmaArena::failureCount() const"),
     extract_fn(dma_src, "void ItlDmaArena::snapshotStats("),
+    extract_fn(dma_src, "void ItlDmaArena::snapshotUsage("),
     extract_fn(dma_src, "void ItlDmaArena::publishTelemetry() const"),
     extract_fn(dma_src, "void ItlDmaArena::publishForOwner("),
     extract_fn(dma_src, "bool ItlDmaArena::allocate("),
     extract_fn(dma_src, "void ItlDmaArena::deallocate("),
+    extract_fn(dma_src, "void ItlDmaArena::deferRecycling()"),
+    extract_fn(dma_src, "void ItlDmaArena::reclaim()"),
     extract_fn(dma_src, "void ItlDmaArena::destroy()"),
 ])
 
@@ -380,6 +383,7 @@ enum class RtgStep { Normal, Share, Unshare, Hold };
 
 static uint64_t g_now_us = 10000000ULL;
 static uint64_t awdlUptimeUS() { return g_now_us; }
+static uint64_t itlTxqQuarantineSinceUS = 0;   // iwx_stop clears it with the held queues
 static uint32_t mccUptimeSeconds() { return uint32_t(g_now_us / 1000000ULL); }
 
 static volatile uint32_t itlAWDLPlanVersion = 2;
@@ -1000,7 +1004,7 @@ static bool OSCompareAndSwapPtr(void *oldVal, void *newVal, void * volatile *add
 #define panic(...) assert(false)
 
 struct IOService {
-    uint32_t props[4] = {};
+    uint32_t props[6] = {};
     int set_calls = 0;
     void setProperty(const char *k, uint32_t v, int bits) {
         assert(bits == 32);
@@ -1009,6 +1013,8 @@ struct IOService {
         else if (strcmp(k, "ItlwmDMAHighWaterBytes") == 0) props[1] = v;
         else if (strcmp(k, "ItlwmDMAFailures") == 0) props[2] = v;
         else if (strcmp(k, "ItlwmDMAAddressBits") == 0) props[3] = v;
+        else if (strcmp(k, "ItlwmDMAUsedBytes") == 0) props[4] = v;
+        else if (strcmp(k, "ItlwmDMARetiredBytes") == 0) props[5] = v;
     }
     void setProperty(const char *, bool) {}
     void setProperty(const char *, const char *) {}
@@ -1019,8 +1025,9 @@ struct IOPCIDevice {
     void release() { --refs; }
     bool open(IOService *) { ++opens; return true; }
     void close(IOService *) { --opens; }
+    bool busMaster = false;
     void setBusMasterEnable(bool) {}
-    uint16_t configRead16(uint16_t) { return 0; }
+    uint16_t configRead16(uint16_t) { return busMaster ? kIOPCICommandBusMaster : 0; }
     bool getProperty(const char *) { return false; }
 };
 struct IOMapper {
@@ -1109,6 +1116,9 @@ public:
     uint32_t highWaterBytes() const;
     uint32_t failureCount() const;
     void snapshotStats(uint32_t &outPoolBytes, uint32_t &outHighWaterBytes, uint32_t &outFailures) const;
+    void snapshotUsage(uint32_t &outUsedBytes, uint32_t &outRetiredBytes) const;
+    void deferRecycling();
+    void reclaim();
     void publishTelemetry() const;
     static void publishForOwner(IOService *owner);
 
@@ -1118,6 +1128,7 @@ public:
     IOService *owner = nullptr;
     IOMapper *mapper = nullptr;
     uint32_t usedPages = 0;
+    uint32_t retiredPages = 0;
     uint32_t highWaterPages = 0;
     uint32_t failures = 0;
     bool opened = false;
@@ -1155,6 +1166,33 @@ static void runDmaTests() {
     assert(svc.props[0] == arena->poolTotalBytes());
     assert(svc.props[1] == 8U * ItlDmaArena::PageSize);
     assert(svc.props[2] == 0);
+    assert(svc.props[4] == 0 && svc.props[5] == 0);
+
+    // Deferred recycling (a release the firmware may still read): the pages stay used and are counted as retired
+    // until the device stops bus mastering and reclaim runs; published as ItlwmDMAUsedBytes/ItlwmDMARetiredBytes.
+    {
+        ItlDmaBuffer r1{}, r2{};
+        assert(arena->allocate(4U * ItlDmaArena::PageSize, ItlDmaArena::PageSize, r1));
+        assert(arena->allocate(2U * ItlDmaArena::PageSize, ItlDmaArena::PageSize, r2));
+        arena->deferRecycling();
+        arena->deallocate(r1);
+        uint32_t used = 0, retired = 0;
+        arena->snapshotUsage(used, retired);
+        assert(used == 6U * ItlDmaArena::PageSize && retired == 4U * ItlDmaArena::PageSize);
+        arena->publishTelemetry();
+        assert(svc.props[4] == 6U * ItlDmaArena::PageSize && svc.props[5] == 4U * ItlDmaArena::PageSize);
+        pci.busMaster = true;                                  // still mastering: nothing comes back
+        arena->reclaim();
+        arena->snapshotUsage(used, retired);
+        assert(used == 6U * ItlDmaArena::PageSize && retired == 4U * ItlDmaArena::PageSize);
+        pci.busMaster = false;
+        arena->reclaim();
+        arena->snapshotUsage(used, retired);
+        assert(used == 2U * ItlDmaArena::PageSize && retired == 0);
+        arena->deallocate(r2);                                 // recycling is back to immediate
+        ItlDmaArena::publishForOwner(&svc);
+        assert(svc.props[4] == 0 && svc.props[5] == 0);
+    }
 
     // Exhaust all 32 blocks (each 1 MiB) and verify failureCount() increments
     std::vector<ItlDmaBuffer> full(ItlDmaArena::BlockCount);

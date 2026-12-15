@@ -3807,6 +3807,21 @@ void AirportItlwm::publishStaTelemetry()
              snap.sta_tid_qids[8]);
     setProperty("ItlwmStaBaState", baText);
 
+    // The TID queues: live ones, those kept with no agreement now, what each holds; the queues held until the device
+    // stops; and what repeated firmware faults turned off (ItlFwDegrade.hpp). Times in ms since boot.
+    char queueText[400];
+    snprintf(queueText, sizeof(queueText),
+             "live=0x%02x kept_no_agreement=0x%02x queued=%u,%u,%u,%u,%u,%u,%u,%u reuses=%u held=%u held_since_ms=%llu "
+             "quarantines=%u agg_pause_refusals=%u agg_resume_ms=%llu agg_off=%u faults=%u agg_faults=%u halted=%u "
+             "halts=%u",
+             snap.sta_tid_live_mask, snap.sta_tid_live_mask & ~snap.sta_tid_ba_mask & 0xff,
+             snap.sta_tid_queued[0], snap.sta_tid_queued[1], snap.sta_tid_queued[2], snap.sta_tid_queued[3],
+             snap.sta_tid_queued[4], snap.sta_tid_queued[5], snap.sta_tid_queued[6], snap.sta_tid_queued[7],
+             snap.tx_agg_reuses, snap.txq_held_now, (unsigned long long)snap.txq_held_since_ms,
+             snap.txq_quarantine_total, snap.tx_agg_pause_refusals, (unsigned long long)snap.tx_agg_resume_ms,
+             snap.tx_agg_off, snap.fw_fault_restarts, snap.fw_txagg_faults, snap.fw_restart_halted, snap.fw_halts);
+    setProperty("ItlwmStaTxQueues", queueText);
+
     char keyText[256];
     snprintf(keyText, sizeof(keyText),
              "fw_key_table=0x%x key_submitted=%u key_confirmed=%u key_failed=%u key_timeout=%u m4_acked=%u rekey=%u",

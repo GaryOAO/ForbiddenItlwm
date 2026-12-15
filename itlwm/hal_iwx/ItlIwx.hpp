@@ -309,7 +309,6 @@ public:
     struct CoexBaQueueOwner { int generation; uint32_t listener, peer; uint8_t slot; };
     int     iwx_tvqm_enable_txq(struct iwx_softc *, int, int, uint32_t, int = IWX_STATION_ID,
                                const CoexBaQueueOwner * = nullptr);
-    void    iwx_tvqm_disable_txq(struct iwx_softc *, int, int, int, uint64_t);
     struct StaDiagSnapshot {
         uint64_t tx_completed_ok;
         uint64_t tx_completed_fail;
@@ -327,6 +326,21 @@ public:
         uint32_t key_timeout;
         uint32_t m4_acked_count;
         uint32_t rekey_count;
+        // The station's TID queues (iwx_tid_live_queue), the queues held until the device stops, and what repeated
+        // firmware faults turned off (ItlFwDegrade.hpp). Times are ms since boot (0 = none).
+        uint16_t sta_tid_live_mask;
+        uint16_t sta_tid_queued[8];
+        uint32_t txq_held_now;
+        uint32_t txq_quarantine_total;
+        uint64_t txq_held_since_ms;
+        uint32_t tx_agg_reuses;
+        uint32_t tx_agg_pause_refusals;
+        uint64_t tx_agg_resume_ms;
+        uint32_t fw_fault_restarts;   // faults counted (once per restart), and those after a send-agreement start
+        uint32_t fw_txagg_faults;
+        uint32_t fw_halts;
+        uint8_t tx_agg_off;
+        uint8_t fw_restart_halted;
     };
     void    getStaDiagSnapshot(StaDiagSnapshot &out) const;
     void    iwx_post_alive(struct iwx_softc *);
@@ -372,7 +386,6 @@ public:
             uint8_t);
     static void    iwx_ampdu_tx_stop(struct ieee80211com *, struct ieee80211_node *,
             uint8_t);
-    static void    iwx_ba_lock_retry_timeout(void *);
     static void    iwx_ba_task(void *);
 
     int    iwx_set_mac_addr_from_csr(struct iwx_softc *, struct iwx_nvm_data *);

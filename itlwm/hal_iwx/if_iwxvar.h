@@ -612,11 +612,7 @@ struct iwx_rxq_dup_data {
 
 struct iwx_ba_task_data {
     uint32_t        start_tidmask;
-    uint32_t        stop_tidmask;
-    uint16_t        stop_qid[IWX_MAX_TID_COUNT];
-    uint64_t        stop_epoch[IWX_MAX_TID_COUNT];   /* the stop_qid allocation (sc_tvqm_q_epoch), 0 = none */
-    uint8_t         lock_retries;
-    CTimeout        *lock_retry_to;
+    uint32_t        stop_tidmask;   /* receive side only: a send agreement's end needs no task (iwx_ampdu_tx_stop) */
 };
 
 struct iwx_setkey_item {
@@ -677,8 +673,7 @@ struct iwx_softc {
     uint32_t           port_auth_assoc_gen;
     uint32_t           port_auth_m4_gen;
     TAILQ_HEAD(, iwx_setkey_item) sc_setkey_q;
-    uint16_t           sc_tid_disable_tx;
-    uint16_t           sc_tid_disable_tx_desired;
+    uint16_t           sc_tid_disable_tx;   /* as the station was added; never modified (iwx_ba_task) */
     uint8_t            sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES];
     int8_t             sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES];
     int                sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES];

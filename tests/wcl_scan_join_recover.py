@@ -399,6 +399,7 @@ struct iwx_softc {
     uint8_t sc_scan_aborting = 0;
 #endif
 };
+static uint64_t itlTxqQuarantineSinceUS;   // ItlIwx.cpp: the oldest held queue's quarantine time
 
 struct WorkLoop { bool inGate() { return true; } };
 struct CommandGate {

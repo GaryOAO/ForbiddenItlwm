@@ -50,7 +50,6 @@ extracted = "\n\n".join([
     extract_fn(iwx_src, "int ItlIwx::\niwx_enable_mgmt_queue("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_tvqm_alloc_txq("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_tvqm_enable_txq("),
-    extract_fn(iwx_src, "void ItlIwx::\niwx_tvqm_disable_txq("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_run("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_deauth("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_try_promote_port_on_run("),
@@ -61,12 +60,24 @@ extracted = "\n\n".join([
     extract_fn(iwx_src, "int ItlIwx::\niwx_send_cmd("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_intr_msix("),
 ])
+# What repeated faults turn off (ItlFwDegrade.hpp), as iwx_init_task and the restart sites use it, the TID queue
+# lookup iwx_tx uses, and the quarantine note iwx_tvqm_enable_txq uses: production code.
+degrade_fns = "\n\n".join([
+    extract_fn(iwx_src, "static inline void itlTxqQuarantined(struct iwx_softc *sc)"),
+    extract_fn(iwx_src, "static inline void itlFwNoteRestart(unsigned site)"),
+    extract_fn(iwx_src, "static bool itlFwTakeFault()"),
+    extract_fn(iwx_src, "static int iwx_tid_live_queue(const struct iwx_softc *sc, int tid)\n{"),
+])
+enable_fn = extract_fn(iwx_src, "IOReturn ItlIwx::enable(IONetworkInterface *netif)")
+# Wi-Fi turned on clears the halt before the interface comes up (the restarts' halt waits for it).
+assert enable_fn.index("itlFwDegrade.onInterfaceUp();") < enable_fn.index("ifp->if_flags |= IFF_UP;")
 
 program = r"""
 #define AIRPORT_VTD 1
 #define AIRPORT_WCL 1
 #define IWX_TEST_M4_PORT_SYNC 1
 #define IWX_SCD_QUEUE_CONFIG_CMD 0x17
+#include <ItlFwDegrade.hpp>
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
@@ -75,6 +86,7 @@ program = r"""
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -538,7 +550,6 @@ static uint32_t IWX_READ(iwx_softc *, uint32_t r) {
 }
 static void IWX_WRITE(iwx_softc *, uint32_t, uint32_t) {}
 static void task_add(taskq *, task *t) { g_events.push_back(std::string("task_add:") + t->name); }
-static void itlFwNoteRestart(unsigned s) { g_events.push_back("fw_restart:" + std::to_string(s)); }
 static void itlFwDiagPublish() { g_events.push_back("fw_diag_publish"); }
 static void rfkillPollArm(iwx_softc *) {}
 static void ieee80211_set_link_state(ieee80211com *, int) { g_events.push_back("link_up"); }
@@ -602,7 +613,14 @@ static constexpr unsigned kItlFwCmdHist = 16;
 static uint32_t itlFwCmdHistCode[kItlFwCmdHist], itlFwCmdHistNext = 0, itlFwCmdTimeouts = 0, itlFwLastTimeoutCmd = 0;
 static uint64_t itlFwCmdHistUS[kItlFwCmdHist], itlFwLastTimeoutUS = 0;
 static uint16_t itlFwCmdHistLen[kItlFwCmdHist];
-static uint64_t awdlUptimeUS() { return 1000; }
+static uint64_t g_uptime_us = 1000;
+static uint64_t awdlUptimeUS() { return g_uptime_us; }
+static uint32_t itlFwFaultRestarts, itlFwRestartSites[16], itlFwLastRestartSite;
+static uint64_t itlFwLastRestartUS;
+static ItlAWDL::FwDegradePolicy itlFwDegrade;
+static uint64_t itlTxAggLastStartUS, itlTxqQuarantineSinceUS;
+static void (*g_on_stop)() = nullptr;   // runs inside iwx_stop (the teardown of a faulted firmware)
+static int g_driver_stopped = 0;
 
 namespace ItlAWDL {
 enum class ParseResult { Valid, Invalid };
@@ -765,7 +783,12 @@ public:
     int iwx_scan_abort(iwx_softc *) { return 0; }
     int awdlSchedSpCancel(iwx_softc *) { return 0; }
     void awdlCoexScheduleStart(iwx_softc *) { g_events.push_back("awdl_start"); ++awdl_starts; }
-    void iwx_stop(_ifnet *ifp) { ++stop_calls; ifp->if_flags &= ~IFF_RUNNING; com.sc_flags &= ~(IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR); }
+    void iwx_stop(_ifnet *ifp) {
+        ++stop_calls;
+        if (g_on_stop) g_on_stop();
+        ifp->if_flags &= ~IFF_RUNNING;
+        com.sc_flags &= ~(IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR);
+    }
     int iwx_init(_ifnet *ifp) { ++init_calls; ifp->if_flags |= IFF_RUNNING; return 0; }
     void iwx_notif_intr(iwx_softc *) {}
     void iwx_nic_error(iwx_softc *) {}
@@ -813,7 +836,6 @@ public:
     int iwx_enable_mgmt_queue(iwx_softc *);
     int iwx_tvqm_alloc_txq(iwx_softc *, int, int);
     int iwx_tvqm_enable_txq(iwx_softc *, int, int, uint32_t, int = IWX_STATION_ID, const CoexBaQueueOwner * = nullptr);
-    void iwx_tvqm_disable_txq(iwx_softc *, int, int, int, uint64_t);
     int iwx_run(iwx_softc *);
     int iwx_deauth(iwx_softc *);
     void iwx_try_promote_port_on_run(iwx_softc *);
@@ -831,7 +853,7 @@ static void test_if_start(_ifnet *) { ++g_if_start_calls; }
 
 int main() {
     // 1. Bug A1 + A2: API 77 ADD_STA v12 releases pre-allocated txq[2] so fwqid=2 succeeds cleanly
-    //    with 0 deferRecycling(), and iwx_tvqm_disable_txq brackets TXPATH_FLUSH with drain(1)/drain(0).
+    //    with 0 deferRecycling().
     {
         ItlIwx drv;
         DmaTag dma;
@@ -863,18 +885,11 @@ int main() {
         assert(sc->sc_tid_data[0].qid == 2 && sc->sc_tvqm_q_state[2] == IWX_TXQ_ACTIVE);
         assert(dma.deferCount == 0);
 
-        // iwx_tvqm_disable_txq() brackets TXPATH_FLUSH with drain:1 -> flush -> drain:0 -> scd_v3_remove
-        g_events.clear();
-        drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, sc->sc_tvqm_q_epoch[2]);
-        assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_FREE && sc->txq[2].qid == IWX_INVALID_QUEUE);
-        auto pos = [&](const std::string &e) {
-            auto it = std::find(g_events.begin(), g_events.end(), e);
-            assert(it != g_events.end());
-            return it - g_events.begin();
-        };
-        assert(pos("drain:1") < pos("flush:0:0x0001"));
-        assert(pos("flush:0:0x0001") < pos("drain:0"));
-        assert(pos("drain:0") < pos("scd_v3_remove:tid=0"));
+        // The TID's queue lives as long as the station (no per-TID close any more): the station's removal frees it.
+        drv.iwx_free_tx_ring(sc, &sc->txq[2]);
+        sc->sc_tvqm_q_state[2] = IWX_TXQ_FREE;
+        sc->sc_tid_data[0].qid = IWX_INVALID_QUEUE;
+        assert(sc->txq[2].qid == IWX_INVALID_QUEUE);
 
         // Fallback to legacy ADD_STA < 12 re-allocates txq[2] if previously freed
         g_add_sta_ver = 11;
@@ -941,6 +956,62 @@ int main() {
         assert(drv.stop_calls == 1 && drv.init_calls == 1);
         assert((sc->sc_flags & IWX_FLAG_FW_ERR) == 0);
         drv.iwx_free_tx_ring(sc, &sc->txq[0]);
+    }
+
+    // 2b. Repeated faults (ItlFwDegrade.hpp; the production restart-site note and iwx_init_task's count): a restart
+    //     counts its fault once, however many sites saw it, and what the faulted firmware's teardown sees is the same
+    //     fault; a planned restart counts nothing. The 10th fault within 10 minutes halts: that restart stops the
+    //     card and leaves it stopped with the interface down (DRIVER_STOPPED), and later restarts don't start it,
+    //     until Wi-Fi is turned on again.
+    {
+        std::unique_ptr<ItlIwx> holder(new ItlIwx());          // on the heap: main's frame is near the stack limit
+        ItlIwx &drv = *holder;
+        iwx_softc *sc = &drv.com;
+        _ifnet *ifp = &sc->sc_ic.ic_if;
+        ifp->if_softc = sc;
+        itlFwDegrade = ItlAWDL::FwDegradePolicy{};
+        itlFwFaultRestarts = 0;
+        g_driver_stopped = 0;
+        sc->sc_ic.ic_event_handler = [](ieee80211com *, int ev, void *) {
+            if (ev == IEEE80211_EVT_DRIVER_STOPPED) ++g_driver_stopped;
+        };
+        g_on_stop = [] { itlFwNoteRestart(4); };               // the teardown times out a command
+        for (unsigned i = 0; i < 9; ++i) {
+            ifp->if_flags = IFF_UP | IFF_RUNNING;
+            g_uptime_us = 1000000 + uint64_t(i) * 10000000;
+            itlFwNoteRestart(9);                               // the assert
+            itlFwNoteRestart(4);                               // the command it timed out
+            itlFwNoteRestart(1);                               // the queue it stalled
+            drv.stop_calls = drv.init_calls = 0;
+            ItlIwx::iwx_init_task(sc);
+            assert(drv.stop_calls == 1 && drv.init_calls == 1 && (ifp->if_flags & IFF_UP));
+            assert(itlFwDegrade.faults == i + 1 && !itlFwDegrade.halted && itlFwDegrade.pendingUS == 0);
+        }
+        assert(itlFwFaultRestarts == 9 * 4);                   // every site's note, for the diagnostics
+        g_on_stop = nullptr;
+        ifp->if_flags = IFF_UP | IFF_RUNNING;
+        itlFwNoteRestart(12);                                  // the interface coming up: no fault
+        ItlIwx::iwx_init_task(sc);
+        assert(itlFwDegrade.faults == 9 && !itlFwDegrade.halted);
+        ifp->if_flags = IFF_UP | IFF_RUNNING;
+        g_uptime_us = 100000000;
+        itlFwNoteRestart(7);
+        drv.stop_calls = drv.init_calls = 0;
+        ItlIwx::iwx_init_task(sc);
+        assert(itlFwDegrade.faults == 10 && itlFwDegrade.halted && itlFwDegrade.halts == 1);
+        assert(drv.stop_calls == 1 && drv.init_calls == 0);
+        assert(!(ifp->if_flags & (IFF_UP | IFF_RUNNING)) && g_driver_stopped == 1 && !sc->sc_ic.ic_wcl_mac_reconfig);
+        itlFwNoteRestart(1);
+        ItlIwx::iwx_init_task(sc);
+        assert(drv.init_calls == 0 && g_driver_stopped == 1);
+        // Wi-Fi turned on (ItlIwx::enable: the halt cleared before IFF_UP): the next restart starts the card.
+        itlFwDegrade.onInterfaceUp();
+        ifp->if_flags |= IFF_UP;
+        ItlIwx::iwx_init_task(sc);
+        assert(drv.init_calls == 1 && (ifp->if_flags & IFF_RUNNING) && !itlFwDegrade.halted);
+        sc->sc_ic.ic_event_handler = nullptr;
+        itlFwDegrade = ItlAWDL::FwDegradePolicy{};
+        g_uptime_us = 1000;
     }
 
     // 3. Bug C1/C2/C3: iwx_run() runs add_sta before mac_ctxt, keeps RSN session protection until
@@ -1048,45 +1119,6 @@ int main() {
         drv.iwx_free_tx_ring(sc, &sc->txq[1]);
     }
 
-    // 7. codex review P0-1: a disable from an earlier generation (a task that slept through a restart) touches
-    //    nothing; a disable for a queue number that is another TID's, or that the station doesn't own, touches
-    //    nothing either. Only a mapping still naming the queue is cleared.
-    {
-        ItlIwx *drvp = new ItlIwx();   // the driver object is too large for main's frame many times over
-        ItlIwx &drv = *drvp;
-        DmaTag dma;
-        iwx_softc *sc = &drv.com;
-        sc->sc_dmat = &dma;
-        iwx_node bss{};
-        sc->sc_ic.ic_bss = &bss.in_ni;
-        sc->sc_flags = IWX_FLAG_STA_ACTIVE;
-        g_add_sta_ver = 12; g_scd_ver = 3; g_assign_qid = 2; g_fail_remove = false;
-        sc->first_data_qid = 1;
-        int q = drv.iwx_tvqm_alloc_txq(sc, 0, 0);
-        assert(q == 2 && sc->sc_tid_data[0].qid == 2 && sc->sc_tvqm_q_state[2] == IWX_TXQ_ACTIVE);
-        const uint64_t e2 = sc->sc_tvqm_q_epoch[2];
-        assert(e2 != 0);
-        g_events.clear();
-        drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation - 1, e2);     // stale generation
-        assert(sc->sc_tid_data[0].qid == 2 && sc->sc_tvqm_q_state[2] == IWX_TXQ_ACTIVE && g_events.empty());
-        drv.iwx_tvqm_disable_txq(sc, 3, 2, sc->sc_generation, e2);         // queue 2 is TID 0's, not TID 3's
-        assert(sc->sc_tid_data[0].qid == 2 && sc->sc_tvqm_q_state[2] == IWX_TXQ_ACTIVE && g_events.empty());
-        drv.iwx_tvqm_disable_txq(sc, 0, 5, sc->sc_generation, e2);         // never the station's (FREE)
-        assert(sc->sc_tid_data[0].qid == 2 && g_events.empty());
-        drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, e2 + 1);     // another allocation's number
-        assert(sc->sc_tid_data[0].qid == 2 && sc->sc_tvqm_q_state[2] == IWX_TXQ_ACTIVE && g_events.empty());
-        drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, 0);          // no allocation at all
-        assert(sc->sc_tid_data[0].qid == 2 && sc->sc_tvqm_q_state[2] == IWX_TXQ_ACTIVE && g_events.empty());
-        // A restart while the disable's remove waits: the new generation's state is left as it is.
-        g_during_remove = [](iwx_softc *s) { ++s->sc_generation; };
-        drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, e2);
-        g_during_remove = nullptr;
-        assert(sc->sc_tid_data[0].qid == IWX_INVALID_QUEUE);              // cleared before the wait, as its own
-        assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_DISABLING);              // not freed or quarantined by the old call
-        drv.iwx_free_tx_ring(sc, &sc->txq[2]);
-        delete drvp;
-    }
-
     // 8. codex review P0-4: a rollback whose remove fails after the device was stopped (dmaEpoch moved) writes no
     //    queue table of the next generation and leaves recycling alone; one that fails while a stop is only starting
     //    (generation moved, device not yet stopped) defers recycling but still records nothing.
@@ -1121,148 +1153,6 @@ int main() {
         }
     }
 
-    // 9. codex review (8600814) P0-1/P0-2/P1-3: the close's ownership after every wait, its entry states, and a QID
-    //    given again to the same TID in the same generation (ABA).
-    {
-        ItlIwx *drvp = new ItlIwx();
-        ItlIwx &drv = *drvp;
-        DmaTag dma;
-        iwx_softc *sc = &drv.com;
-        sc->sc_dmat = &dma;
-        static iwx_node bss{};
-        sc->sc_ic.ic_bss = &bss.in_ni;
-        sc->sc_flags = IWX_FLAG_STA_ACTIVE;
-        g_add_sta_ver = 12; g_scd_ver = 3; g_assign_qid = 2; g_fail_remove = false;
-        sc->first_data_qid = 1;
-        auto count = [](const std::string &e) { return std::count(g_events.begin(), g_events.end(), e); };
-        auto alloc = [&]() {
-            const int q = drv.iwx_tvqm_alloc_txq(sc, 0, 0);
-            assert(q == 2 && sc->sc_tvqm_q_state[2] == IWX_TXQ_ACTIVE && sc->sc_tvqm_q_epoch[2] != 0);
-            return sc->sc_tvqm_q_epoch[2];
-        };
-        // (a) The queue changes hands while the drain waits (closed and given again to TID 0): no flush, no remove
-        //     for the old allocation; the same station is still undrained; the new allocation is left ACTIVE.
-        {
-            const uint64_t old = alloc();
-            static uint64_t g_new;
-            g_during_drain = [](iwx_softc *s) {
-                g_during_drain = nullptr;
-                s->sc_tvqm_q_state[2] = IWX_TXQ_ACTIVE;
-                s->sc_tvqm_q_tid[2] = 0;
-                s->sc_tvqm_q_epoch[2] = g_new = ++s->sc_tvqm_alloc_seq;
-                s->sc_tid_data[0].qid = 2;
-            };
-            g_events.clear();
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, old);
-            assert(count("drain:1") == 1 && count("drain:0") == 1);
-            assert(count("flush:0:0x0001") == 0 && count("scd_v3_remove:tid=0") == 0);
-            assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_ACTIVE && sc->sc_tvqm_q_epoch[2] == g_new);
-            assert(sc->sc_tid_data[0].qid == 2 && sc->txq[2].qid == 2);
-            // ... and a TID change during the drain is the same
-            g_during_drain = [](iwx_softc *s) { g_during_drain = nullptr; s->sc_tvqm_q_tid[2] = 3; };
-            g_events.clear();
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, g_new);
-            assert(count("flush:0:0x0001") == 0 && count("drain:0") == 1 && count("scd_v3_remove:tid=0") == 0);
-            assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_FLUSHING && sc->sc_tvqm_q_tid[2] == 3);   // as found
-            sc->sc_tvqm_q_tid[2] = 0;
-            sc->sc_tvqm_q_state[2] = IWX_TXQ_ACTIVE;
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, g_new);
-            assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_FREE && sc->sc_tvqm_q_epoch[2] == 0);
-        }
-        // (b) Entry states: QUARANTINED, FLUSHING, DISABLING, RELEASED start nothing and stay as they are; only
-        //     ACTIVE and STOP_PENDING close.
-        for (uint8_t st : {uint8_t(IWX_TXQ_QUARANTINED), uint8_t(IWX_TXQ_FLUSHING), uint8_t(IWX_TXQ_DISABLING),
-                           uint8_t(IWX_TXQ_RELEASED)}) {
-            const uint64_t e = alloc();
-            sc->sc_tvqm_q_state[2] = st;
-            g_events.clear();
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, e);
-            assert(g_events.empty());
-            assert(sc->sc_tvqm_q_state[2] == st && sc->txq[2].qid == 2 && sc->txq[2].desc != nullptr);
-            assert(sc->sc_tid_data[0].qid == IWX_INVALID_QUEUE);    // the mapping never names a queue being closed
-            sc->sc_tvqm_q_state[2] = IWX_TXQ_ACTIVE;
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, e);
-            assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_FREE);
-        }
-        {
-            const uint64_t e = alloc();
-            sc->sc_tvqm_q_state[2] = IWX_TXQ_STOP_PENDING;
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, e);
-            assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_FREE && sc->txq[2].qid == IWX_INVALID_QUEUE);
-        }
-        // (c) ABA: a finished close's number, called again after the QID went to TID 0 again, closes nothing.
-        {
-            const uint64_t first = alloc();
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, first);
-            assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_FREE);
-            const uint64_t second = alloc();
-            assert(second != first);
-            g_events.clear();
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, first);
-            assert(g_events.empty() && sc->sc_tvqm_q_state[2] == IWX_TXQ_ACTIVE && sc->sc_tid_data[0].qid == 2);
-            //     ... and the same while the remove waits: freed and given again, the old close leaves it.
-            static uint64_t g_third;
-            g_during_remove = [](iwx_softc *s) {
-                g_during_remove = nullptr;
-                s->sc_tvqm_q_state[2] = IWX_TXQ_ACTIVE;
-                s->sc_tvqm_q_epoch[2] = g_third = ++s->sc_tvqm_alloc_seq;
-            };
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, second);
-            assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_ACTIVE && sc->sc_tvqm_q_epoch[2] == g_third);
-            assert(sc->txq[2].qid == 2 && sc->txq[2].desc != nullptr);   // not freed under the new owner
-            sc->sc_tid_data[0].qid = 2;
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, g_third);
-            assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_FREE);
-        }
-        // (d) The station is removed and added again while the flush waits: no undrain or remove goes to the new
-        //     station, and the queue (still the close's) is quarantined, not freed.
-        {
-            const uint64_t e = alloc();
-            g_during_flush = [](iwx_softc *s) { g_during_flush = nullptr; s->sc_sta_epoch += 2; };
-            g_events.clear();
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, e);
-            assert(count("drain:1") == 1 && count("flush:0:0x0001") == 1);
-            assert(count("drain:0") == 0 && count("scd_v3_remove:tid=0") == 0);
-            assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_QUARANTINED && sc->txq[2].desc != nullptr);
-            drv.iwx_free_tx_ring(sc, &sc->txq[2]);
-            sc->sc_tvqm_q_state[2] = IWX_TXQ_FREE;
-            sc->sc_tvqm_q_epoch[2] = 0;
-        }
-        // (e) Undrain refused twice on the same station: the firmware is restarted (site 14), the queue
-        //     quarantined. Once is retried and the close completes.
-        {
-            uint64_t e = alloc();
-            g_undrain_fail = 1;
-            g_events.clear();
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, e);
-            assert(count("drain:0") == 2 && count("fw_restart:14") == 0 && sc->sc_tvqm_q_state[2] == IWX_TXQ_FREE);
-            e = alloc();
-            g_undrain_fail = 2;
-            g_events.clear();
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, e);
-            assert(count("drain:0") == 2 && count("fw_restart:14") == 1 && count("task_add:init") == 1);
-            assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_QUARANTINED && count("scd_v3_remove:tid=0") == 0);
-            drv.iwx_free_tx_ring(sc, &sc->txq[2]);
-            sc->sc_tvqm_q_state[2] = IWX_TXQ_FREE;
-            sc->sc_tvqm_q_epoch[2] = 0;
-        }
-        // (f) The station changes while the SCD remove waits: the firmware's confirmation is about the queue, so
-        //     the ring is freed; a refused remove (no confirmation) quarantines it.
-        {
-            const uint64_t e = alloc();
-            g_during_remove = [](iwx_softc *s) { g_during_remove = nullptr; s->sc_sta_epoch += 2; };
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, e);
-            assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_FREE && sc->txq[2].qid == IWX_INVALID_QUEUE);
-            const uint64_t e2 = alloc();
-            g_fail_remove = true;
-            drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation, e2);
-            g_fail_remove = false;
-            assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_QUARANTINED && sc->txq[2].desc != nullptr);
-            drv.iwx_free_tx_ring(sc, &sc->txq[2]);
-        }
-        delete drvp;
-    }
-
     std::puts("API 77 TVQM lifecycle, FW_ERR fast-abort, and 4-way handshake M2/SP/G2: passed");
     return 0;
 }
@@ -1270,7 +1160,7 @@ int main() {
 
 extracted = extracted.replace("int ItlIwx::\niwx_send_cmd(", "int ItlIwx::\niwx_send_cmd_real(", 1)
 extracted = extracted.replace("that->iwx_send_cmd(", "that->iwx_send_cmd_real(", 1)
-program = program.replace("// EXTRACTED_FNS", extracted)
+program = program.replace("// EXTRACTED_FNS", degrade_fns + "\n\n" + extracted)
 
 with tempfile.TemporaryDirectory(prefix="iwx-api77-tvqm-") as tmp:
     cpp = Path(tmp) / "test.cpp"
@@ -1278,7 +1168,7 @@ with tempfile.TemporaryDirectory(prefix="iwx-api77-tvqm-") as tmp:
     cpp.write_text(program)
     subprocess.run(
         ["xcrun", "clang++", "-std=c++14", "-fsanitize=address,undefined",
-         "-fno-sanitize-recover=all", str(cpp), "-o", str(exe)],
+         "-fno-sanitize-recover=all", "-I" + str(ROOT / "include"), str(cpp), "-o", str(exe)],
         check=True,
     )
     subprocess.run([str(exe)], check=True)

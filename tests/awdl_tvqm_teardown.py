@@ -207,6 +207,14 @@ struct iwx_softc {
     uint64_t sc_tvqm_q_epoch[8] = {}; uint64_t sc_tvqm_alloc_seq = 0; uint32_t sc_sta_epoch = 0; int sc_awdl_rx_baid_gen = -1; uint8_t sc_awdl_rx_baid[16][8] = {};
     TidData sc_tid_data[8];
 };
+// ItlIwx.cpp's quarantine count and age (published with the station's queues).
+static uint64_t itlTxqQuarantineSinceUS;
+static void itlTxqQuarantined(struct iwx_softc *sc)
+{
+    sc->sc_diag.txq_quarantine++;
+    if (!itlTxqQuarantineSinceUS)
+        itlTxqQuarantineSinceUS = 1;
+}
 
 struct CoexBaQueueOwner { int generation, listener, peer, slot; };
 namespace ItlAWDL {

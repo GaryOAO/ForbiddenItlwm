@@ -139,6 +139,7 @@ iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "void ItlIwx::\niwx_txd_done("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_ampdu_txq_advance("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_rx_tx_cmd("),
+    extract_fn(iwx_src, "static int iwx_tid_live_queue(const struct iwx_softc *sc, int tid)\n{"),
     extract_fn(iwx_src, "int ItlIwx::\niwx_tx("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_reset_tx_ring("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_newstate(") if "void ItlIwx::\niwx_newstate(" in iwx_src else extract_fn(iwx_src, "int ItlIwx::\niwx_newstate("),
@@ -1049,6 +1050,8 @@ static const int iwx_mcs2ridx[] = {
 };
 struct iwx_phy_ctxt { struct ieee80211_channel *channel = nullptr; };
 
+enum iwx_txq_owner_state { IWX_TXQ_FREE = 0, IWX_TXQ_ACTIVE, IWX_TXQ_STOP_PENDING, IWX_TXQ_FLUSHING,
+                           IWX_TXQ_DISABLING, IWX_TXQ_RELEASED, IWX_TXQ_QUARANTINED };
 struct iwx_softc {
     struct ieee80211com sc_ic;
     int (*sc_newstate)(struct ieee80211com *, enum ieee80211_state, int) = nullptr;
@@ -1067,6 +1070,10 @@ struct iwx_softc {
     uint32_t port_auth_m4_gen = 0;
     TAILQ_HEAD(, iwx_setkey_item) sc_setkey_q;
     struct { uint16_t qid = IWX_INVALID_QUEUE; } sc_tid_data[17];
+    uint8_t sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES] = {};   // iwx_tid_live_queue (iwx_tx's TID queue choice)
+    int8_t sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES] = {};
+    int sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES] = {};
+    uint64_t sc_tvqm_q_epoch[IWX_MAX_TVQM_QUEUES] = {};
     uint32_t sc_assoc_gen = 0;
     uint32_t sc_fw_key_table = 0;
     int8_t sc_gtk_key_offsets[IEEE80211_WEP_NKID + 1] = {-1, -1, -1, -1, -1};

@@ -41,6 +41,7 @@ bodies = "\n".join([
     static("static bool awdlBaPeerAway(const ItlAWDL::PeerSlot &p, uint64_t now)"),
     static("static uint32_t &awdlBaAsks(ItlAWDL::PeerSlot &p)"),
     method("bool ItlIwx::\nawdlBaAskPass("),
+    static("static bool iwx_fw_takes_legacy_tid_modify("),
     method("bool ItlIwx::\nawdlCoexBaTxPeer("),
     static("static inline bool awdlCoexLlwTrafficActive(uint64_t nowUS)"),
     static("static bool awdlPeerGateClosed(ItlAWDL::PeerSlot &p, uint64_t now)"),
@@ -486,6 +487,55 @@ int main() {
     b.txState = kCoexBaTxEnabling;                                         // what its answer does (iwx_rx_frame)
     (void)txPass();
     assert(b.txState == kCoexBaTxAgreed && count(0x18, 5, 0x2) == 1 && count(0x18, 3, 0x2) == 0);
+    ++cases;
+    // Firmware with BAID_ML_SUPPORT (API 77) asserts on ADD_STA's TID_DISABLE_TX, the agreement's last step (the
+    // 2026-12-15 boot loop): a further slot's send agreement isn't started there (no queue, no rate control, no
+    // ADDBA to the peer, no retry), and one found at that step fails without the command.
+    reset();
+    setbit(hardware.sc_enabled_capa, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT);
+    nextQueue = 5;
+    rateInits = 0;
+    assert(deliver(request(10, 0, 1)) && deliver(request(11, 0, 2)));
+    settle();
+    {
+        ItlAWDL::PeerSlot &e = awdlPeers[1];
+        assert(e.added && e.station == 5 && e.txState == kCoexBaTxOff);
+        e.txBulk.bulk = true;
+        e.accepted = true;
+        sent.clear();
+        (void)driver.awdlCoexBaTxPeer(&hardware, e, hardware.sc_generation, awdlCoexToken, clockUS);
+        assert(e.txState == kCoexBaTxFailed && e.txQueue < 0 && e.txFailedUS == 0 && !e.queueAllocPending);
+        assert(rateInits == 0 && sent.empty());
+        (void)driver.awdlCoexBaTxPeer(&hardware, e, hardware.sc_generation, awdlCoexToken, clockUS + 31000000ULL);
+        assert(e.txState == kCoexBaTxFailed && sent.empty() && rateInits == 0);
+        e.txState = kCoexBaTxEnabling;
+        e.txQueue = 6;
+        (void)driver.awdlCoexBaTxPeer(&hardware, e, hardware.sc_generation, awdlCoexToken, clockUS + 32000000ULL);
+        assert(e.txState == kCoexBaTxFailed);
+        for (const auto &c : commands)
+            assert(!(c.id == 0x18 && (c.mask & 0x2)));
+    }
+    ++cases;
+    // ... and the same on firmware with SCD_QUEUE_CONFIG_CMD (v3) but no BAID_ML_SUPPORT: queue management by that
+    // command is the newer firmware's too, so the legacy TID modify isn't sent there either.
+    reset();
+    driver.g_scd_ver = 3;
+    nextQueue = 5;
+    rateInits = 0;
+    assert(deliver(request(10, 0, 1)) && deliver(request(11, 0, 2)));
+    settle();
+    {
+        ItlAWDL::PeerSlot &e = awdlPeers[1];
+        assert(e.added && e.station == 5 && e.txState == kCoexBaTxOff);
+        e.txBulk.bulk = true;
+        e.accepted = true;
+        sent.clear();
+        (void)driver.awdlCoexBaTxPeer(&hardware, e, hardware.sc_generation, awdlCoexToken, clockUS);
+        assert(e.txState == kCoexBaTxFailed && e.txQueue < 0 && rateInits == 0 && sent.empty());
+        for (const auto &c : commands)
+            assert(!(c.id == 0x18 && (c.mask & 0x2)));
+    }
+    driver.g_scd_ver = IWX_FW_CMD_VER_UNKNOWN;
     ++cases;
     // Slot 0's start rule for a further slot too: a peer that acknowledged our answer gets a send agreement
     // without waiting for a bulk send.

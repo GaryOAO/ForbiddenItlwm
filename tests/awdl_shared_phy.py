@@ -420,6 +420,7 @@ struct iwx_softc {
     bool sc_bt_coex_active = false;
     uint32_t sc_bt_coex_profile_mask = 0;
 };
+static uint64_t itlTxqQuarantineSinceUS;   // ItlIwx.cpp: the oldest held queue's quarantine time
 
 struct iwx_binding_cmd { uint32_t id_and_color, action, phy, macs[IWX_MAX_MACS_IN_BINDING], lmac_id; };
 struct iwx_mac_ctx_cmd { uint32_t id_and_color, action, mac_type, tsf_id; uint8_t node_addr[6], bssid_addr[6]; uint32_t cck_rates, ofdm_rates, filter_flags; };

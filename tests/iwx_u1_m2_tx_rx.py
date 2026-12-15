@@ -30,6 +30,7 @@ extracted = "\n\n".join([
     extract_fn(iwx_src, "uint32_t ItlIwx::\niwx_fw_rateidx_ofdm("),
     extract_fn(iwx_src, "uint32_t ItlIwx::\niwx_fw_rateidx_cck("),
     extract_fn(iwx_src, "const struct iwx_rate *ItlIwx::\niwx_tx_fill_cmd("),
+    extract_fn(iwx_src, "static int iwx_tid_live_queue(const struct iwx_softc *sc, int tid)\n{"),
     extract_fn(iwx_src, "int ItlIwx::\niwx_tx("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_rx_tx_cmd("),
     extract_fn(iwx_src, "static bool\niwx_txq_reclaim_ok("),
@@ -485,6 +486,8 @@ struct iwx_scd_queue_cfg_cmd {
 };
 struct iwx_host_cmd { uint32_t id = 0; uint16_t len[1] = {}; const void *data[1] = {}; int flags = 0; size_t resp_pkt_len = 0; iwx_rx_packet *resp_pkt = nullptr; };
 
+enum iwx_txq_owner_state { IWX_TXQ_FREE = 0, IWX_TXQ_ACTIVE, IWX_TXQ_STOP_PENDING, IWX_TXQ_FLUSHING,
+                           IWX_TXQ_DISABLING, IWX_TXQ_RELEASED, IWX_TXQ_QUARANTINED };
 struct iwx_phy_ctxt { ieee80211_channel *channel = nullptr; };
 struct iwx_softc {
     ieee80211com sc_ic;
@@ -498,6 +501,10 @@ struct iwx_softc {
     iwx_phy_ctxt sc_phyctxt[1];
     int sc_tx_timer[IWX_MAX_TVQM_QUEUES] = {};
     struct { uint16_t qid = IWX_INVALID_QUEUE; } sc_tid_data[17];
+    uint8_t sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES] = {};   // iwx_tid_live_queue (iwx_tx's TID queue choice)
+    int8_t sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES] = {};
+    int sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES] = {};
+    uint64_t sc_tvqm_q_epoch[IWX_MAX_TVQM_QUEUES] = {};
     iwx_tx_ring txq[IWX_MAX_TVQM_QUEUES];
     iwx_rx_ring rxq;
     QFullMask qfullmsk;
@@ -736,6 +743,10 @@ int main() {
         q1.qid = 1; q1.ring_count = 8; q1.desc = d1; q1.cmd = c1;
         q5.qid = 5; q5.ring_count = 8; q5.desc = d5; q5.cmd = c5;
         sc->sc_tid_data[0].qid = 5;
+        sc->sc_tvqm_q_state[5] = IWX_TXQ_ACTIVE;   // the station's TID 0 queue (iwx_tid_live_queue)
+        sc->sc_tvqm_q_tid[5] = 0;
+        sc->sc_tvqm_q_gen[5] = sc->sc_generation;
+        sc->sc_tvqm_q_epoch[5] = 1;
         bss.in_ni.ni_tx_ba[0].ba_state = IEEE80211_BA_AGREED;
 
         // IGTK rejection

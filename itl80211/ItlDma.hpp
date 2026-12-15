@@ -39,6 +39,9 @@ public:
     uint32_t highWaterBytes() const;
     uint32_t failureCount() const;
     void snapshotStats(uint32_t &outPoolBytes, uint32_t &outHighWaterBytes, uint32_t &outFailures) const;
+    // In use now (retired pages included), and retired: freed while recycling was deferred, kept until the device
+    // stops (reclaim).
+    void snapshotUsage(uint32_t &outUsedBytes, uint32_t &outRetiredBytes) const;
     void publishTelemetry() const;
     static void publishForOwner(IOService *owner);
 
@@ -70,6 +73,7 @@ private:
     uint32_t usedPages;
     uint32_t highWaterPages;
     uint32_t failures;
+    uint32_t retiredPages;
     bool opened;
     bool recyclingDeferred;
 };

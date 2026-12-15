@@ -50,7 +50,6 @@ iwx_fns = "\n\n".join([
     extract_fn(iwx_src, "int ItlIwx::\niwx_enable_txq("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_tvqm_alloc_txq("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_tvqm_enable_txq("),
-    extract_fn(iwx_src, "void ItlIwx::\niwx_tvqm_disable_txq("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_disable_txq("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_disable_mgmt_queue("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_rm_sta("),
@@ -432,6 +431,14 @@ struct iwx_softc {
     void *sc_cmd_resp_pkt[256] = {};
     size_t sc_cmd_resp_len[256] = {};
 };
+// ItlIwx.cpp's quarantine count and age (published with the station's queues).
+static uint64_t itlTxqQuarantineSinceUS;
+static void itlTxqQuarantined(struct iwx_softc *sc)
+{
+    sc->sc_diag.txq_quarantine++;
+    if (!itlTxqQuarantineSinceUS)
+        itlTxqQuarantineSinceUS = 1;
+}
 
 struct SentCmd { uint32_t id; std::vector<uint8_t> payload; };
 
@@ -555,7 +562,6 @@ struct ItlIwx {
     int iwx_enable_txq(struct iwx_softc *, int, int, int, int);
     int iwx_tvqm_alloc_txq(struct iwx_softc *, int, int);
     int iwx_tvqm_enable_txq(struct iwx_softc *, int, int, uint32_t, int = IWX_STATION_ID, const CoexBaQueueOwner * = nullptr);
-    void iwx_tvqm_disable_txq(struct iwx_softc *, int, int, int, uint64_t);
     int iwx_disable_txq(struct iwx_softc *, int, int, uint8_t);
     int dropall_err = 0, dropall_calls = 0;
     void (*dropall_hook)(struct iwx_softc *) = nullptr;
@@ -622,7 +628,7 @@ static void test_scd_queue_versions() {
     assert(drv.iwx_disable_mgmt_queue(&sc) == EIO);
     assert(drv.reset_calls == before_reset); // never reset on failure
 
-    // 3. TVQM dynamic allocation + disable under v3 (-77)
+    // 3. TVQM dynamic allocation under v3 (-77), and the station removal's remove of that queue
     drv.cmds.clear();
     drv.assign_qid = 7;
     static struct iwx_node bss_625{};  sc.sc_ic.ic_bss = &bss_625.in_ni;   // the station's node
@@ -634,10 +640,10 @@ static void test_scd_queue_versions() {
     assert(tadd->operation == IWX_SCD_QUEUE_ADD && tadd->u.add.sta_mask == (1U << IWX_STATION_ID));
 
     drv.cmds.clear();
-    drv.iwx_tvqm_disable_txq(&sc, 0, 7, sc.sc_generation, sc.sc_tvqm_q_epoch[7]);
-    assert(sc.sc_tvqm_q_state[7] == IWX_TXQ_FREE && sc.sc_tid_data[0].qid == IWX_INVALID_QUEUE);
+    assert(drv.iwx_disable_txq(&sc, IWX_STATION_ID, 7, 0) == 0);
     auto *trm = (const struct iwx_scd_queue_cfg_cmd *)drv.cmds[0].payload.data();
     assert(trm->operation == IWX_SCD_QUEUE_REMOVE && trm->u.remove.sta_mask == (1U << IWX_STATION_ID) && trm->u.remove.tid == 0);
+    drv.iwx_free_tx_ring(&sc, &sc.txq[7]);
 }
 
 static void test_baid_and_sta_rx_agg() {
@@ -780,7 +786,7 @@ static void test_p1_rx_baid_copy_tvqm_rollback_and_rm_sta() {
         assert(drv.cmds.size() == 2 && drv.cmds[1].id == IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_SCD_QUEUE_CONFIG_CMD));
         drv.override_payload_len = false;
 
-        // 3. P2-8: v3 disable accepts 0/4/8B ACKs without false quarantine
+        // 3. P2-8: a v3 REMOVE (iwx_disable_txq, the station removal's per-queue remove) accepts 0/4/8B ACKs
         drv.cmds.clear();
         drv.assign_qid = 8;
         drv.assign_wr = 0;
@@ -791,15 +797,19 @@ static void test_p1_rx_baid_copy_tvqm_rollback_and_rm_sta() {
             assert(drv.iwx_tvqm_alloc_txq(&sc, 4, 0) == 8);
             drv.override_payload_len = true;
             drv.next_payload_len = ack_len;
-            drv.iwx_tvqm_disable_txq(&sc, 4, 8, sc.sc_generation, sc.sc_tvqm_q_epoch[8]);
-            assert(sc.sc_tvqm_q_state[8] == IWX_TXQ_FREE);
+            assert(drv.iwx_disable_txq(&sc, IWX_STATION_ID, 8, 4) == 0);
+            drv.iwx_free_tx_ring(&sc, &sc.txq[8]);   // as iwx_rm_sta does on that answer
+            sc.sc_tvqm_q_state[8] = IWX_TXQ_FREE;
+            sc.sc_tvqm_q_tid[8] = -1;
+            sc.sc_tvqm_q_gen[8] = 0;
+            sc.sc_tvqm_q_epoch[8] = 0;
+            sc.sc_tid_data[4].qid = IWX_INVALID_QUEUE;
         }
-        // Failed v3 REMOVE must quarantine
+        // A failed v3 REMOVE is an error (iwx_rm_sta then quarantines the queue and fails the removal)
         drv.override_payload_len = false;
         assert(drv.iwx_tvqm_alloc_txq(&sc, 4, 0) == 8);
         drv.fail_next_resp = true;
-        drv.iwx_tvqm_disable_txq(&sc, 4, 8, sc.sc_generation, sc.sc_tvqm_q_epoch[8]);
-        assert(sc.sc_tvqm_q_state[8] == IWX_TXQ_QUARANTINED);
+        assert(drv.iwx_disable_txq(&sc, IWX_STATION_ID, 8, 4) != 0);
         drv.iwx_free_tx_ring(&sc, &sc.txq[8]);
     }
 
@@ -962,8 +972,9 @@ static void test_p1_rx_baid_copy_tvqm_rollback_and_rm_sta() {
     }
 
     // iwx_rm_sta's queue loop: a queue freed and given again while its SCD REMOVE waits is not freed under its new
-    // owner; a restart while it waits stops iwx_rm_sta; a queue a concurrent close quarantined meanwhile is freed
-    // on this remove's confirmation.
+    // owner, nor after REMOVE_STA (the firmware never let go of the new allocation: quarantined until the device
+    // stops); a restart while it waits stops iwx_rm_sta; a queue quarantined meanwhile is freed on this remove's
+    // confirmation.
     for (int mode = 0; mode < 3; ++mode) {
         ItlIwx drv;
         struct iwx_softc sc{};
@@ -1000,7 +1011,9 @@ static void test_p1_rx_baid_copy_tvqm_rollback_and_rm_sta() {
         if (mode == 0) {
             assert(err == 0);
             assert(drv.q7_at_sta_remove == 7);                // not freed by the loop under its new owner ...
-            assert(sc.sc_tvqm_q_state[7] == IWX_TXQ_FREE);   // ... only by the sweep after REMOVE_STA
+            assert(sc.sc_tvqm_q_state[7] == IWX_TXQ_QUARANTINED && sc.txq[7].qid == 7);   // ... nor after REMOVE_STA
+            assert(sc.sc_diag.txq_quarantine == 1);
+            drv.iwx_free_tx_ring(&sc, &sc.txq[7]);            // (what iwx_stop does)
         } else if (mode == 2) {
             assert(err == 0 && drv.q7_at_sta_remove == IWX_INVALID_QUEUE);   // freed on the confirmed remove
             assert(sc.sc_tvqm_q_state[7] == IWX_TXQ_FREE && sc.sc_tvqm_q_epoch[7] == 0);

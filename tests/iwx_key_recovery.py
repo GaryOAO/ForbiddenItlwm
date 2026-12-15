@@ -411,6 +411,7 @@ struct iwx_diag_stats {
     uint32_t m4_acked_count = 0;
     uint32_t rekey_count = 0;
     uint16_t sta_tid_ba_mask = 0;
+    uint32_t txq_quarantine = 0;
 };
 
 struct iwx_rx_data { int dummy = 0; };
@@ -484,6 +485,14 @@ struct iwx_softc {
     uint8_t sc_scan_aborting = 0;
 #endif
 };
+// ItlIwx.cpp's quarantine count and age (published with the station's queues).
+static uint64_t itlTxqQuarantineSinceUS;
+static void itlTxqQuarantined(struct iwx_softc *sc)
+{
+    sc->sc_diag.txq_quarantine++;
+    if (!itlTxqQuarantineSinceUS)
+        itlTxqQuarantineSinceUS = 1;
+}
 
 static int g_ieee80211_delete_key_calls = 0;
 static int ieee80211_set_key(struct ieee80211com *, struct ieee80211_node *, struct ieee80211_key *) { return 0; }

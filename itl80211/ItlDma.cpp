@@ -175,27 +175,44 @@ void ItlDmaArena::snapshotStats(uint32_t &outPoolBytes, uint32_t &outHighWaterBy
     IOSimpleLockUnlock(lock);
 }
 
+void ItlDmaArena::snapshotUsage(uint32_t &outUsedBytes, uint32_t &outRetiredBytes) const
+{
+    if (!lock) {
+        outUsedBytes = usedPages * PageSize;
+        outRetiredBytes = retiredPages * PageSize;
+        return;
+    }
+    IOSimpleLockLock(lock);
+    outUsedBytes = usedPages * PageSize;
+    outRetiredBytes = retiredPages * PageSize;
+    IOSimpleLockUnlock(lock);
+}
+
 void ItlDmaArena::publishTelemetry() const
 {
     if (!owner)
         return;
-    uint32_t pool = 0, hw = 0, fail = 0;
+    uint32_t pool = 0, hw = 0, fail = 0, used = 0, retired = 0;
     snapshotStats(pool, hw, fail);
+    snapshotUsage(used, retired);
     owner->setProperty("ItlwmDMAPoolBytes", pool, 32);
     owner->setProperty("ItlwmDMAHighWaterBytes", hw, 32);
     owner->setProperty("ItlwmDMAFailures", fail, 32);
+    owner->setProperty("ItlwmDMAUsedBytes", used, 32);
+    owner->setProperty("ItlwmDMARetiredBytes", retired, 32);
 }
 
 void ItlDmaArena::publishForOwner(IOService *targetOwner)
 {
     if (!targetOwner || !activeDmaArenasLock)
         return;
-    uint32_t pool = 0, hw = 0, fail = 0;
+    uint32_t pool = 0, hw = 0, fail = 0, used = 0, retired = 0;
     bool found = false;
     IOSimpleLockLock(activeDmaArenasLock);
     for (uint32_t i = 0; i < kMaxActiveDmaArenas; i++) {
         if (activeDmaArenas[i].owner == targetOwner && activeDmaArenas[i].arena) {
             activeDmaArenas[i].arena->snapshotStats(pool, hw, fail);
+            activeDmaArenas[i].arena->snapshotUsage(used, retired);
             found = true;
             break;
         }
@@ -205,6 +222,8 @@ void ItlDmaArena::publishForOwner(IOService *targetOwner)
         targetOwner->setProperty("ItlwmDMAPoolBytes", pool, 32);
         targetOwner->setProperty("ItlwmDMAHighWaterBytes", hw, 32);
         targetOwner->setProperty("ItlwmDMAFailures", fail, 32);
+        targetOwner->setProperty("ItlwmDMAUsedBytes", used, 32);
+        targetOwner->setProperty("ItlwmDMARetiredBytes", retired, 32);
     }
 }
 
@@ -270,6 +289,7 @@ void ItlDmaArena::deallocate(ItlDmaBuffer &buffer)
     auto &block = blocks[buffer.block];
     if (recyclingDeferred) {
         block.runs[buffer.page] |= Retired;
+        retiredPages += buffer.pages;
     } else {
         for (uint32_t n = 0; n < buffer.pages; n++)
             block.runs[buffer.page + n] = 0;
@@ -301,6 +321,7 @@ void ItlDmaArena::reclaim()
             for (uint32_t n = 0; n < count; n++)
                 block.runs[p + n] = 0;
             usedPages -= count;
+            retiredPages -= count <= retiredPages ? count : retiredPages;
             p += count - 1;
         }
     }
