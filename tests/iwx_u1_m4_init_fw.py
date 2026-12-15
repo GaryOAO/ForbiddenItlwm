@@ -245,6 +245,8 @@ enum {
     IWX_MAX_QUEUES = 16,
     IWX_FLAG_SHUTDOWN = 0x100,
     IWX_FLAG_HW_ERR = 0x80,
+    IWX_FLAG_FW_ERR = 0x2000,
+    IWX_TXDATA_FLAG_CMD_WAITING = 1 << 1,
     IFF_UP = 0x1,
     IFF_RUNNING = 0x40,
     DVACT_QUIESCE = 1,
@@ -374,7 +376,8 @@ struct iwx_context_info {
 };
 struct iwx_prph_scratch_dummy_anchor {};
 
-struct iwx_tx_ring { int qid = 0; int cur = 0; int queued = 0; struct iwx_dma_info desc_dma; };
+struct iwx_tx_data { int flags = 0; };
+struct iwx_tx_ring { int qid = 0; int cur = 0; int queued = 0; int ring_count = 0; uint8_t *desc = nullptr; struct iwx_tx_data data[4] = {}; struct iwx_dma_info desc_dma; };
 struct iwx_rx_ring { int cur = 0; struct iwx_dma_info free_desc_dma; struct iwx_dma_info used_desc_dma; struct iwx_dma_info stat_dma; };
 
 struct iwx_softc {
@@ -486,6 +489,11 @@ public:
         com.ctxt_info_dma.size = sizeof(ctxt_buf);
     }
 
+    struct Gate {
+        int wakeups = 0;
+        void commandWakeup(void *) { ++wakeups; }
+    } gate;
+    Gate *getMainCommandGate() { return &gate; }
     int iwx_nic_lock(struct iwx_softc *) { if (!g_nic_lock_ok) return 0; ++g_nic_locks; return 1; }
     void iwx_nic_unlock(struct iwx_softc *) { --g_nic_locks; }
     uint32_t iwx_read_prph(struct iwx_softc *, uint32_t r) { return g_prph[r]; }

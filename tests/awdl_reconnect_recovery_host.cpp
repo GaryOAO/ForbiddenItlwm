@@ -26,7 +26,7 @@ static uint8_t etheranyaddr[6] = {};
 
 enum ieee80211_state { IEEE80211_S_INIT, IEEE80211_S_SCAN, IEEE80211_S_AUTH,
     IEEE80211_S_ASSOC, IEEE80211_S_RUN };
-enum { IWX_FLAG_SHUTDOWN = 1, IWX_FLAG_SCANNING = 2, IWX_FLAG_HW_ERR = 4, IWX_FW_CTXT_ACTION_ADD = 1,
+enum { IWX_FLAG_SHUTDOWN = 1, IWX_FLAG_SCANNING = 2, IWX_FLAG_HW_ERR = 4, IWX_FLAG_FW_ERR = 8, IWX_FW_CTXT_ACTION_ADD = 1,
     IWX_FW_CTXT_ACTION_MODIFY, IWX_FW_CTXT_ACTION_REMOVE, IWX_FW_CTXT_INVALID = 255,
     IWX_MAX_MACS_IN_BINDING = 4, IWX_LMAC_24G_INDEX = 0, IWX_LMAC_5G_INDEX = 1,
     IWX_PHY_VHT_CHANNEL_MODE20 = 0, IWX_PHY_VHT_CHANNEL_MODE40 = 1,
@@ -60,8 +60,12 @@ struct ieee80211_channel {};
 struct iwx_phy_ctxt { int id = 0, color = 0; ieee80211_channel *channel = nullptr; };
 struct ieee80211_node { int ni_port_valid = 1; };
 struct iwx_node : ieee80211_node { iwx_phy_ctxt *in_phyctxt = nullptr; int in_id = 0, in_color = 0; };
+struct _ifnet { int if_snd = 0; void (*if_start)(struct _ifnet *) = nullptr; };
+static bool ifq_empty(int *q) { return *q == 0; }
+static bool mq_empty(int *q) { return *q == 0; }
 struct ieee80211com { ieee80211_state ic_state = IEEE80211_S_RUN;
     uint32_t ic_flags = 0;
+    struct _ifnet ic_if; int ic_mgtq = 0;
     ieee80211_node *ic_bss = nullptr; ieee80211_channel ic_channels[256]; };
 struct Ring {};
 struct iwx_softc { ieee80211com sc_ic; int sc_generation = 7, sc_flags = 0, sc_sf_state = IWX_SF_UNINIT;
@@ -256,6 +260,7 @@ public:
         events.push_back("sta-remove"); return setupCase() && suffix("failure") ? EIO : 0;
     }
     void iwx_reset_tx_ring(iwx_softc *, Ring *) { events.push_back("ring-reset"); }
+    void iwx_free_tx_ring(iwx_softc *, Ring *) {}
     int stationStep(const char *name) {
         events.push_back(name);
         const bool selected = transitionCase() && (scenario == std::string("transition-") + name ||

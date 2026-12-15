@@ -71,6 +71,7 @@ enum {
     IWX_FLAG_HW_ERR = 0x80,
     IWX_FLAG_SHUTDOWN = 0x100,
     IWX_FLAG_RFKILL = 0x800,
+    IWX_FLAG_FW_ERR = 0x2000,
     IWX_MCC_SOURCE_GET_CURRENT = 2,
 };
 #define IEEE80211_CHAN_ANYC reinterpret_cast<ieee80211_channel *>(-1)
@@ -107,7 +108,9 @@ static void timeout_add_sec(CTimeout **t, unsigned sec) {
 }
 static void timeout_del(CTimeout **t) { (*t)->pending = false; }
 
-struct _ifnet { void *if_softc = nullptr; unsigned if_flags = IFF_RUNNING; };
+struct _ifnet { void *if_softc = nullptr; unsigned if_flags = IFF_RUNNING; int if_snd = 0; void (*if_start)(struct _ifnet *) = nullptr; };
+static bool ifq_empty(int *q) { return *q == 0; }
+static bool mq_empty(int *q) { return *q == 0; }
 struct ieee80211_channel { uint16_t ic_freq = 5745; uint32_t ic_flags = 0; };
 struct ieee80211_node {
     ieee80211_channel *ni_chan = nullptr;
@@ -117,6 +120,7 @@ struct ieee80211_node {
 struct iwx_node { struct ieee80211_node in_ni; };
 struct ieee80211com {
     struct _ifnet ic_if;
+    int ic_mgtq = 0;
     void *ic_softc = nullptr;
     int ic_opmode = IEEE80211_M_STA;
     enum ieee80211_state ic_state = IEEE80211_S_ASSOC;

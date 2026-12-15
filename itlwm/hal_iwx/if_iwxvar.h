@@ -400,6 +400,7 @@ struct iwx_rx_ring {
 #define IWX_FLAG_BGSCAN		0x200	/* background scan in progress */
 #define IWX_FLAG_TXFLUSH    0x400   /* Tx queue flushing in progress */
 #define IWX_FLAG_PHY_ACTIVE 0x1000  /* primary PHY context 0 active in FW */
+#define IWX_FLAG_FW_ERR     0x2000  /* recoverable firmware error/assert */
 
 struct iwx_ucode_status {
 	uint32_t uc_lmac_error_event_table[2];

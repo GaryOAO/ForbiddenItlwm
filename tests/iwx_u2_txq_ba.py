@@ -210,6 +210,7 @@ enum {
     IWX_FLAG_TE_ACTIVE = 0x40,
     IWX_FLAG_HW_ERR = 0x80,
     IWX_FLAG_SHUTDOWN = 0x100,
+    IWX_FLAG_FW_ERR = 0x2000,
 
     IWX_UCODE_TLV_CAPA_CDB_SUPPORT = 40,
     IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT = 63,
@@ -478,6 +479,7 @@ struct ItlIwx {
         return override_payload_len ? next_payload_len : sizeof(struct iwx_tx_queue_cfg_rsp);
     }
     int iwx_flush_sta(struct iwx_softc *, struct iwx_node *) { return flush_err; }
+    int iwx_drain_sta(struct iwx_softc *, struct iwx_node *, int) { return 0; }
     int iwx_rm_sta_cmd(struct iwx_softc *sc, struct iwx_node *) {
         struct { uint8_t sta_id; } cmd{IWX_STATION_ID};
         return iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(cmd), &cmd);

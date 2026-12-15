@@ -259,6 +259,9 @@ enum {
     IWX_FLAG_TXFLUSH = 0x400,
     IWX_FLAG_RFKILL = 0x800,
     IWX_FLAG_PHY_ACTIVE = 0x1000,
+    IWX_FLAG_FW_ERR = 0x2000,
+    IWX_QID_MGMT = 2,
+    IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD = 1,
     IWX_TX_STATUS_SUCCESS = 0x01,
     IWX_TX_STATUS_FAIL_INTERNAL_CROSSED_RETRY = 0x81,
     IWX_MAX_TID_COUNT = 8,
@@ -342,9 +345,12 @@ struct iwx_node {
     uint16_t in_color = 0;
     uint8_t in_macaddr[6] = {};
 };
-struct _ifnet { void *if_softc = nullptr; unsigned if_flags = IFF_UP | IFF_RUNNING; int if_timer = 0; int if_snd = 0; };
+struct _ifnet { void *if_softc = nullptr; unsigned if_flags = IFF_UP | IFF_RUNNING; int if_timer = 0; int if_snd = 0; void (*if_start)(struct _ifnet *) = nullptr; };
+static bool ifq_empty(int *q) { return *q == 0; }
+static bool mq_empty(int *q) { return *q == 0; }
 struct ieee80211com {
     _ifnet ic_if;
+    int ic_mgtq = 0;
     void *ic_softc = nullptr;
     enum ieee80211_state ic_state = IEEE80211_S_INIT;
     int ic_opmode = IEEE80211_M_STA;
@@ -396,6 +402,7 @@ struct iwx_softc {
     int8_t sc_gtk_key_offsets[IEEE80211_WEP_NKID + 1] = {-1, -1, -1, -1, -1};
     iwx_diag_stats sc_diag;
     iwx_tx_ring txq[IWX_MAX_TVQM_QUEUES];
+    int first_data_qid = 1;
     int sc_sf_state = IWX_SF_UNINIT;
     uint8_t sc_ucode_api[howmany(IWX_NUM_UCODE_TLV_API, NBBY)] = {};
     uint8_t sc_enabled_capa[howmany(IWX_NUM_UCODE_TLV_CAPA, NBBY)] = {};
@@ -759,6 +766,7 @@ public:
     int iwx_auth(iwx_softc *) { return 0; }
     int iwx_rs_init(iwx_softc *, iwx_node *, bool) { return 0; }
     int iwx_run(iwx_softc *) { return 0; }
+    int iwx_cancel_session_protection(iwx_softc *, iwx_node *) { return 0; }
     uint8_t iwx_lookup_cmd_ver(iwx_softc *, int, int) { return 1; }
     int awdlCoexBaRemoveAllPeers(iwx_softc *) { return 0; }
     int awdlCoexTxSetup(iwx_softc *) { return 0; }

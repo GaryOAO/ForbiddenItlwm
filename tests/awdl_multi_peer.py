@@ -204,6 +204,7 @@ public:
     uint8_t iwx_lookup_cmd_ver(iwx_softc *, uint8_t, uint8_t) { return uint8_t(g_scd_ver); }
     int iwx_disable_txq(iwx_softc *, int, int, uint8_t) { return g_disable_txq_err; }
     void iwx_reset_tx_ring(iwx_softc *, iwx_tx_ring *) {}
+    void iwx_free_tx_ring(iwx_softc *, iwx_tx_ring *) {}
     int awdlCoexMacSend(iwx_softc *, uint32_t) { return 0; }
     bool awdlCoexSendMgmt(iwx_softc *, const uint8_t *frame, size_t length, uint8_t) {
         if (sent.size() < sizeof(sentFor))

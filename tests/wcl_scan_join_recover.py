@@ -166,6 +166,8 @@ enum {
     IWX_FLAG_BGSCAN = 0x200,
     IWX_FLAG_TXFLUSH = 0x400,
     IWX_FLAG_PHY_ACTIVE = 0x1000,
+    IWX_FLAG_FW_ERR = 0x2000,
+    IWX_QID_MGMT = 2,
     IWX_LONG_GROUP = 0x1,
     IWX_SCAN_ABORT_UMAC = 0x0f,
     IWX_SCAN_COMPLETE_UMAC = 0x10,
@@ -228,7 +230,10 @@ struct _ifnet {
     unsigned if_flags = IFF_UP | IFF_RUNNING;
     int if_timer = 0;
     int if_snd = 0;
+    void (*if_start)(struct _ifnet *) = nullptr;
 };
+static bool ifq_empty(int *q) { return *q == 0; }
+static bool mq_empty(int *q) { return *q == 0; }
 struct ieee80211_wpaparams {
     int i_enabled;
     int i_protos;
@@ -243,6 +248,7 @@ struct ieee80211_nwkey {
 };
 struct ieee80211com {
     struct _ifnet ic_if;
+    int ic_mgtq = 0;
     void *ic_softc = nullptr;
     enum ieee80211_state ic_state = IEEE80211_S_INIT;
     uint32_t ic_flags = 0;
@@ -377,6 +383,7 @@ struct iwx_softc {
     uint32_t sc_fw_key_table = 0;
     struct { uint16_t qid = IWX_INVALID_QUEUE; } sc_tid_data[17];
     struct iwx_tx_ring txq[IWX_MAX_TVQM_QUEUES];
+    int first_data_qid = 1;
     uint8_t sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES] = {};
     int8_t sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES] = {};
     int sc_tvqm_q_gen[IWX_MAX_TVQM_QUEUES] = {};

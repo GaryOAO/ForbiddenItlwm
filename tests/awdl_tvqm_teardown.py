@@ -76,6 +76,7 @@ enum {
     IWX_FW_CMD_VER_UNKNOWN = 99,
     IWX_FLAG_SHUTDOWN = 1 << 0,
     IWX_FLAG_HW_ERR = 1 << 1,
+    IWX_FLAG_FW_ERR = 1 << 2,
     IWX_MGMT_TID = 15,
     IWX_DEFAULT_QUEUE_SIZE = 256,
     IWX_STA_GENERAL_PURPOSE = 1,
@@ -271,7 +272,10 @@ static int cmdSendErr = 0;
 static uint16_t cmdAssignQid = 2;
 static bool bumpGenInCmd = false;
 static bool setHwErrInCmd = false;
+static bool setFwErrInCmd = false;
 static bool bumpGenInFlush = false;
+static uint8_t scdCmdVer = IWX_FW_CMD_VER_UNKNOWN;
+static bool disableFailMask = false;
 static iwx_rx_packet enableRespPkt, disableRespPkt;
 
 class ItlIwx {
@@ -296,13 +300,39 @@ public:
         delete[] static_cast<uint8_t *>(r->cmd_dma.vaddr); r->cmd_dma.vaddr = nullptr;
     }
     uint8_t iwx_lookup_cmd_ver(iwx_softc *, int g, int c) {
-        return (g == IWX_LONG_GROUP && c == IWX_ADD_STA) ? 12 : IWX_FW_CMD_VER_UNKNOWN;
+        if (g == IWX_LONG_GROUP && c == IWX_ADD_STA) return 12;
+        if (g == IWX_DATA_PATH_GROUP && c == IWX_SCD_QUEUE_CONFIG_CMD) return scdCmdVer;
+        return IWX_FW_CMD_VER_UNKNOWN;
     }
     size_t iwx_rx_packet_payload_len(iwx_rx_packet *) { return sizeof(iwx_tx_queue_cfg_rsp); }
     void iwx_free_resp(iwx_softc *, iwx_host_cmd *h) {
         if (h->resp_pkt) { events.push_back("free-resp"); h->resp_pkt = nullptr; }
     }
     int iwx_send_cmd(iwx_softc *sc, iwx_host_cmd *h) {
+        if (h->id == IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_SCD_QUEUE_CONFIG_CMD)) {
+            const auto *cmd3 = static_cast<const iwx_scd_queue_cfg_cmd *>(h->data[0]);
+            if (cmd3->operation == IWX_SCD_QUEUE_ADD) {
+                events.push_back("scd-v3-add");
+                if (cmdSendErr) return cmdSendErr;
+                memset(&enableRespPkt, 0, sizeof(enableRespPkt));
+                if (missingResponse) return 0;
+                if (cmdFailMask) enableRespPkt.hdr.group_id = IWX_CMD_FAILED_MSK | IWX_DATA_PATH_GROUP;
+                auto *rsp = reinterpret_cast<iwx_tx_queue_cfg_rsp *>(enableRespPkt.data);
+                rsp->queue_number = cmdAssignQid;
+                rsp->write_pointer = 0;
+                h->resp_pkt = &enableRespPkt;
+                if (bumpGenInCmd) ++sc->sc_generation;
+                if (setHwErrInCmd) sc->sc_flags |= IWX_FLAG_HW_ERR;
+                if (setFwErrInCmd) sc->sc_flags |= IWX_FLAG_FW_ERR;
+                return 0;
+            }
+            assert(cmd3->operation == IWX_SCD_QUEUE_REMOVE);
+            events.push_back("scd-v3-remove:" + std::to_string(cmd3->u.remove.sta_mask) + ":" + std::to_string(cmd3->u.remove.tid));
+            memset(&disableRespPkt, 0, sizeof(disableRespPkt));
+            if (disableFailMask) disableRespPkt.hdr.group_id = IWX_CMD_FAILED_MSK | IWX_DATA_PATH_GROUP;
+            h->resp_pkt = &disableRespPkt;
+            return 0;
+        }
         assert(h->id == IWX_SCD_QUEUE_CFG);
         const auto *cmd = static_cast<const iwx_tx_queue_cfg_cmd *>(h->data[0]);
         if (cmd->flags & IWX_TX_QUEUE_CFG_ENABLE_QUEUE) {
@@ -321,11 +351,13 @@ public:
             h->resp_pkt = &enableRespPkt;
             if (bumpGenInCmd) ++sc->sc_generation;
             if (setHwErrInCmd) sc->sc_flags |= IWX_FLAG_HW_ERR;
+            if (setFwErrInCmd) sc->sc_flags |= IWX_FLAG_FW_ERR;
             return 0;
         }
         assert(cmd->flags == 0 && cmd->cb_size == 0 && cmd->byte_cnt_addr == 0 && cmd->tfdq_addr == 0);
         events.push_back("scd-disable:" + std::to_string(cmd->sta_id) + ":" + std::to_string(cmd->tid));
         memset(&disableRespPkt, 0, sizeof(disableRespPkt));
+        if (disableFailMask) disableRespPkt.hdr.group_id = IWX_CMD_FAILED_MSK | IWX_LONG_GROUP;
         h->resp_pkt = &disableRespPkt;
         return 0;
     }
@@ -381,7 +413,8 @@ static void resetEnv(iwx_softc &sc, DmaTag &dma) {
     awdlCoexGeneration = 1; awdlCoexOrphanGen = -1; awdlCoexBaGen = 1;
     awdlCoexSetupOk = true; awdlPeerCurrent = true;
     missingResponse = cmdFailMask = false; cmdSendErr = 0; cmdAssignQid = 2;
-    bumpGenInCmd = false; setHwErrInCmd = false; bumpGenInFlush = false;
+    bumpGenInCmd = false; setHwErrInCmd = false; setFwErrInCmd = false; bumpGenInFlush = false;
+    scdCmdVer = IWX_FW_CMD_VER_UNKNOWN; disableFailMask = false;
 }
 
 int main()
@@ -389,8 +422,9 @@ int main()
     ItlIwx driver;
     iwx_softc sc; DmaTag dma;
 
-    // 1. iwx_tvqm_enable_txq: post-enable rejection (ch6-queue-owned) flushes the TID and disables
-    //    the FW queue via SCD_QUEUE_CFG(flags=0) strictly BEFORE freeing the host ring.
+    // 1. iwx_tvqm_enable_txq (v0): post-enable rejection (ch6-queue-owned) flushes the TID and disables
+    //    the FW queue via SCD_QUEUE_CFG(flags=0) strictly BEFORE freeing the host ring; confirmed clean
+    //    disable does NOT permanently leak VT-d DMA recycling.
     resetEnv(sc, dma);
     useRealTvqm = true;
     awdlCoexQueue = 2; // collides with cmdAssignQid == 2
@@ -399,7 +433,33 @@ int main()
     before("scd-enable", "flush:15:0x8000");
     before("flush:15:0x8000", "scd-disable:15:15");
     before("scd-disable:15:15", "ring-free");
+    assert(dma.deferCount == 0);
+
+    // 1b. If rollback disable FAILS, VT-d recycling MUST be deferred and ring quarantined (never freed).
+    resetEnv(sc, dma);
+    useRealTvqm = true;
+    awdlCoexQueue = 2;
+    disableFailMask = true;
+    ret = driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId);
+    assert(ret == -EIO);
+    assert(saw("scd-disable:15:15") && !saw("ring-free"));
     assert(dma.deferCount == 1);
+    assert(sc.sc_diag.txq_quarantine == 1);
+    for (int oi = 0; oi < sc.sc_orphan_quarantined_count; ++oi)
+        driver.iwx_free_tx_ring(&sc, &sc.sc_orphan_quarantined_rings[oi]);
+
+    // 1c. API 77 (SCD_QUEUE_CONFIG_CMD v3): rollback skips undrained TXPATH_FLUSH and sends
+    //     SCD_QUEUE_REMOVE directly; confirmed removal skips deferRecycling().
+    resetEnv(sc, dma);
+    useRealTvqm = true;
+    scdCmdVer = 3;
+    awdlCoexQueue = 2;
+    ret = driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId);
+    assert(ret == -EIO);
+    assert(!saw("flush:15:0x8000"));
+    before("scd-v3-add", "scd-v3-remove:32768:15");
+    before("scd-v3-remove:32768:15", "ring-free");
+    assert(dma.deferCount == 0);
 
     // 2. iwx_tvqm_enable_txq: if SCD_QUEUE_CFG(ENABLE) fails synchronously (IWX_CMD_FAILED_MSK), do NOT flush,
     //    disable, or permanently defer VT-d DMA recycling, whereas an in-flight send error still defers recycling.
@@ -436,16 +496,19 @@ int main()
     assert(saw("scd-enable") && saw("ring-free"));
     assert(dma.deferCount == 1);
 
-    // 3. iwx_tvqm_enable_txq: if generation changed or IWX_FLAG_HW_ERR set before fail:, skip flush/disable.
-    for (int mode = 0; mode < 2; ++mode) {
+    // 3. iwx_tvqm_enable_txq: if generation changed or HW_ERR/FW_ERR set before fail:, skip flush/disable
+    //    and defer VT-d recycling because FW ownership is uncertain.
+    for (int mode = 0; mode < 3; ++mode) {
         resetEnv(sc, dma);
         useRealTvqm = true;
         sc.txq[2].queued = 1; // forces queue-busy rejection regardless of generation bump
         if (mode == 0) bumpGenInCmd = true;
-        else setHwErrInCmd = true;
+        else if (mode == 1) setHwErrInCmd = true;
+        else setFwErrInCmd = true;
         ret = driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId);
         assert(ret == -EIO);
         assert(saw("ring-free") && !saw("flush:15:0x8000") && !saw("scd-disable:15:15"));
+        assert(dma.deferCount == 1);
     }
 
     // 4. awdlCh6TxSetup: on queue failure, flush all STA TIDs strictly BEFORE REMOVE_STA.

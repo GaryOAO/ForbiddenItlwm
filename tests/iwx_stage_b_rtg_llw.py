@@ -176,6 +176,8 @@ enum {
     IWX_FLAG_TXFLUSH = 1 << 10,
     IWX_FLAG_RFKILL = 1 << 11,
     IWX_FLAG_PHY_ACTIVE = 1 << 12,
+    IWX_FLAG_FW_ERR = 1 << 13,
+    IWX_QID_MGMT = 2,
     IWX_SF_UNINIT = -1,
     IWX_SF_INIT_OFF = 0,
     IWX_SF_FULL_ON = 1,
@@ -276,7 +278,7 @@ static unsigned ieee80211_chan2ieee(ieee80211com *ic, const ieee80211_channel *c
 static void ieee80211_stop_ampdu_tx(ieee80211com *, ieee80211_node *, int) {}
 static void ieee80211_ba_del(ieee80211_node *) {}
 
-struct iwx_tx_ring { int qid = IWX_INVALID_QUEUE; int queued = 0; };
+struct iwx_tx_ring { int qid = IWX_INVALID_QUEUE; int queued = 0; int ring_count = 0; };
 struct iwx_rxba_data { int baid = 0; };
 struct iwx_binding_cmd { uint32_t id_and_color, action, phy, macs[IWX_MAX_MACS_IN_BINDING], lmac_id; };
 struct iwx_mcc_update_cmd { uint16_t mcc; uint8_t source_id; uint8_t reserved; } __packed;
@@ -328,6 +330,7 @@ struct iwx_softc {
     uint32_t sc_assoc_gen = 1;
     enum ieee80211_state ns_nstate = IEEE80211_S_RUN;
     int sc_sf_state = IWX_SF_FULL_ON;
+    int first_data_qid = IWX_QID_MGMT;
     int sc_init_complete = 0;
     int sc_system_stats_cleared = 0;
     uint32_t sc_scan_uid = 0, sc_wcl_scan_uid = 0, sc_scan_abort_uid = 0;

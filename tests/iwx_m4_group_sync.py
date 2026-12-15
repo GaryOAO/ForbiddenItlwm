@@ -497,9 +497,12 @@ enum {
     IWX_FLAG_MAC_ACTIVE = 0x08,
     IWX_FLAG_BINDING_ACTIVE = 0x10,
     IWX_FLAG_STA_ACTIVE = 0x20,
+    IWX_FLAG_TE_ACTIVE = 0x40,
     IWX_FLAG_HW_ERR = 0x80,
     IWX_FLAG_SHUTDOWN = 0x100,
     IWX_FLAG_BGSCAN = 0x200,
+    IWX_FLAG_FW_ERR = 0x2000,
+    IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD = 1,
     IWX_TX_STATUS_MSK = 0xff,
     IWX_TX_STATUS_SUCCESS = 0x01,
     IWX_TX_STATUS_DIRECT_DONE = 0x02,
@@ -750,9 +753,12 @@ struct _ifnet {
     unsigned if_flags = IFF_UP | IFF_RUNNING;
     int if_timer = 0;
     int if_snd = 0;
+    void (*if_start)(struct _ifnet *) = nullptr;
     NetStats stats;
     NetStats *netStat = &stats;
 };
+static bool ifq_empty(int *q) { return *q == 0; }
+static bool mq_empty(int *q) { return *q == 0; }
 
 struct ieee80211_stats {
     uint64_t is_rx_eapol_replay = 0;
@@ -769,6 +775,7 @@ struct ieee80211_rxinfo {
 
 struct ieee80211com {
     struct _ifnet ic_if;
+    int ic_mgtq = 0;
     void *ic_softc = nullptr;
     enum ieee80211_state ic_state = IEEE80211_S_INIT;
     uint32_t ic_flags = IEEE80211_F_RSNON;
@@ -1507,6 +1514,7 @@ public:
     int iwx_auth(struct iwx_softc *) { return 0; }
     int iwx_rs_init(struct iwx_softc *, struct iwx_node *, bool) { return 0; }
     int iwx_run(struct iwx_softc *) { return 0; }
+    int iwx_cancel_session_protection(struct iwx_softc *, struct iwx_node *) { return 0; }
     int iwx_send_cmd_pdu(struct iwx_softc *sc, uint32_t id, uint32_t, uint16_t len, const void *data) {
         return iwx_send_cmd_pdu_status(sc, id, len, data, nullptr);
     }

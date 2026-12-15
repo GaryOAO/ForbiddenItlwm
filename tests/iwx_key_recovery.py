@@ -200,6 +200,8 @@ enum {
     IWX_FLAG_BGSCAN = 0x200,
     IWX_FLAG_TXFLUSH = 0x400,
     IWX_FLAG_PHY_ACTIVE = 0x1000,
+    IWX_FLAG_FW_ERR = 0x2000,
+    IWX_QID_MGMT = 2,
     IWX_LONG_GROUP = 0x1,
     IWX_DATA_PATH_GROUP = 0x5,
     IWX_PHY_CONTEXT_CMD = 0x08,
@@ -316,10 +318,14 @@ struct _ifnet {
     unsigned if_flags = IFF_UP | IFF_RUNNING;
     int if_timer = 0;
     int if_snd = 0;
+    void (*if_start)(struct _ifnet *) = nullptr;
 };
+static bool ifq_empty(int *q) { return *q == 0; }
+static bool mq_empty(int *q) { return *q == 0; }
 
 struct ieee80211com {
     struct _ifnet ic_if;
+    int ic_mgtq = 0;
     void *ic_softc = nullptr;
     enum ieee80211_state ic_state = IEEE80211_S_INIT;
     uint32_t ic_flags = 0;

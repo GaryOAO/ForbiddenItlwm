@@ -135,6 +135,7 @@ enum {
     IWX_FLAG_STA_ACTIVE = 0x20,
     IWX_FLAG_HW_ERR = 0x80,
     IWX_FLAG_SHUTDOWN = 0x100,
+    IWX_FLAG_FW_ERR = 0x2000,
     IWX_SF_UNINIT = 2,
     IEEE80211_M_STA = 1,
     IEEE80211_M_MONITOR = 8,
@@ -647,6 +648,10 @@ public:
         return add_sta_err;
     }
 
+    int iwx_drain_sta(struct iwx_softc *, struct iwx_node *, int drain) {
+        events.push_back(std::string("drain:") + (drain ? "1" : "0"));
+        return 0;
+    }
     int iwx_flush_sta_tids(struct iwx_softc *, int, uint16_t);
     int iwx_disable_mgmt_queue(struct iwx_softc *) { return 0; }
     int iwx_disable_txq(struct iwx_softc *, int, int, uint8_t) { return 0; }

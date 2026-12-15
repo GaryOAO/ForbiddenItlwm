@@ -306,7 +306,10 @@ struct iwx_node { struct ieee80211_node in_ni; uint8_t in_macaddr[6]; void *in_p
 static uint8_t etheranyaddr[6] = {};
 #define IEEE80211_ADDR_COPY(d, s) memcpy((d), (s), 6)
 
+struct _ifnet { int if_snd = 0; };
+static void ifq_flush(int *) {}
 struct ieee80211com {
+    struct _ifnet ic_if;
     struct ieee80211_channel ic_channels[IEEE80211_CHAN_MAX + 1];
     struct ieee80211_node *ic_bss;
     int ic_des_esslen;
