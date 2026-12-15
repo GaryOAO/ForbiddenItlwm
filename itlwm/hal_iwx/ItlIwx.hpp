@@ -341,6 +341,7 @@ public:
         uint32_t fw_halts;
         uint8_t tx_agg_off;
         uint8_t fw_restart_halted;
+        char tx_progress[640];        // the send path's progress, ItlwmStaTxProgress (getStaDiagSnapshot)
     };
     void    getStaDiagSnapshot(StaDiagSnapshot &out) const;
     void    iwx_post_alive(struct iwx_softc *);

@@ -393,6 +393,15 @@ assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='6413a7f4d3d4d89b364bd
 # same rule as iwx_rx_frame's receive isolation (awdlCoexListenerFrame, tests/awdl_scan_visibility.py).
 a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a)
 mpdu_mq = s[a:b]
+# Undo the receive timestamp's clock (2026-12-15: GP2, as Linux and OpenBSD, instead of the AP's TSF), checked in
+# tests/iwx_u1_m1_power_assoc.py.
+gp2_note = mpdu_mq.index("    // The device's clock (GP2), not the AP's TSF:")
+gp2_end = mpdu_mq.index("    rxi.rxi_tstamp = device_timestamp;\n", gp2_note) + len("    rxi.rxi_tstamp = device_timestamp;\n")
+mpdu_mq = mpdu_mq[:gp2_note] + mpdu_mq[gp2_end:]
+for ver in ("v3", "v1"):
+    line = "        device_timestamp = le32toh(desc->%s.gp2_on_air_rise);\n" % ver
+    assert mpdu_mq.count(line) == 1
+    mpdu_mq = mpdu_mq.replace(line, line + "        rxi.rxi_tstamp = (uint32_t)le64toh(desc->%s.tsf_on_air_rise);\n" % ver)
 # Undo only U1-M2 32-bit status/gp2 endianness alignment.
 for old_hunk, new_hunk in [
     ('htole32(IWX_RX_MPDU_RES_STATUS_CRC_OK)', 'htole16(IWX_RX_MPDU_RES_STATUS_CRC_OK)'),

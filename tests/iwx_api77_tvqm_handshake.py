@@ -64,7 +64,10 @@ extracted = "\n\n".join([
 # lookup iwx_tx uses, and the quarantine note iwx_tvqm_enable_txq uses: production code.
 degrade_fns = "\n\n".join([
     extract_fn(iwx_src, "static inline void itlTxqQuarantined(struct iwx_softc *sc)"),
-    extract_fn(iwx_src, "static inline void itlFwNoteRestart(unsigned site)"),
+    # The watchdog's clock (itlTxArm/itlTxCleared/itlTxProgressed, iwx_tx uses it) and the stall record, as is.
+    iwx_src[iwx_src.index("constexpr int kItlTxTimeoutTicks = 15;"):
+            iwx_src.index("static inline void itlFwNoteRestart(unsigned site, bool txAggStall = false)")],
+    extract_fn(iwx_src, "static inline void itlFwNoteRestart(unsigned site, bool txAggStall = false)"),
     extract_fn(iwx_src, "static bool itlFwTakeFault()"),
     extract_fn(iwx_src, "static int iwx_tid_live_queue(const struct iwx_softc *sc, int tid)\n{"),
 ])

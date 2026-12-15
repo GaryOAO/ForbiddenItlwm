@@ -115,7 +115,11 @@ pae_in_fns = "\n\n".join([
     extract_fn(pae_in_src, "void\nieee80211_recv_wpa_group_msg1("),
 ])
 
+# The station watchdog's clock and stall record (iwx_tx, the completions and iwx_watchdog use them), as is.
+tx_clock_block = iwx_src[iwx_src.index("constexpr int kItlTxTimeoutTicks = 15;"):
+                         iwx_src.index("static inline void itlFwNoteRestart(unsigned site, bool txAggStall = false)")]
 iwx_fns = "\n\n".join([
+    "#ifndef IWX_MAX_QUEUES\n#define IWX_MAX_QUEUES 31\n#endif\n" + tx_clock_block,
     extract_fn(iwx_src, "static inline uint16_t\niwx_pending_key_bit("),
     extract_fn(iwx_src, "uint8_t ItlIwx::\niwx_alloc_gtk_slot("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_drain_setkey_q("),
@@ -1286,7 +1290,7 @@ static void *getController_stub = nullptr;
 static unsigned awdlCoexBaTxQueuedCap() { return 64; }
 static void awdlCoexDataPump(struct iwx_softc *, int) {}
 static void awdlAirtimeSample(struct iwx_softc *) {}
-static void itlFwNoteRestart(int) {}
+static void itlFwNoteRestart(unsigned, bool = false) {}
 static int awdlCoexStartCalls = 0;
 static unsigned awdlSchedSecondTxRefused = 0, awdlSchedSecondSyncSent = 0, awdlSchedSecondTxSent = 0;
 static unsigned awdlTx80Completed = 0, awdlTx80Reported = 0, awdlTx80Acked = 0, awdlTx80ConsecutiveMisses = 0;

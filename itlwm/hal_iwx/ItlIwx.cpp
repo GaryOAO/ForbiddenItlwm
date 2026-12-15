@@ -563,12 +563,83 @@ static inline void itlTxqQuarantined(struct iwx_softc *sc)
         itlTxqQuarantineSinceUS = now ? now : 1;
     }
 }
-static inline void itlFwNoteRestart(unsigned site)
+// The station's send aggregation (TID send queues and send agreements). On unless -itlwmnotxagg, on every firmware
+// (OpenBSD aggregates on the AX210's -77 with this driver's API too); a TID queue the watchdog finds stalled turns it
+// off until reboot (ItlFwDegrade.hpp), and the station's data then goes to the default queue as plain data frames, as
+// OpenBSD sends outside an agreement (receive aggregation is unchanged).
+static bool itlTxAggForcedOff()
+{
+    static int forced = -1;   // the boot-arg, read once
+    if (forced < 0) {
+        int dummy = 0;
+        forced = PE_parse_boot_argn("-itlwmnotxagg", &dummy, sizeof(dummy)) ? 1 : 0;
+    }
+    return forced == 1;
+}
+static uint32_t itlTxAggPolicyRefusals;   // send agreements refused at once (policy off, or faults turned it off)
+// New send agreements: the policy allows them and repeated faults haven't turned them off (a pause is iwx_ba_task's).
+static inline bool itlTxAggAllowed(const struct iwx_softc *)
+{
+    return !itlTxAggForcedOff() && !itlFwDegrade.txAggOff;
+}
+// The station watchdog's clock for a queue (sc_tx_timer, in iwx_watchdog's one-second ticks; codex P0-1): started when
+// the queue goes from empty to holding frames (itlTxArm, iwx_tx), moved on only by progress, a completion that frees
+// slots (itlTxProgressed), and stopped when the queue drains. New frames don't move it, so a queue the firmware stopped
+// serving is caught while frames keep coming: until 2026-12-15 every new frame set it again, and a TID queue holding
+// 125 frames, none ever completed, never timed out while the TID kept sending. The AirDrop queues keep their own rule.
+constexpr int kItlTxTimeoutTicks = 15;
+constexpr int kItlTxTracked = IWX_MAX_QUEUES + 1;   // the station's queues (TVQM numbers past these aren't tracked)
+static uint64_t itlTxPendingSinceUS[kItlTxTracked];  // the queue went from empty to holding frames then (0 = empty)
+static uint64_t itlTxLastProgressUS[kItlTxTracked];  // the last completion that freed some of its slots (0 = none)
+static uint32_t itlTxResponses[kItlTxTracked], itlTxBaNotifs[kItlTxTracked], itlTxFreed[kItlTxTracked];
+static uint16_t itlTxLastStatus[kItlTxTracked];      // the last TX response's status (IWX_TX_STATUS_*)
+static inline void itlTxArm(struct iwx_softc *sc, int qid)
+{
+    if (qid < 0 || qid >= int(nitems(sc->sc_tx_timer)) || sc->sc_tx_timer[qid] > 0)
+        return;
+    sc->sc_tx_timer[qid] = kItlTxTimeoutTicks;
+    if (qid < kItlTxTracked) {
+        const uint64_t now = awdlUptimeUS();
+        itlTxPendingSinceUS[qid] = now ? now : 1;
+    }
+}
+// The ring emptied without completions (iwx_reset_tx_ring): nothing is left to time out.
+static inline void itlTxCleared(struct iwx_softc *sc, int qid)
+{
+    if (qid < 0 || qid >= int(nitems(sc->sc_tx_timer)))
+        return;
+    sc->sc_tx_timer[qid] = 0;
+    if (qid < kItlTxTracked)
+        itlTxPendingSinceUS[qid] = 0;
+}
+// After a completion's reclaim: queuedBefore is what the ring held before it.
+static inline void itlTxProgressed(struct iwx_softc *sc, const struct iwx_tx_ring *ring, int qid, int queuedBefore)
+{
+    if (qid < 0 || qid >= int(nitems(sc->sc_tx_timer)) || ring->queued >= queuedBefore)
+        return;
+    sc->sc_tx_timer[qid] = ring->queued > 0 ? kItlTxTimeoutTicks : 0;
+    if (qid < kItlTxTracked) {
+        const uint64_t now = awdlUptimeUS();
+        itlTxFreed[qid] += uint32_t(queuedBefore - ring->queued);
+        itlTxLastProgressUS[qid] = now ? now : 1;
+        itlTxPendingSinceUS[qid] = ring->queued > 0 ? itlTxLastProgressUS[qid] : 0;
+    }
+}
+// The last queue the watchdog found stuck (codex P0-2): which, what it was, and how long it had gone without progress.
+enum : uint8_t { kItlTxStallNone = 0, kItlTxStallMgmt = 1, kItlTxStallAgg = 2, kItlTxStallOther = 3 };
+struct ItlTxStall {
+    uint64_t atUS, pendingSinceUS, lastProgressUS;
+    int qid, tid, queued;
+    uint8_t kind;
+};
+static ItlTxStall itlTxLastStall;
+static uint32_t itlTxStalls;
+static inline void itlFwNoteRestart(unsigned site, bool txAggStall = false)
 {
     if (ItlAWDL::isFaultRestartSite(site)) {
         ++itlFwFaultRestarts;
         // Counted when the restart runs (itlFwTakeFault), once however many sites see the fault.
-        itlFwDegrade.noteFault(site, awdlUptimeUS());
+        itlFwDegrade.noteFault(site, awdlUptimeUS(), txAggStall);
     }
     if (!itlFwCrashRec)
         return;
@@ -584,10 +655,14 @@ static bool itlFwTakeFault()
 {
     unsigned site = 0;
     uint64_t at = 0;
+    const uint32_t stallsBefore = itlFwDegrade.txAggStalls;
     const unsigned changed = itlFwDegrade.takeFault(itlTxAggLastStartUS, &site, &at);
     if (!(changed & ItlAWDL::kDegradeFault))
         return false;
-    if (changed & ItlAWDL::kDegradeTxAggOff)
+    if ((changed & ItlAWDL::kDegradeTxAggOff) && itlFwDegrade.txAggStalls != stallsBefore)
+        XYLog("itlwm: station send queue %d (TID %d) stopped making progress: station send aggregation off until "
+              "reboot\n", itlTxLastStall.qid, itlTxLastStall.tid);
+    else if (changed & ItlAWDL::kDegradeTxAggOff)
         XYLog("itlwm: repeated firmware faults after send agreements (restart site %u): station send aggregation off "
               "until reboot\n", site);
     else if (changed & ItlAWDL::kDegradeTxAggPaused)
@@ -1262,10 +1337,16 @@ itlwmHeSysctlUnregister(bool *held)
     __atomic_store_n(&itlwmHeSysctlBusy, 0, __ATOMIC_RELEASE);
 }
 
+// Which firmware an iwx card loads when both are bundled: API 77 by default, 68 with itlwm_iwx_api68=1 (the firmware
+// every release through 0.7.0 loaded). Every -77 image advertises the MLD API (capa 110), which Linux then uses instead
+// of these commands; OpenBSD runs the AX210's -77 with these commands (it enables the MLD API only on MA/BZ), and this
+// driver sets it up as OpenBSD does (tid_disable_tx, iwx_add_sta_cmd). Before that, and before the receive timestamp
+// was the device's clock (iwx_rx_mpdu_mq), -77 on the AX210 (2026-12-15) stopped serving the station's send queues
+// for 15-56 s at a time; 68 is the fallback if it still does. The sysctl changes it for the next firmware load.
 int itlwmIwxApi68 = 0;
 extern "C" {
 SYSCTL_INT(_kern, OID_AUTO, itlwm_iwx_api68, CTLFLAG_RW, &itlwmIwxApi68, 0,
-    "ForbiddenItlwm force iwx API 68 firmware: 1 force -68.ucode, 0 default (-77.ucode)");
+    "ForbiddenItlwm iwx firmware: 0 (default) -77.ucode; 1 -68.ucode (the firmware of releases through 0.7.0)");
 }
 static SInt32 itlwmIwxApi68SysctlRefs;
 static uint32_t itlwmIwxApi68SysctlBusy;
@@ -1723,6 +1804,36 @@ getStaDiagSnapshot(StaDiagSnapshot &out) const
     out.fw_txagg_faults = itlFwDegrade.txAggFaults;
     out.fw_halts = itlFwDegrade.halts;
     out.fw_restart_halted = itlFwDegrade.halted;
+    // The send path's progress (ItlwmStaTxProgress): the firmware's API and the aggregation policy, the last queue the
+    // watchdog found stuck, and for the default queue and each live TID queue its completions (TX responses, Block
+    // Ack notifications), the slots they freed, the last progress and since when it has held frames. A queue with
+    // frames and neither responses nor notifications was never served by the firmware; one with completions that free
+    // nothing had its completions refused. Times in ms since boot.
+    int n = snprintf(out.tx_progress, sizeof(out.tx_progress),
+                     "fw=%s tid_disable=0x%04x agg=%s refused=%u stalls=%u agg_stalls=%u postponed=%u last=",
+                     isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT) ? "mld" : "pre-mld",
+                     sc->sc_tid_disable_tx,
+                     itlTxAggForcedOff() ? "forced-off" : itlFwDegrade.txAggOff ? "faults-off" : "on",
+                     itlTxAggPolicyRefusals, itlTxStalls, itlFwDegrade.txAggStalls, sc->sc_diag.tx_postponed);
+    const ItlTxStall &stall = itlTxLastStall;
+    if (n > 0 && size_t(n) < sizeof(out.tx_progress))
+        n += stall.atUS ?
+            snprintf(out.tx_progress + n, sizeof(out.tx_progress) - n, "q%d/%s/tid%d@%llu,queued=%d,since=%llu,progress=%llu",
+                     stall.qid, stall.kind == kItlTxStallAgg ? "agg" : stall.kind == kItlTxStallMgmt ? "default" : "other",
+                     stall.tid, (unsigned long long)(stall.atUS / 1000), stall.queued,
+                     (unsigned long long)(stall.pendingSinceUS / 1000), (unsigned long long)(stall.lastProgressUS / 1000)) :
+            snprintf(out.tx_progress + n, sizeof(out.tx_progress) - n, "none");
+    for (int tid = -1; tid < IWX_MAX_TID_COUNT && tid < 8; tid++) {
+        const int qid = tid < 0 ? sc->first_data_qid : iwx_tid_live_queue(sc, tid);
+        if (qid < 0 || qid >= kItlTxTracked || n <= 0 || size_t(n) >= sizeof(out.tx_progress))
+            continue;
+        n += snprintf(out.tx_progress + n, sizeof(out.tx_progress) - n,
+                      "; q%d %s%d queued=%d resp=%u st=0x%x ba=%u freed=%u progress=%llu since=%llu", qid,
+                      tid < 0 ? "default" : "tid", tid < 0 ? 0 : tid, sc->txq[qid].queued, itlTxResponses[qid],
+                      itlTxLastStatus[qid], itlTxBaNotifs[qid], itlTxFreed[qid],
+                      (unsigned long long)(itlTxLastProgressUS[qid] / 1000),
+                      (unsigned long long)(itlTxPendingSinceUS[qid] / 1000));
+    }
 }
 
 int16_t ItlIwx::
@@ -2892,8 +3003,11 @@ iwx_read_firmware(struct iwx_softc *sc)
             sc->sc_fwname = sc->sc_fwname_buf;
             fwData = getFWDescByName(sc->sc_fwname);
             if (fwData == NULL) {
-                XYLog("%s: itlwm_iwx_api68=1 requested %s, but -68 firmware is not bundled (rebuild with --fw-profile all)\n",
-                      DEVNAME(sc), sc->sc_fwname);
+                // A slim bundle (--fw-profile iwx77-only): the card still gets the firmware there is.
+                XYLog("%s: %s is not bundled (rebuild with --fw-profile all); loading %s\n",
+                      DEVNAME(sc), sc->sc_fwname, baseName);
+                sc->sc_fwname = baseName;
+                fwData = getFWDescByName(sc->sc_fwname);
             }
         } else if (baseName) {
             sc->sc_fwname = baseName;
@@ -4590,6 +4704,9 @@ iwx_reset_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring)
     ring->cur = 0;
     ring->tail = 0;
     ring->tid = 0;
+    // Emptied without completions: the watchdog's clock for it stops too (a queue freed with frames in it would
+    // otherwise time out 15 s later and restart the firmware for nothing).
+    itlTxCleared(sc, ring->qid);
 }
 
 void ItlIwx::
@@ -7071,6 +7188,12 @@ iwx_ba_task(void *arg)
                 sc->ba_tx.start_tidmask &= ~(1 << tid);
                 continue;
             }
+            // Send aggregation turned off since the request (a stalled send queue, itlTxAggAllowed): refused.
+            if (!itlTxAggAllowed(sc)) {
+                ++itlTxAggPolicyRefusals;
+                err = -1;
+                goto out;
+            }
             if (!(sc->sc_flags & IWX_FLAG_STA_ACTIVE) ||
                 (sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR)) ||
                 ic->ic_bss == NULL || ic->ic_bss != ni) {
@@ -7239,6 +7362,14 @@ iwx_ampdu_tx_start(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t t
     if (tid < 0 || tid >= IWX_MAX_TID_COUNT) {
         XYLog("%s tx agg refused. tid=%d\n", __FUNCTION__, tid);
         return ENOSPC;
+    }
+
+    // Send aggregation turned off (-itlwmnotxagg, a stalled TID queue, repeated faults): refused at
+    // once (net80211 goes back to plain data frames on the default queue), and asked again only every 30 s.
+    if (!itlTxAggAllowed(sc)) {
+        ni->ni_addba_req_intval[tid] = IEEE80211_ADDBA_REQ_INTVAL_MAX;
+        ++itlTxAggPolicyRefusals;
+        return ENOTSUP;
     }
     
     if (sc->ba_tx.start_tidmask & (1 << tid)) {
@@ -15609,13 +15740,16 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         rate_n_flags = le32toh(desc->v3.rate_n_flags);
         chanidx = desc->v3.channel;
         device_timestamp = le32toh(desc->v3.gp2_on_air_rise);
-        rxi.rxi_tstamp = (uint32_t)le64toh(desc->v3.tsf_on_air_rise);
     } else {
         rate_n_flags = le32toh(desc->v1.rate_n_flags);
         chanidx = desc->v1.channel;
         device_timestamp = le32toh(desc->v1.gp2_on_air_rise);
-        rxi.rxi_tstamp = (uint32_t)le64toh(desc->v1.tsf_on_air_rise);
     }
+    // The device's clock (GP2), not the AP's TSF: net80211 keeps it as ni_rstamp, which iwx_mac_ctxt_cmd_fill_sta
+    // sends as dtim_time and assoc_beacon_arrive_time, both GP2 times (Linux iwl_mvm_set_fw_dtim_tbtt: sync_device_ts;
+    // OpenBSD if_iwx.c: rxi_tstamp = device_timestamp). The AP's TSF went there until 2026-12-15, so the firmware's
+    // beacon time ran hundreds of seconds from its own clock (a dump: beacon time 818 s at GP2 461 s, TSF 1166 s).
+    rxi.rxi_tstamp = device_timestamp;
     rxi.rxi_chan = chanidx;
     
     if (iwx_rx_reorder(sc, m, chanidx, desc,
@@ -15987,12 +16121,12 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
             awdlKickTransmit = true;
         }
 
-        // Only progress on a station queue says the station's transmit path is alive.
+        // Only progress on a station queue says the station's transmit path is alive (itlTxProgressed, below).
         if (!awdlBaQueue && !coexQueue) {
             staBaNotif = true;
+            if (qid < kItlTxTracked)
+                ++itlTxBaNotifs[qid];
             const int ba_idx = IWX_AGG_SSN_TO_TXQ_IDX(le16toh(ba_tfd->tfd_index), ring->ring_count);
-            if (ba_idx != ring->tail)
-                sc->sc_tx_timer[qid] = 0;
             if (iwx_txq_reclaim_ok(ring, ba_idx)) {
                 const uint16_t ba_txed = le16toh(ba_res->txed);
                 const uint16_t ba_done = le16toh(ba_res->done);
@@ -16011,6 +16145,8 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
         }
 
         iwx_ampdu_txq_advance(sc, ring, IWX_AGG_SSN_TO_TXQ_IDX(le16toh(ba_tfd->tfd_index), ring->ring_count));
+        if (!awdlBaQueue && !coexQueue)
+            itlTxProgressed(sc, ring, int(qid), queuedBefore);
         if (awdlBaQueue || (coexBaQueue && awdlCoexBaTraceEnabled)) {
             auto &trace = awdlBaQueue ? awdlBaTrace : awdlCoexBaTrace;
             trace.note(awdlUptimeUS(), le32toh(ba_res->wireless_time), le32toh(ba_res->tx_rate),
@@ -16191,8 +16327,13 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
         awdlCoexOrphanMatches(sc, qid) ||
         awdlCh6TxQueueMatches(sc, qid);
     const bool peerAggQueue = awdlPeerForTxQueueInGen(sc, qid) != nullptr;
-    if (!coexQueue && !peerAggQueue)
-        sc->sc_tx_timer[qid] = 0;
+    // The station's watchdog clock for this queue (the listener's and the peers' queues have their own): moved on only
+    // if this completion frees slots (itlTxProgressed, after the reclaim below).
+    const bool stationClock = !coexQueue && !peerAggQueue;
+    if (stationClock && qid < kItlTxTracked) {
+        ++itlTxResponses[qid];
+        itlTxLastStatus[qid] = uint16_t(le16toh(tx_resp->status.status) & IWX_TX_STATUS_MSK);
+    }
     if (peerAggQueue) {
         ++awdlCoexBaTxResponses;
         awdlCoexBaTxResponseFrames += tx_resp->frame_count;
@@ -16239,6 +16380,11 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
             if (!itlTxCompletionValid(ring->tail, ring->queued, idx, ring->ring_count))
                 return;
             if (idx == ring->tail) {
+                // Nothing freed: the firmware answers for a frame it keeps (a POSTPONE status, sent again later).
+                // Counted here, or a queue the firmware keeps postponing never shows in the diagnostics.
+                const uint16_t heldStatus = le16toh(tx_resp->status.status) & IWX_TX_STATUS_MSK;
+                if (heldStatus >= IWX_TX_STATUS_POSTPONE_DELAY && heldStatus <= IWX_TX_STATUS_POSTPONE_CALC_TTAK)
+                    sc->sc_diag.tx_postponed++;
                 awdlAfterCompletion(sc);
                 return;
             }
@@ -16410,7 +16556,10 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
         }
         iwx_rx_tx_cmd_single(sc, pkt, txd, staFrame, m4StatusKnown);
         DPRINTFN(3, ("%s tid=%d ssn=%d idx=%d\n", __FUNCTION__, tid, ssn, idx));
+        const int queuedBefore = ring->queued;
         iwx_ampdu_txq_advance(sc, ring, idx);
+        if (stationClock)
+            itlTxProgressed(sc, ring, qid, queuedBefore);
         iwx_clear_oactive(sc, ring);
         awdlAfterCompletion(sc);
     }
@@ -18496,7 +18645,12 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
     }
 
     if (ic->ic_if.if_flags & IFF_UP) {
-        sc->sc_tx_timer[ring->qid] = 15;
+        // The station's queues: the clock starts when the queue goes from empty to holding frames, and only
+        // completions move it on (itlTxArm). The AirDrop queues (monitorQueue) keep theirs: set by each frame.
+        if (monitorQueue < 0)
+            itlTxArm(sc, ring->qid);
+        else
+            sc->sc_tx_timer[ring->qid] = kItlTxTimeoutTicks;
         ic->ic_if.if_timer = 1;
     }
 
@@ -18938,9 +19092,15 @@ iwx_add_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
     add_sta_cmd.add_modify = update ? 1 : 0;
     add_sta_cmd.station_flags_msk
     |= htole32(IWX_STA_FLG_FAT_EN_MSK | IWX_STA_FLG_MIMO_EN_MSK);
+    // Which TIDs the firmware's own aggregation manager (TLC offload) may not aggregate; read only on an ADD (no
+    // modify_mask bit), and never modified (iwx_ba_task). All of them as Linux's pre-MLD path adds a station
+    // (tid_disable_agg 0xffff, never cleared under TLC offload) on firmware 68, as every release did; none on
+    // firmware with the MLD API (77), as OpenBSD runs the AX210's -77 with this API (if_iwx.c leaves it 0; it enables
+    // the MLD API only on MA/BZ, "the API 77 firmware on some of the older firmware devices also claims support,
+    // but doesn't actually work").
     if (!update)
-        sc->sc_tid_disable_tx = 0xffff;
-    add_sta_cmd.tid_disable_tx = htole16(sc->sc_tid_disable_tx);   // read only on an ADD (no modify_mask bit)
+        sc->sc_tid_disable_tx = isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT) ? 0 : 0xffff;
+    add_sta_cmd.tid_disable_tx = htole16(sc->sc_tid_disable_tx);
         
     if ((in->in_ni.ni_flags & IEEE80211_NODE_HT) ||
         (in->in_ni.ni_flags & IEEE80211_NODE_VHT) ||
@@ -29467,13 +29627,34 @@ iwx_watchdog(struct _ifnet *ifp)
     for (i = 0; i < int(nitems(sc->sc_tx_timer)); i++) {
         if (sc->sc_tx_timer[i] > 0) {
             if (--sc->sc_tx_timer[i] == 0) {
-                XYLog("%s: device timeout (queue %d)\n", DEVNAME(sc), i);
+                // Which queue made no progress for the whole timeout, and what it was (codex P0-2): a station TID's
+                // send-aggregation queue is the send queues' own fault (ItlFwDegrade.hpp: off until reboot), whenever
+                // its agreement started; the station's default queue (management and plain data) or another is a fault like any other.
+                const uint64_t now = awdlUptimeUS();
+                const struct iwx_tx_ring *stuck = &sc->txq[i];
+                const int qtid = (i < int(nitems(sc->sc_tvqm_q_state)) && sc->sc_tvqm_q_state[i] != IWX_TXQ_FREE) ?
+                    sc->sc_tvqm_q_tid[i] : -1;
+                const bool aggQueue = qtid >= 0 && qtid < IWX_MAX_TID_COUNT && i != sc->first_data_qid &&
+                    sc->sc_tid_data[qtid].qid == i;
+                ItlTxStall &stall = itlTxLastStall;
+                stall.atUS = now ? now : 1;
+                stall.qid = i;
+                stall.tid = aggQueue ? qtid : -1;
+                stall.queued = stuck->queued;
+                stall.kind = aggQueue ? kItlTxStallAgg : i == sc->first_data_qid ? kItlTxStallMgmt : kItlTxStallOther;
+                stall.pendingSinceUS = i < kItlTxTracked ? itlTxPendingSinceUS[i] : 0;
+                stall.lastProgressUS = i < kItlTxTracked ? itlTxLastProgressUS[i] : 0;
+                ++itlTxStalls;
+                XYLog("%s: device timeout (queue %d, %s, tid %d, %d queued, no progress for %llu ms)\n", DEVNAME(sc),
+                      i, aggQueue ? "aggregation" : i == sc->first_data_qid ? "default" : "other", stall.tid,
+                      stuck->queued, (unsigned long long)(stall.pendingSinceUS && now > stall.pendingSinceUS ?
+                                                          (now - stall.pendingSinceUS) / 1000 : 0));
 #ifdef IWX_DEBUG
                 that->iwx_nic_error(sc);
                 that->iwx_dump_driver_status(sc);
 #endif
                 if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0)
-                    { itlFwNoteRestart(4); task_add(systq, &sc->init_task); }
+                    { itlFwNoteRestart(4, aggQueue); task_add(systq, &sc->init_task); }
                 ifp->netStat->outputErrors++;
                 return;
             }

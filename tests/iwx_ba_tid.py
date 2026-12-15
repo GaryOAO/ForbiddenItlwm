@@ -334,7 +334,7 @@ struct task {};
 struct taskq {};
 static void task_add(struct taskq *, struct task *) {}
 static unsigned g_test_restarts[16];
-static void itlFwNoteRestart(unsigned s) { if (s < 16) ++g_test_restarts[s]; }
+static void itlFwNoteRestart(unsigned s, bool = false) { if (s < 16) ++g_test_restarts[s]; }
 static taskq g_systq;
 static taskq *systq = &g_systq;
 
@@ -347,6 +347,13 @@ static unsigned g_txagg_starts;
 static uint64_t g_txagg_start_us;
 static void itlTxAggStarted() { ++g_txagg_starts; g_txagg_start_us = g_now_us; }
 static uint32_t itlTxAggPauseRefusals, itlTxAggReuses;
+// Whether send aggregation is allowed (-itlwmnotxagg, a stalled TID queue: fw_degrade.cpp) is stubbed here.
+static bool g_txagg_allowed = true;
+static uint32_t itlTxAggPolicyRefusals;
+static bool itlTxAggAllowed(const struct iwx_softc *) { return g_txagg_allowed; }
+#ifndef IEEE80211_ADDBA_REQ_INTVAL_MAX
+#define IEEE80211_ADDBA_REQ_INTVAL_MAX 30
+#endif
 static uint64_t itlTxqQuarantineSinceUS;
 
 struct ieee80211_tx_ba {
@@ -366,6 +373,7 @@ struct ieee80211_node {
     struct ieee80211_tx_ba ni_tx_ba[IEEE80211_NUM_TID];
     struct ieee80211_rx_ba ni_rx_ba[IEEE80211_NUM_TID];
     uint16_t ni_qos_txseqs[IEEE80211_NUM_TID] = {};
+    int ni_addba_req_intval[IEEE80211_NUM_TID] = {};
     uint16_t ni_txseq = 0;
     uint32_t ni_flags = 0;
     uint8_t ni_chw = IEEE80211_CHAN_WIDTH_20;
@@ -502,6 +510,13 @@ struct iwx_tx_resp {
     uint32_t ssn_tail;
 };
 
+#ifndef IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT
+#define IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT 110
+#endif
+#ifndef isset
+#define isset(a, i) (((const uint8_t *)(a))[(i) / 8] & (1 << ((i) % 8)))
+#define setbit(a, i) (((uint8_t *)(a))[(i) / 8] |= (1 << ((i) % 8)))
+#endif
 struct iwx_softc {
     struct ieee80211com sc_ic;
     int ns_nstate = IEEE80211_S_RUN;
@@ -522,6 +537,7 @@ struct iwx_softc {
     int sc_device_family = IWX_DEVICE_FAMILY_AX210;
     int sc_nic_locks = 0;
     uint16_t sc_tid_disable_tx = 0xffff;
+    uint8_t sc_enabled_capa[16] = {};   // the firmware's capability bits (only the MLD API one is read here)
     uint32_t sc_fw_key_table = 0;
     uint8_t sc_tvqm_q_state[IWX_MAX_TVQM_QUEUES] = {};
     int8_t sc_tvqm_q_tid[IWX_MAX_TVQM_QUEUES] = {};
@@ -874,6 +890,8 @@ static void initTest() {
     rm_sta_flush_err = 0;
     g_txagg_paused = false;
     itlTxAggPauseRefusals = itlTxAggReuses = 0;
+    itlTxAggPolicyRefusals = 0;
+    g_txagg_allowed = true;
     itlTxqQuarantineSinceUS = 0;
     g_txagg_starts = 0;
     g_txagg_start_us = 0;
@@ -1087,6 +1105,16 @@ int main() {
     assert(drv.com.sc_tid_disable_tx == 0xffff && add_sta_history.back().tid_disable_tx == 0xffff);
     assert(drv.iwx_add_sta_cmd(&drv.com, &node, 1) == 0);
     assert(!(add_sta_history.back().modify_mask & IWX_STA_MODIFY_TID_DISABLE_TX));
+    ++cases;
+    //    On firmware with the MLD API (77): none, as OpenBSD adds the station there.
+    initTest();
+    drv.com.sc_flags = 0;
+    setbit(drv.com.sc_enabled_capa, IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT);
+    assert(drv.iwx_add_sta_cmd(&drv.com, &node, 0) == 0);
+    assert(drv.com.sc_tid_disable_tx == 0 && add_sta_history.back().tid_disable_tx == 0);
+    assert(drv.iwx_add_sta_cmd(&drv.com, &node, 1) == 0);
+    assert(!(add_sta_history.back().modify_mask & IWX_STA_MODIFY_TID_DISABLE_TX));
+    memset(drv.com.sc_enabled_capa, 0, sizeof(drv.com.sc_enabled_capa));
     ++cases;
 
     // 2. Every TID: a start takes a queue (no ADD_STA), the end leaves it (no command, no task), the next start
@@ -1381,6 +1409,29 @@ int main() {
     assert(ItlIwx::iwx_ampdu_tx_start(&drv.com.sc_ic, &node.in_ni, 3) == EBUSY && !hasEvent("add-task:ba"));
     assert(ItlIwx::iwx_ampdu_tx_start(&drv.com.sc_ic, &node.in_ni, IWX_MAX_TID_COUNT) == ENOSPC);
     cases += 3;
+    //     Send aggregation not allowed (MLD firmware, -itlwmnotxagg, faults): refused at once, no task, no queue,
+    //     net80211's next ADDBA attempt pushed to its longest interval.
+    initTest();
+    g_txagg_allowed = false;
+    node.in_ni.ni_addba_req_intval[5] = 1;
+    request(5);
+    assert(ba(5).ba_state == IEEE80211_BA_INIT && hasEvent("addba-refuse:5") && !hasEvent("add-task:ba"));
+    assert(alloc_calls == 0 && itlTxAggPolicyRefusals == 1);
+    assert(node.in_ni.ni_addba_req_intval[5] == IEEE80211_ADDBA_REQ_INTVAL_MAX);
+    {   // The TID's data still goes out, plain (no agreement), on the default queue.
+        ieee80211_frame wh = encap(&drv.com.sc_ic, &node.in_ni, 5, ETHERTYPE_IP);
+        assert(!ieee80211_has_qos(&wh) && route(&drv.com, &node.in_ni, &wh, -1) == 1);
+    }
+    ++cases;
+    //     ... disallowed while the task was pending: the task refuses, nothing allocated.
+    initTest();
+    request(2, false);
+    assert(ba(2).ba_state == IEEE80211_BA_REQUESTED && hasEvent("add-task:ba"));
+    g_txagg_allowed = false;
+    ItlIwx::iwx_ba_task(&drv.com);
+    assert(alloc_calls == 0 && ba(2).ba_state == IEEE80211_BA_INIT && hasEvent("addba-refuse:2"));
+    assert(itlTxAggPolicyRefusals == 1);
+    ++cases;
 
     // 15. The station's removal (no SCD_QUEUE_CONFIG): every TID queue freed, the mappings dropped, a QUARANTINED one
     //     kept for the device stop; after a new station a start allocates again (no stale reuse).

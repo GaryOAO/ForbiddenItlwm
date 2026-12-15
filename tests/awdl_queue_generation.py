@@ -139,6 +139,20 @@ static bool awdlSchedCh6Added = false, awdlSchedHandleAdded = false;
 static bool awdlSchedSpActive = false, awdlSchedSpAwaitStart = false;
 static void awdlTxLog(const char *, ...) {}
 
+constexpr int kItlTxTracked = 8;
+static uint32_t itlTxResponses[kItlTxTracked];
+static uint16_t itlTxLastStatus[kItlTxTracked];
+#define IWX_TX_STATUS_MSK 0xff
+#ifndef le16toh
+#define le16toh(x) (x)
+#endif
+// iwx_reset_tx_ring stops the station watchdog's clock for the ring it empties (the real one: ItlIwx.cpp).
+static int g_cleared_qid = -1;
+static void itlTxCleared(struct iwx_softc *sc, int qid) {
+    g_cleared_qid = qid;
+    if (qid >= 0 && qid < 8) sc->sc_tx_timer[qid] = 0;
+}
+
 // HELPERS
 
 class ItlIwx {
@@ -147,8 +161,12 @@ public:
     iwx_tx_data *awdlMonitorPending = nullptr;
     Gate *getMainCommandGate() { return &gate; }
     void iwx_reset_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring);
-    void runRxTimerCheck(struct iwx_softc *sc, int qid) {
+    // The station's watchdog clock: true if this queue's completions count for the station (not a listener/peer queue).
+    bool runRxTimerCheck(struct iwx_softc *sc, int qid) {
+        struct { struct { uint16_t status = 1; } status; } resp;
+        const auto *tx_resp = &resp;
         // RX_TIMER
+        return stationClock;
     }
     void runStopReset() {
         // STOP_RESET
@@ -166,6 +184,9 @@ static void resetGlobals()
     awdlCoexOrphanQueue = -1; awdlCoexOrphanGen = -1;
     awdlCoexBaGen = -1; awdlCoexBaTxResetting = -1;
     awdlBaTxQueue = -1;
+    for (auto &r : itlTxResponses) r = 0;
+    for (auto &r : itlTxLastStatus) r = 0;
+    g_cleared_qid = -1;
     awdlSchedCh6Added = awdlSchedHandleAdded = awdlSchedSpActive = awdlSchedSpAwaitStart = false;
     for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i) {
         awdlPeers[i] = ItlAWDL::PeerSlot{};
@@ -179,7 +200,7 @@ int main()
     uint8_t descBuf[16] = {}, bcBuf[16] = {};
 
     // 1. Stale AWDL queue numbers from generation 1 must NOT match in generation 2
-    //    (must not swallow station sc_tx_timer reset, nor release station node refs in iwx_reset_tx_ring).
+    //    (must not hide the station queue's completions from its watchdog, nor release station node refs in iwx_reset_tx_ring).
     for (int kind = 0; kind < 4; ++kind) {
         resetGlobals();
         iwx_softc sc;
@@ -197,8 +218,9 @@ int main()
         assert(!awdlCoexOrphanMatches(&sc, 2));
         assert(awdlPeerForTxQueueInGen(&sc, 2) == nullptr);
 
-        driver.runRxTimerCheck(&sc, 2);
-        assert(sc.sc_tx_timer[2] == 0);
+        // A stale number is the station's queue: its completions count for the station's watchdog.
+        assert(driver.runRxTimerCheck(&sc, 2));
+        assert(itlTxResponses[2] == 1 && sc.sc_tx_timer[2] == 5);
 
         iwx_tx_ring ring;
         ring.qid = 2; ring.ring_count = 1; ring.queued = 1;
@@ -208,11 +230,12 @@ int main()
         ring.data[0].m = &pkt; ring.data[0].in = &node;
         driver.iwx_reset_tx_ring(&sc, &ring);
         assert(pkt.frees == 1);
+        assert(g_cleared_qid == 2 && sc.sc_tx_timer[2] == 0);   // emptied: the watchdog's clock stopped
         assert(node.in_ni.references == 1); // station node ref NOT erroneously dropped
         if (kind == 2) assert(awdlCoexOrphanQueue == 2); // stale orphan not cleared by station ring reset
     }
 
-    // 2. Current generation queues MUST match (keep sc_tx_timer untouched; release AWDL node ref on reset).
+    // 2. Current generation queues MUST match (the station's watchdog clock untouched; release AWDL node ref on reset).
     for (int kind = 0; kind < 4; ++kind) {
         resetGlobals();
         iwx_softc sc;
@@ -225,8 +248,9 @@ int main()
         if (kind == 2) { awdlCoexOrphanQueue = 2; awdlCoexOrphanGen = 2; }
         if (kind == 3) { awdlPeers[1].txQueue = 2; awdlCoexBaGen = 2; }
 
-        driver.runRxTimerCheck(&sc, 2);
-        assert(sc.sc_tx_timer[2] == 5);
+        // The listener's/peer's own queue: the station's watchdog clock left alone.
+        assert(!driver.runRxTimerCheck(&sc, 2));
+        assert(itlTxResponses[2] == 0 && sc.sc_tx_timer[2] == 5);
 
         iwx_tx_ring ring;
         ring.qid = 2; ring.ring_count = 1; ring.queued = 1;

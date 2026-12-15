@@ -737,7 +737,8 @@ int main() {
             assert(drv.com.sc_fw.pnvm == nullptr && drv.com.sc_fw.pnvm_len == 0);
         }
 
-        // itlwm_iwx_api68=1 with only -77 bundled (slim iwx77-only) cleanly fails with ENOENT without loading -77
+        // itlwm_iwx_api68=1 with only -77 bundled (slim iwx77-only): -68 looked up first, then the card still gets
+        // the -77 there is.
         ItlIwx drvSlim;
         OSData dSlim77;
         dSlim77.bytes = make_fw_blob(true, true);
@@ -746,8 +747,17 @@ int main() {
         g_fw_lookups.clear();
         drvSlim.com.sc_fwname = "iwlwifi-cc-a0-77.ucode";
         itlwmIwxApi68 = 1;
-        assert(drvSlim.iwx_read_firmware(&drvSlim.com) == ENOENT);
-        assert(g_fw_lookups.size() == 1 && g_fw_lookups[0] == "iwlwifi-cc-a0-68.ucode");
+        assert(drvSlim.iwx_read_firmware(&drvSlim.com) == 0);
+        assert(std::string(drvSlim.com.sc_fwname) == "iwlwifi-cc-a0-77.ucode");
+        assert(g_fw_lookups.size() == 2 && g_fw_lookups[0] == "iwlwifi-cc-a0-68.ucode" &&
+               g_fw_lookups[1] == "iwlwifi-cc-a0-77.ucode");
+        drvSlim.iwx_fw_info_free(&drvSlim.com.sc_fw);
+        // Neither bundled: ENOENT.
+        ItlIwx drvNone;
+        g_fw_map.clear();
+        g_fw_lookups.clear();
+        drvNone.com.sc_fwname = "iwlwifi-cc-a0-77.ucode";
+        assert(drvNone.iwx_read_firmware(&drvNone.com) == ENOENT);
         itlwmIwxApi68 = 0;
 
         // uncompressFirmware failure returns EINVAL & cleans up fw_rawdata

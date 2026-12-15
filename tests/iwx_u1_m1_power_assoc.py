@@ -41,6 +41,16 @@ def extract_fn(signature):
     raise ValueError(f"Unterminated function: {signature}")
 
 
+# The receive timestamp net80211 keeps as ni_rstamp, which iwx_mac_ctxt_cmd_fill_sta sends as dtim_time and
+# assoc_beacon_arrive_time below, is the device's clock (GP2), not the AP's TSF (Linux iwl_mvm_set_fw_dtim_tbtt,
+# OpenBSD if_iwx.c): both descriptor layouts.
+rx_mq = extract_fn("void ItlIwx::\niwx_rx_mpdu_mq(")
+assert rx_mq.count("rxi.rxi_tstamp") == 1 and "rxi.rxi_tstamp = device_timestamp;" in rx_mq, "rxi_tstamp must be GP2"
+assert "tsf_on_air_rise" not in rx_mq
+assert "device_timestamp = le32toh(desc->v3.gp2_on_air_rise);" in rx_mq
+assert "device_timestamp = le32toh(desc->v1.gp2_on_air_rise);" in rx_mq
+assert rx_mq.index("rxi.rxi_tstamp = device_timestamp;") > rx_mq.index("device_timestamp = le32toh(desc->v1.gp2_on_air_rise);")
+
 pmgt_start = iwx_reg.index("#define IWX_DEFAULT_PS_TX_DATA_TIMEOUT")
 pmgt_end = iwx_reg.index("};", pmgt_start) + 2
 pmgt_block = iwx_reg[pmgt_start:pmgt_end]

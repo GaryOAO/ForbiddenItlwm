@@ -3821,6 +3821,7 @@ void AirportItlwm::publishStaTelemetry()
              snap.txq_quarantine_total, snap.tx_agg_pause_refusals, (unsigned long long)snap.tx_agg_resume_ms,
              snap.tx_agg_off, snap.fw_fault_restarts, snap.fw_txagg_faults, snap.fw_restart_halted, snap.fw_halts);
     setProperty("ItlwmStaTxQueues", queueText);
+    setProperty("ItlwmStaTxProgress", snap.tx_progress);
 
     char keyText[256];
     snprintf(keyText, sizeof(keyText),

@@ -22,7 +22,11 @@ def extract_fn(src: str, sig: str) -> str:
     return src[start:pos]
 
 
+# The station watchdog's clock and stall record (codex P0-1/P0-2), as is.
+tx_clock_block = iwx_src[iwx_src.index("constexpr int kItlTxTimeoutTicks = 15;"):
+                         iwx_src.index("static inline void itlFwNoteRestart(unsigned site, bool txAggStall = false)")]
 extracted = "\n\n".join([
+    tx_clock_block,
     extract_fn(iwx_src, "void ItlIwx::\niwx_rx_bar_frame_release("),
     extract_fn(iwx_src, "struct iwx_rxba_data *ItlIwx::\niwx_find_rxba_data("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_rx_reorder("),
@@ -169,6 +173,8 @@ enum {
     IWX_TX_STATUS_MSK = 0xff,
     IWX_TX_STATUS_SUCCESS = 0x01,
     IWX_TX_STATUS_DIRECT_DONE = 0x02,
+    IWX_TX_STATUS_POSTPONE_DELAY = 0x40,
+    IWX_TX_STATUS_POSTPONE_CALC_TTAK = 0x44,
     IWX_TX_STATUS_FAIL_INTERNAL_CROSSED_RETRY = 0x81,
     IWX_BA_RESP_TX_AGG = 1 << 0,
     IWX_BA_RESP_TX_BAR = 1 << 1,
@@ -510,7 +516,7 @@ struct iwx_softc {
     QFullMask qfullmsk;
     iwx_rxba_data sc_rxba_data[IWX_MAX_BAID];
     int sc_dmat = 0;
-    struct { uint32_t ba_notif_ok = 0; uint32_t ba_notif_fail = 0; } sc_diag;
+    struct { uint32_t ba_notif_ok = 0; uint32_t ba_notif_fail = 0; uint32_t tx_postponed = 0; } sc_diag;
     task init_task;
 };
 
@@ -528,7 +534,9 @@ static int bus_dmamap_packet(int, mbuf_t, IOPhysicalSegment *segs, int, bool) {
 }
 static void bus_dmamap_sync(int, int, int, int, int) {}
 static void IWX_WRITE(iwx_softc *, uint32_t, uint32_t) {}
-static void itlFwNoteRestart(int) {}
+static unsigned g_restart_site, g_restart_calls;
+static bool g_restart_agg;
+static void itlFwNoteRestart(unsigned site, bool agg = false) { g_restart_site = site; g_restart_agg = agg; ++g_restart_calls; }
 
 namespace ItlAWDL {
 struct PeerSlot { int txQueue = -1; bool added = false; int txState = 0; int epoch = 0; bool txAmsduAgreed = false; uint8_t accepted = 0; uint32_t delbaWaitGen = 0; int delbaWaitEpoch = 0; int delbaWaitTid = 0; uint32_t delbaAttemptId = 0; int delbaResult = 0; uint64_t txLastNotifUS = 0; uint64_t txLastAggUS = 0; struct { bool bulk = false; } txBulk; struct { bool paused = false; } pause; };
@@ -820,6 +828,73 @@ int main() {
         assert(sc->sc_tx_timer[1] == 0);
         assert(drv.nic_errors == 1 && g_init_task_adds == 1);
         assert(sc->sc_ic.ic_if.netStat->outputErrors == 1);
+        // ... the default queue's stall: a fault, not send aggregation's (codex P0-2).
+        assert(g_restart_calls == 1 && g_restart_site == 4 && !g_restart_agg);
+        assert(itlTxStalls == 1 && itlTxLastStall.qid == 1 && itlTxLastStall.kind == kItlTxStallMgmt &&
+               itlTxLastStall.tid == -1);
+
+        // The clock (codex P0-1): started when the queue goes from empty to holding frames, not moved by new frames,
+        // moved on by a completion that frees slots, stopped when the queue drains.
+        auto baNotif = [&](int qid, int index) {
+            iwx_rx_packet p{};
+            p.payload_len = sizeof(iwx_compressed_ba_notif);
+            auto *n = reinterpret_cast<iwx_compressed_ba_notif *>(p.data);
+            n->sta_id = IWX_STATION_ID;
+            n->tfd_cnt = htole16(1);
+            n->flags = htole32(IWX_BA_RESP_TX_AGG);
+            n->tfd[0].q_num = htole16(uint16_t(qid));
+            n->tfd[0].tfd_index = htole16(uint16_t(index));
+            drv.iwx_rx_tx_ba_notif(sc, &p, &rx_d);
+        };
+        auto sendQos = [&] {
+            mbuf_t m = alloc_pkt(64, IEEE80211_FC0_TYPE_DATA | 0x80, 0x00);
+            assert(drv.iwx_tx(sc, m, &bss.in_ni, 0) == 0);
+        };
+        sc->sc_tx_timer[5] = 0;
+        assert(q5.queued == 0 && q5.tail == 1);
+        sendQos();                                              // slot 1: the queue starts holding frames
+        assert(sc->sc_tx_timer[5] == kItlTxTimeoutTicks && itlTxPendingSinceUS[5] != 0);
+        ItlIwx::iwx_watchdog(&sc->sc_ic.ic_if);                // one second without progress
+        assert(sc->sc_tx_timer[5] == kItlTxTimeoutTicks - 1);
+        sendQos();                                              // slot 2: more frames don't move the clock
+        sendQos();                                              // slot 3
+        assert(q5.queued == 3 && sc->sc_tx_timer[5] == kItlTxTimeoutTicks - 1);
+        const uint32_t freedBefore = itlTxFreed[5], baBefore = itlTxBaNotifs[5];
+        baNotif(5, 2);                                          // slot 1 completed: progress
+        assert(q5.queued == 2 && sc->sc_tx_timer[5] == kItlTxTimeoutTicks);
+        assert(itlTxFreed[5] == freedBefore + 1 && itlTxBaNotifs[5] == baBefore + 1 && itlTxLastProgressUS[5] != 0);
+        sc->sc_tx_timer[5] = 3;
+        baNotif(5, 2);                                          // the same boundary again: nothing freed, no progress
+        assert(q5.queued == 2 && sc->sc_tx_timer[5] == 3 && itlTxFreed[5] == freedBefore + 1);
+        baNotif(5, 4);                                          // the rest: drained, the clock stops
+        assert(q5.queued == 0 && sc->sc_tx_timer[5] == 0 && itlTxPendingSinceUS[5] == 0);
+        assert(itlTxFreed[5] == freedBefore + 3 && g_live_mbufs == 0);
+
+        // A TID queue that holds frames and makes no progress for the whole timeout, frames still coming: caught,
+        // as send aggregation's own stall (ItlFwDegrade.hpp turns it off).
+        sendQos();
+        for (int t = 0; t < kItlTxTimeoutTicks - 1; ++t) {
+            if (t % 3 == 0)
+                sendQos();                                      // 5 more over the timeout (the ring holds 8)
+            ItlIwx::iwx_watchdog(&sc->sc_ic.ic_if);
+            assert(g_restart_calls == 1);
+        }
+        assert(sc->sc_tx_timer[5] == 1);
+        ItlIwx::iwx_watchdog(&sc->sc_ic.ic_if);
+        assert(g_restart_calls == 2 && g_restart_site == 4 && g_restart_agg);
+        assert(itlTxStalls == 2 && itlTxLastStall.qid == 5 && itlTxLastStall.kind == kItlTxStallAgg &&
+               itlTxLastStall.tid == 0 && itlTxLastStall.queued == 6);
+        baNotif(5, (q5.tail + q5.queued) % q5.ring_count);     // complete them all (the ring wraps)
+        assert(q5.queued == 0 && sc->sc_tx_timer[5] == 0 && g_live_mbufs == 0);
+        // ... a queue no TID maps to any more: another queue's stall, not send aggregation's.
+        sendQos();
+        sc->sc_tid_data[0].qid = IWX_INVALID_QUEUE;
+        sc->sc_tx_timer[5] = 1;
+        ItlIwx::iwx_watchdog(&sc->sc_ic.ic_if);
+        assert(g_restart_calls == 3 && !g_restart_agg && itlTxLastStall.kind == kItlTxStallOther);
+        sc->sc_tid_data[0].qid = 5;
+        baNotif(5, (q5.tail + q5.queued) % q5.ring_count);
+        assert(q5.queued == 0 && g_live_mbufs == 0);
     }
 
     // 3. iwx_fw_rateidx_ofdm / cck and data rate_n_flags zeroing.

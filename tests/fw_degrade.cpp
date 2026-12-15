@@ -160,7 +160,49 @@ int main() {
         cases += 1;
     }
 
+    {
+        // A send-aggregation queue that stopped making progress (the watchdog, codex P0-2): send aggregation off at
+        // once, until reboot, however long ago its agreement started; counted as a fault like any other.
+        FwDegradePolicy p;
+        const unsigned changed = [&] { p.noteFault(4, 30 * MIN, true); return p.takeFault(0); }();
+        assert((changed & kDegradeFault) && (changed & kDegradeTxAggOff) && !(changed & kDegradeTxAggPaused));
+        assert(p.txAggOff && p.txAggStalls == 1 && p.faults == 1 && !p.pendingTxAggStall && !p.halted);
+        // A second one: counted, nothing more to change.
+        p.noteFault(4, 40 * MIN, true);
+        assert(!(p.takeFault(0) & kDegradeTxAggOff) && p.txAggStalls == 2 && p.txAggOff);
+        // Wi-Fi turned on again doesn't bring it back (until reboot).
+        p.onInterfaceUp();
+        assert(p.txAggOff);
+        cases += 3;
+    }
+    {
+        // Another queue (the management queue) timing out: a fault, send aggregation left alone.
+        FwDegradePolicy p;
+        p.noteFault(4, 30 * MIN, false);
+        const unsigned changed = p.takeFault(0);
+        assert((changed & kDegradeFault) && !(changed & (kDegradeTxAggOff | kDegradeTxAggPaused)));
+        assert(!p.txAggOff && p.txAggStalls == 0);
+        cases += 1;
+    }
+    {
+        // Only the first site before the restart is noted: an assert's stalled queue after it isn't a stall.
+        FwDegradePolicy p;
+        p.noteFault(7, 30 * MIN);
+        p.noteFault(4, 30 * MIN + SEC, true);
+        p.takeFault(0);
+        assert(!p.txAggOff && p.txAggStalls == 0);
+        // A stall noted during the faulted firmware's teardown is dropped with it.
+        p.noteFault(4, 31 * MIN, true);
+        p.dropPending();
+        assert(p.takeFault(0) == 0 && !p.txAggOff && !p.pendingTxAggStall);
+        // ... and one noted before Wi-Fi is turned on again.
+        p.noteFault(4, 32 * MIN, true);
+        p.onInterfaceUp();
+        assert(!p.pendingTxAggStall && p.takeFault(0) == 0 && !p.txAggOff);
+        cases += 3;
+    }
+
     std::printf("fw_degrade: %u cases passed (one count per fault, send-queue stage after agreement starts only, "
-                "halt after 10 faults in 10 min)\n", cases);
+                "halt after 10 faults in 10 min, a stalled send-aggregation queue turns it off)\n", cases);
     return 0;
 }

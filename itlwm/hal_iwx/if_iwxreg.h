@@ -1454,6 +1454,8 @@ enum iwx_msix_ivar_for_cause {
 #define IWX_UCODE_TLV_CAPA_LQM_SUPPORT            81
 #define IWX_UCODE_TLV_CAPA_LED_CMD_SUPPORT        88
 #define IWX_UCODE_TLV_CAPA_MCC_UPDATE_11AX_SUPPORT 89
+// The firmware speaks the MLD API (STA_CONFIG_CMD and the rest; Linux: iwl_mvm_has_mld_api). Every -77 image has it.
+#define IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT        110
 
 #define IWX_NUM_UCODE_TLV_CAPA 128
 

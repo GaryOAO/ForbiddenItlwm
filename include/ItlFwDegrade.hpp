@@ -13,6 +13,12 @@
 // have aged out, and 3 more in 30 minutes keep them off until the next boot (7 faults in all for a steady loop).
 // Meanwhile each TID's frames go to the default queue, unaggregated; nothing else changes.
 //
+// A station send-aggregation queue that stopped making progress (the TX watchdog found no completion freeing its frames
+// for its whole timeout: noteFault with txAggStall) is the send queues' own fault whenever their agreement started, and
+// turns them off until the next boot at once: such a queue can only be freed by restarting the firmware, and on the
+// firmware where it happened (2026-12-15, -77) it happened again after every restart. Whether the default queue then
+// keeps going (ItlwmStaTxProgress) tells a send-aggregation fault from the whole send path stalling.
+//
 // Then the restarts themselves, for any fault: kHaltFaults faults within kHaltWindowUS stop them, as Windows and Linux
 // stop a device that keeps failing. The card stays stopped (no DMA) until the interface is brought up again (Wi-Fi
 // turned off and on), which clears the halt and the faults that led to it. That takes a fault a minute for ten
@@ -48,9 +54,11 @@ struct FwDegradePolicy {
     bool halted = false;
     uint32_t halts = 0;                   // halts this boot
     uint32_t faults = 0;                  // faults counted this boot (once each)
-    uint32_t txAggFaults = 0;             // the ones that followed a send-agreement start
+    uint32_t txAggFaults = 0;             // the ones that followed a send-agreement start (or were a stalled queue's)
+    uint32_t txAggStalls = 0;             // send-aggregation queues that stopped making progress
     uint64_t pendingUS = 0;               // a fault noted, its restart not yet run (0 = none)
     unsigned pendingSite = 0;             // the first site that saw it
+    bool pendingTxAggStall = false;       // the noted fault is a send-aggregation queue that stopped making progress
 
     unsigned faultsInHaltWindow(uint64_t now) const {
         unsigned n = 0;
@@ -60,12 +68,14 @@ struct FwDegradePolicy {
     }
 
     // A restart site saw a fault at now (microseconds since boot) and queued the restart. Only the first site before
-    // the restart runs is noted.
-    void noteFault(unsigned site, uint64_t now) {
+    // the restart runs is noted (a queue stalling after an assert is the assert's doing). txAggStall: the fault is a
+    // station send-aggregation queue that stopped making progress.
+    void noteFault(unsigned site, uint64_t now, bool txAggStall = false) {
         if (pendingUS)
             return;
         pendingUS = now ? now : 1;
         pendingSite = site;
+        pendingTxAggStall = txAggStall;
     }
 
     // The restart begins: the fault it is for, if one was noted, counted once at the time it was noted.
@@ -79,11 +89,24 @@ struct FwDegradePolicy {
         if (at)
             *at = when;
         pendingUS = 0;
-        return kDegradeFault | onFault(when, isTxAggFault(when, lastTxAggStartUS));
+        const bool stall = pendingTxAggStall;
+        pendingTxAggStall = false;
+        unsigned changed = kDegradeFault | onFault(when, stall || isTxAggFault(when, lastTxAggStartUS));
+        if (stall) {
+            ++txAggStalls;
+            if (!txAggOff) {
+                txAggOff = true;
+                changed = (changed & ~kDegradeTxAggPaused) | kDegradeTxAggOff;
+            }
+        }
+        return changed;
     }
 
     // The faulted firmware's teardown is over: a fault it noted meanwhile is the one just taken.
-    void dropPending() { pendingUS = 0; }
+    void dropPending() {
+        pendingUS = 0;
+        pendingTxAggStall = false;
+    }
 
     // A fault at now (microseconds since boot); txAggRelated: it followed a send-agreement start.
     unsigned onFault(uint64_t now, bool txAggRelated) {
@@ -134,6 +157,7 @@ struct FwDegradePolicy {
             t = 0;
         next = 0;
         pendingUS = 0;
+        pendingTxAggStall = false;
     }
 };
 
