@@ -416,13 +416,15 @@ constexpr uint64_t kAwdlSchedExtHoldUS = 200000;
 static uint8_t awdlSchedExtPlan[16];
 static uint64_t awdlSchedExtPlanUS;
 static uint32_t awdlSchedExtAdvertised;
-// -itlfwcrashrec, off by default, read only: a record of why the firmware restarted that survives
-// the restart, since the driver's 512-line log ring is overwritten by then. The last 4 firmware error tables
-// (filled in iwx_nic_error), a count per init_task site, macOS's interface disables, and command waits that
-// ran out (with the command id). Stored only; published from the coex task (ITLFwCrashRecords, ITLFwRestarts).
+// Firmware crash records, on by default (-itlnofwcrashrec turns them off), read only: a record of why the firmware
+// restarted that survives the restart, since the driver's 512-line log ring is overwritten by then. The last 4
+// firmware error tables (filled in iwx_nic_error), a count per init_task site, macOS's interface disables, and
+// command waits that ran out (with the command id). Stored only; published from the coex task and after each
+// restart (ITLFwCrashRecords, ITLFwRestarts), so a restart shows even with AWDL idle. The cost when nothing fails is
+// three stores per host command.
 // The AWDL scheduler: on by default with the tested set (from 0.7.0-beta.1), so the driver follows macOS's plan as
 // a real Mac does. itlawdlsched=<bits> still sets it: 1 = the scheduler set, 3 = the set plus its diagnostics
-// (-itlschedskew, -itlawdlpmdebug, -itlfwcrashrec, -itlrxloss), 0 = off (the 0.6.0-beta.4 behaviour), as does
+// (-itlschedskew, -itlawdlpmdebug, -itlrxloss), 0 = off (the 0.6.0-beta.4 behaviour), as does
 // -itlawdlnosched. -itlawdlnodefaults leaves it off unless itlawdlsched is set. Each flag on its own still turns its
 // part on.
 constexpr uint32_t kItlResWork = 0x1, kItlResDiag = 0x2;
@@ -519,7 +521,7 @@ static constexpr unsigned kItlFwRawLmacWords = 300 / 4, kItlFwRawUmacWords = 76 
 static uint32_t itlFwRawLmac[kItlFwRawLmacWords], itlFwRawUmac[kItlFwRawUmacWords];
 static uint8_t itlFwRawLmacCount, itlFwRawUmacCount;
 static uint64_t itlFwRawUS;
-// the last 16 host commands sent (with -itlfwcrashrec), copied into each crash record.
+// the last 16 host commands sent (unless -itlnofwcrashrec), copied into each crash record.
 static constexpr unsigned kItlFwCmdHist = 16;
 static uint32_t itlFwCmdHistCode[kItlFwCmdHist];
 static uint64_t itlFwCmdHistUS[kItlFwCmdHist];
@@ -528,7 +530,7 @@ static uint32_t itlFwCmdHistNext;
 static uint32_t itlFwCrashCount, itlFwRestartSites[16], itlFwLastRestartSite, itlFwDisables, itlFwCmdTimeouts,
     itlFwLastTimeoutCmd, itlFwPublishedStamp;
 static uint64_t itlFwLastRestartUS, itlFwLastDisableUS, itlFwLastTimeoutUS, itlFwNextPublishUS;
-// Restarts that follow a fault, counted on every boot (not only with -itlfwcrashrec): the AirDrop scheduler's restart
+// Restarts that follow a fault, counted on every boot (even with -itlnofwcrashrec): the AirDrop scheduler's restart
 // limit uses it. Which sites are faults: ItlAWDL::isFaultRestartSite (AWDLSchedRestart.hpp).
 static uint32_t itlFwFaultRestarts;
 static inline void itlFwNoteRestart(unsigned site)
@@ -5479,7 +5481,8 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
         if (err) {
             XYLog("%s: could not create TX buf DMA map\n",
                   DEVNAME(sc));
-            err = -EIO;
+            // An allocation failure like the ring's own: -ENOMEM lets iwx_tvqm_alloc_txq retry a smaller ring.
+            err = -ENOMEM;
             goto fail;
         }
     }
@@ -5694,7 +5697,17 @@ fail:
     iwx_free_resp(sc, &hcmd);
     {
         bool cleanRemoved = false;
-        if (fwQueueEnabled && enableGen == sc->sc_generation &&
+        // Whether the device was stopped since this queue was submitted. iwx_stop_device moves dmaEpoch, turns bus
+        // mastering off and reclaims the pool, all within the gate: once it moved, the firmware that knew this ring
+        // is gone, so the ring can be freed at once, and nothing in the queue tables is this attempt's any more
+        // (they belong to the generation that followed). Deferring then would only retire every later free of the
+        // new generation until its own stop.
+#ifdef AIRPORT_VTD
+        const auto deviceReset = [&]() { return epoch != dmaEpoch; };
+#else
+        const auto deviceReset = [&]() { return enableGen != sc->sc_generation; };
+#endif
+        if (!deviceReset() && fwQueueEnabled && enableGen == sc->sc_generation &&
             !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR))) {
             /*
              * On SCD_QUEUE_CONFIG_CMD v3 (API 77+), this freshly added ring never
@@ -5738,7 +5751,15 @@ fail:
                              !(rbPkt->hdr.group_id & IWX_CMD_FAILED_MSK));
                 if (rbPkt != NULL)
                     iwx_free_resp(sc, &disableHcmd);
-                if (!disableOk) {
+                if (!disableOk && !deviceReset() && enableGen != sc->sc_generation) {
+                    // A stop began while the remove waited but hasn't reached the device yet: the firmware may still
+                    // read the ring. Its pages are retired, not reused, until that stop reclaims them; the queue
+                    // tables are the next generation's, so nothing is recorded in them.
+#ifdef AIRPORT_VTD
+                    if (submitted)
+                        sc->sc_dmat->deferRecycling();
+#endif
+                } else if (!disableOk && !deviceReset()) {
 #ifdef AIRPORT_VTD
                     if (submitted)
                         sc->sc_dmat->deferRecycling();
@@ -5759,7 +5780,17 @@ fail:
                     } else if (sc->sc_orphan_quarantined_count < int(nitems(sc->sc_orphan_quarantined_rings))) {
                         sc->sc_orphan_quarantined_rings[sc->sc_orphan_quarantined_count++] = *ring;
                     } else {
+#ifdef AIRPORT_VTD
+                        // No room to hold it: free it now (its pages are retired until the device stops, so the
+                        // firmware can't read reused memory) and restart, which clears the firmware's queues.
+                        iwx_free_tx_ring(sc, ring);
+                        if (!(sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
+                            itlFwNoteRestart(15);
+                            task_add(systq, &sc->init_task);
+                        }
+#else
                         sc->sc_flags |= IWX_FLAG_HW_ERR;
+#endif
                     }
 #ifdef AIRPORT_VTD
                     delete ring;
@@ -5772,7 +5803,7 @@ fail:
             }
         }
 #ifdef AIRPORT_VTD
-        if (submitted && !cleanRemoved)
+        if (submitted && !cleanRemoved && !deviceReset())
             sc->sc_dmat->deferRecycling();
 #endif
     }
@@ -5789,38 +5820,42 @@ fail:
 void ItlIwx::
 iwx_tvqm_disable_txq(struct iwx_softc *sc, int tid, int qid, int generation)
 {
-    if (tid >= 0 && tid < int(nitems(sc->sc_tid_data)))
-        sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
-
-    const bool validQid = (qid >= 0 && qid < int(nitems(sc->txq)));
+    // A call from an earlier generation (a task that slept through a restart) owns nothing any more: it must not
+    // touch the current generation's mapping or queues. This check comes before any change.
     if (generation != sc->sc_generation)
+        return;
+    const bool validQid = (qid >= 0 && qid < int(nitems(sc->txq)));
+    const bool validTid = tid >= 0 && tid < IWX_MAX_TID_COUNT;
+    // Only a mapping that still names this queue is cleared (the stop path cleared its own before queueing the
+    // stop, ba_tx.stop_qid keeps the number).
+    if (validTid && validQid && sc->sc_tid_data[tid].qid == qid)
+        sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
+    // The queue has to be this TID's, from this generation: a number the station never had (FREE), or one given
+    // since to another TID, is not ours to flush or remove. Checked again after every command wait.
+    const auto ownsQueue = [&]() {
+        return generation == sc->sc_generation && validQid && validTid &&
+            sc->sc_tvqm_q_state[qid] != IWX_TXQ_FREE && sc->sc_tvqm_q_tid[qid] == int8_t(tid) &&
+            sc->sc_tvqm_q_gen[qid] == generation;
+    };
+    if (!ownsQueue())
         return;
 
     if ((sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR)) ||
         !(sc->sc_flags & IWX_FLAG_STA_ACTIVE)) {
-        if (validQid && (sc->sc_tvqm_q_state[qid] != IWX_TXQ_FREE ||
-                         sc->txq[qid].qid != IWX_INVALID_QUEUE)) {
-            sc->sc_tvqm_q_state[qid] = IWX_TXQ_QUARANTINED;
-        }
+        sc->sc_tvqm_q_state[qid] = IWX_TXQ_QUARANTINED;
         return;
     }
 
-    if (validQid && sc->sc_tvqm_q_state[qid] != IWX_TXQ_FREE) {
-        sc->sc_tvqm_q_state[qid] = IWX_TXQ_FLUSHING;
-        if (tid >= 0 && tid < IWX_MAX_TID_COUNT)
-            sc->sc_tvqm_q_tid[qid] = int8_t(tid);
-        sc->sc_tvqm_q_gen[qid] = generation;
-    }
+    sc->sc_tvqm_q_state[qid] = IWX_TXQ_FLUSHING;
 
-    int err = -1;
-    if (tid >= 0 && tid < 16) {
+    // Linux's iwl_mvm_sta_tx_agg_flush: drain the station, flush the TID, undrain.
+    int err = 0;
+    {
         struct iwx_node *in = (struct iwx_node *)sc->sc_ic.ic_bss;
         bool drained = false;
         if (in != NULL) {
             err = iwx_drain_sta(sc, in, 1);
             drained = (err == 0);
-        } else {
-            err = 0;
         }
         if (err == 0 && generation == sc->sc_generation &&
             !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR))) {
@@ -5830,26 +5865,35 @@ iwx_tvqm_disable_txq(struct iwx_softc *sc, int tid, int qid, int generation)
             !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR)) &&
             (sc->sc_flags & IWX_FLAG_STA_ACTIVE) &&
             sc->sc_ic.ic_bss == &in->in_ni) {
+            // A station left draining sends nothing at all, on any TID: try twice, then restart the firmware,
+            // which is the only other way out of it short of the link dropping.
             int undrainErr = iwx_drain_sta(sc, in, 0);
+            if (undrainErr && generation == sc->sc_generation &&
+                !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR)) &&
+                sc->sc_ic.ic_bss == &in->in_ni)
+                undrainErr = iwx_drain_sta(sc, in, 0);
+            if (undrainErr && generation == sc->sc_generation &&
+                !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR))) {
+                XYLog("%s: station still draining after TID %d flush (error %d), restarting\n",
+                      DEVNAME(sc), tid, undrainErr);
+                itlFwNoteRestart(14);
+                task_add(systq, &sc->init_task);
+            }
             if (err == 0)
                 err = undrainErr;
         }
     }
 
-    if (generation != sc->sc_generation)
+    if (!ownsQueue())
         return;
 
     if (err != 0 || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR)) ||
         !(sc->sc_flags & IWX_FLAG_STA_ACTIVE)) {
-        if (validQid && (sc->sc_tvqm_q_state[qid] != IWX_TXQ_FREE ||
-                         sc->txq[qid].qid != IWX_INVALID_QUEUE)) {
-            sc->sc_tvqm_q_state[qid] = IWX_TXQ_QUARANTINED;
-        }
+        sc->sc_tvqm_q_state[qid] = IWX_TXQ_QUARANTINED;
         return;
     }
 
-    if (validQid && sc->sc_tvqm_q_state[qid] != IWX_TXQ_FREE)
-        sc->sc_tvqm_q_state[qid] = IWX_TXQ_DISABLING;
+    sc->sc_tvqm_q_state[qid] = IWX_TXQ_DISABLING;
 
     struct iwx_tx_queue_cfg_cmd disableCmdV0 = {};
     struct iwx_rx_packet *pkt = NULL;
@@ -5907,19 +5951,16 @@ iwx_tvqm_disable_txq(struct iwx_softc *sc, int tid, int qid, int generation)
     if (pkt != NULL)
         iwx_free_resp(sc, &disableHcmd);
 
-    if (generation != sc->sc_generation)
+    if (!ownsQueue())
         return;
 
     if (!disableOk || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_FW_ERR)) ||
         !(sc->sc_flags & IWX_FLAG_STA_ACTIVE)) {
-        if (validQid && (sc->sc_tvqm_q_state[qid] != IWX_TXQ_FREE ||
-                         sc->txq[qid].qid != IWX_INVALID_QUEUE)) {
-            sc->sc_tvqm_q_state[qid] = IWX_TXQ_QUARANTINED;
-        }
+        sc->sc_tvqm_q_state[qid] = IWX_TXQ_QUARANTINED;
         return;
     }
 
-    if (validQid) {
+    {
         sc->sc_tvqm_q_state[qid] = IWX_TXQ_RELEASED;
         iwx_reset_tx_ring(sc, &sc->txq[qid]);
         iwx_clear_oactive(sc, &sc->txq[qid]);
@@ -7670,6 +7711,9 @@ iwx_send_phy_cfg_cmd(struct iwx_softc *sc)
     struct iwx_phy_cfg_cmd_v3 phy_cfg_cmd;
     uint8_t cmdver;
     
+    // Version 3 adds the PHY filter configuration (phy_specific_cfg), which was sent as stack garbage. Linux sends
+    // the platform's filters there (ACPI WPFC) and zeros without them; there are none here.
+    memset(&phy_cfg_cmd, 0, sizeof(phy_cfg_cmd));
     phy_cfg_cmd.phy_cfg = htole32(sc->sc_fw_phy_config);
     phy_cfg_cmd.calib_control.event_trigger =
     sc->sc_default_calib[IWX_UCODE_TYPE_REGULAR].event_trigger;
@@ -12049,6 +12093,7 @@ awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
     if (!awdlPeer.added)
         return 0;
     const int gen = sc->sc_generation;
+    const uint8_t rxTids = awdlPeer.rxTids;
     awdlPeer.added = false;
     awdlPeer.accepted = false;
     awdlPeer.queueAllocPending = false;
@@ -12085,6 +12130,10 @@ awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
     }
     if (gen != sc->sc_generation)
         return 0;
+    // The peer's receive sessions go before its station. One whose removal isn't confirmed fails the slot below.
+    const int baidErr = awdlRxBaDropAll(sc, awdlPeer.station, rxTids);
+    if (gen != sc->sc_generation)
+        return 0;
     struct iwx_rm_sta_cmd rm;
     memset(&rm, 0, sizeof(rm));
     rm.sta_id = awdlPeer.station;
@@ -12098,7 +12147,7 @@ awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
         iwx_free_tx_ring(sc, &sc->txq[txQueue]);
         awdlCoexBaTxResetting = -1;
     }
-    if (flushErr || disErr || rmErr)
+    if (flushErr || disErr || rmErr || baidErr)
         awdlCoexBaFail(awdlPeer, gen);
     ++awdlPeerSlotRemoves;
     if (awdlSlotDiag)
@@ -12111,7 +12160,7 @@ awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
         if (awdlCoexAdded)
             (void)awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_MODIFY);
     }
-    return flushErr ? flushErr : (disErr ? disErr : rmErr);
+    return flushErr ? flushErr : (disErr ? disErr : (rmErr ? rmErr : baidErr));
 }
 
 // Every slot's station, slot 0 first (each slot without one only drops its waiting requests). Returns the first
@@ -12211,6 +12260,169 @@ static int awdlCoexBaWidth(struct ieee80211com *ic)
     if (!ni || !ni->ni_chan || IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))
         return 20;
     return ni->ni_chw == IEEE80211_CHAN_WIDTH_80 || ni->ni_chw == IEEE80211_CHAN_WIDTH_160 ? 80 : 20;
+}
+
+// The AWDL peers' receive Block Ack sessions are built as ADD_STA modifications (add/remove_immediate_ba_tid),
+// which is what firmware without BAID_ML_SUPPORT takes. Firmware with it (API 77 on AX210, and newer) takes only
+// RX_BAID_ALLOCATION_CONFIG_CMD, as iwx_sta_rx_agg uses for the station: the ADD_STA form makes it assert (UMAC
+// ADVANCED_SYSASSERT 0x20103121, station in data1) right after a peer's ADDBA, so every join with an AWDL peer
+// nearby restarted the firmware. awdlRxBaSend sends whichever form this firmware takes and answers in ADD_STA's
+// terms, so the callers stay as they are: SUCCESS with BAID_VALID for a session; IMMEDIATE_BA_FAILURE only when the
+// firmware itself declined (its failure bit, or no BAID in its answer); an error for everything else (no answer, a
+// timeout, a firmware error or restart, an answer of the wrong size), which the callers treat as the slot failing.
+// Only `cmd`'s sta_id, modify_mask and the BA fields are read. The receive path is unchanged: these BAIDs are not
+// the station's, so iwx_rx_reorder passes the peers' frames through, as it did with the BAIDs ADD_STA allocated.
+// The BAIDs the current firmware generation allocated for the peers (baid + 1, 0 = none), by station and TID. An
+// entry goes only when the firmware confirms its removal, or with the generation (a restart drops every session):
+// while its removal is unconfirmed, the slot that held it has failed for the generation (awdlCoexBaFail), so its
+// station number isn't given out again before the restart. A file-level table like the rest of the AWDL state
+// (one device); every write checks the generation it was read in.
+static uint8_t awdlRxBaid[IWX_STATION_COUNT][IWX_MAX_TID_COUNT];
+static int awdlRxBaidGen = -1;
+static void awdlRxBaidSync(int generation)
+{
+    if (awdlRxBaidGen != generation) {
+        memset(awdlRxBaid, 0, sizeof(awdlRxBaid));
+        awdlRxBaidGen = generation;
+    }
+}
+
+// One RX_BAID_ALLOCATION_CONFIG_CMD and its answer. 0 with *refused false: answered, *baid holds the answer's BAID
+// (meaningful for an add only). 0 with *refused true: the firmware answered with its failure bit. Otherwise an
+// error: the transport's own (timeout, restart, firmware error, no answer), or EPROTO for an answer of the wrong size.
+int ItlIwx::
+awdlRxBaidCmd(struct iwx_softc *sc, const struct iwx_rx_baid_cfg_cmd *baidCmd, uint32_t *baid, bool *refused)
+{
+    struct iwx_host_cmd hcmd;
+    memset(&hcmd, 0, sizeof(hcmd));
+    hcmd.id = IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_RX_BAID_ALLOCATION_CONFIG_CMD);
+    hcmd.flags = IWX_CMD_WANT_RESP;
+    hcmd.resp_pkt_len = sizeof(struct iwx_rx_packet) + sizeof(struct iwx_rx_baid_cfg_resp);
+    hcmd.len[0] = sizeof(*baidCmd);
+    hcmd.data[0] = baidCmd;
+    *refused = false;
+    *baid = IWX_RX_REORDER_DATA_INVALID_BAID;
+    int err = iwx_send_cmd(sc, &hcmd);
+    if (err)
+        return err;
+    struct iwx_rx_packet *pkt = hcmd.resp_pkt;
+    if (pkt == NULL)
+        return EIO;
+    if (pkt->hdr.group_id & IWX_CMD_FAILED_MSK)
+        *refused = true;
+    else if (iwx_rx_packet_payload_len(pkt) != sizeof(struct iwx_rx_baid_cfg_resp))
+        err = EPROTO;
+    else
+        *baid = le32toh(((const struct iwx_rx_baid_cfg_resp *)pkt->data)->baid);
+    iwx_free_resp(sc, &hcmd);
+    return err;
+}
+
+int ItlIwx::
+awdlRxBaSend(struct iwx_softc *sc, const struct iwx_add_sta_cmd *cmd, uint32_t *status)
+{
+    if (!isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT))
+        return iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(*cmd), cmd, status);
+    const int generation = sc->sc_generation;
+    awdlRxBaidSync(generation);
+    const bool start = (cmd->modify_mask & IWX_STA_MODIFY_ADD_BA_TID) != 0;
+    const uint8_t station = cmd->sta_id;
+    const uint8_t tid = start ? cmd->add_immediate_ba_tid : cmd->remove_immediate_ba_tid;
+    if (station >= IWX_STATION_COUNT || tid >= IWX_MAX_TID_COUNT)
+        return EINVAL;
+    if (start && awdlRxBaid[station][tid]) {
+        // This generation still has a session recorded for the station and TID (a remove that wasn't confirmed, or
+        // never sent): remove it first, so the firmware never holds two for one pair. If that fails, so does this.
+        struct iwx_add_sta_cmd remove;
+        memset(&remove, 0, sizeof(remove));
+        remove.sta_id = station;
+        remove.remove_immediate_ba_tid = tid;
+        remove.modify_mask = IWX_STA_MODIFY_REMOVE_BA_TID;
+        uint32_t removeStatus = IWX_ADD_STA_SUCCESS;
+        const int removeErr = awdlRxBaSend(sc, &remove, &removeStatus);
+        if (removeErr)
+            return removeErr;
+        if (generation != sc->sc_generation)
+            return ECANCELED;
+    }
+    struct iwx_rx_baid_cfg_cmd baidCmd;
+    memset(&baidCmd, 0, sizeof(baidCmd));
+    if (start) {
+        baidCmd.action = htole32(IWX_RX_BAID_ACTION_ADD);
+        baidCmd.alloc.sta_id_mask = htole32(1U << station);
+        baidCmd.alloc.tid = tid;
+        baidCmd.alloc.ssn = cmd->add_immediate_ba_ssn;          // both already little-endian
+        baidCmd.alloc.win_size = cmd->rx_ba_window;
+    } else {
+        const uint8_t stored = awdlRxBaid[station][tid];
+        if (!stored) {
+            // Nothing this firmware generation allocated for it: nothing to remove (and a remove of an unknown
+            // session is not something to try on firmware that asserts on unexpected BA requests).
+            *status = IWX_ADD_STA_SUCCESS;
+            return 0;
+        }
+        baidCmd.action = htole32(IWX_RX_BAID_ACTION_REMOVE);
+        if (iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP, IWX_RX_BAID_ALLOCATION_CONFIG_CMD) == 1) {
+            baidCmd.remove_v1.baid = htole32(uint32_t(stored - 1));
+        } else {
+            baidCmd.remove.sta_id_mask = htole32(1U << station);
+            baidCmd.remove.tid = htole32(tid);
+        }
+    }
+    uint32_t baid = IWX_RX_REORDER_DATA_INVALID_BAID;
+    bool refused = false;
+    const int err = awdlRxBaidCmd(sc, &baidCmd, &baid, &refused);
+    if (generation != sc->sc_generation)
+        return err ? err : ECANCELED;   // the firmware restarted meanwhile: its sessions, and this answer, are gone
+    if (err)
+        return err;                      // no usable answer: the slot fails, the record (if any) stays
+    if (!start) {
+        if (refused)
+            return EIO;                  // the firmware refused the remove: the session's state is unknown
+        awdlRxBaid[station][tid] = 0;
+        *status = IWX_ADD_STA_SUCCESS;
+        return 0;
+    }
+    if (refused || baid == IWX_RX_REORDER_DATA_INVALID_BAID || baid >= IWX_MAX_BAID) {
+        // The firmware's own answer: no session (no BAID left). Decline, as ADD_STA's IMMEDIATE_BA_FAILURE does.
+        *status = IWX_ADD_STA_IMMEDIATE_BA_FAILURE;
+        return 0;
+    }
+    awdlRxBaid[station][tid] = uint8_t(baid + 1);
+    *status = IWX_ADD_STA_SUCCESS | IWX_ADD_STA_BAID_VALID_MASK |
+        ((baid << IWX_ADD_STA_BAID_SHIFT) & IWX_ADD_STA_BAID_MASK);
+    return 0;
+}
+
+// With RX_BAID_ALLOCATION_CONFIG_CMD the BAIDs are the firmware's own objects, keyed by station mask: remove them
+// before the station goes, as mac80211 stops a station's sessions before Linux removes it. Every session recorded
+// for the station is removed, not only `tids` (the slot's view). Returns the first failure (the failed entries stay
+// recorded), or ECANCELED if the firmware restarted meanwhile (nothing more is touched: the new generation's
+// records are not this call's).
+int ItlIwx::
+awdlRxBaDropAll(struct iwx_softc *sc, uint8_t station, uint8_t tids)
+{
+    if (station >= IWX_STATION_COUNT || !isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT))
+        return 0;
+    const int gen = sc->sc_generation;
+    awdlRxBaidSync(gen);
+    int firstErr = 0;
+    for (uint8_t tid = 0; tid < IWX_MAX_TID_COUNT; ++tid) {
+        if (!(tids & (1U << tid)) && !awdlRxBaid[station][tid])
+            continue;
+        struct iwx_add_sta_cmd cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.sta_id = station;
+        cmd.remove_immediate_ba_tid = tid;
+        cmd.modify_mask = IWX_STA_MODIFY_REMOVE_BA_TID;
+        uint32_t status = IWX_ADD_STA_SUCCESS;
+        const int err = awdlRxBaSend(sc, &cmd, &status);
+        if (gen != sc->sc_generation)
+            return ECANCELED;
+        if (err && !firstErr)
+            firstErr = err;
+    }
+    return firstErr;
 }
 
 // Adds the slot's peer station for `peer`, bound to the listener. Nonzero on failure (awdlCoexBaFail).
@@ -12668,7 +12880,7 @@ awdlCoexBaRxPeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, int gen, uin
             cmd.remove_immediate_ba_tid = uint8_t(tid);
             cmd.modify_mask = IWX_STA_MODIFY_REMOVE_BA_TID;
             status = IWX_ADD_STA_SUCCESS;
-            err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+            err = awdlRxBaSend(sc, &cmd, &status);
             if (!stillOurs())
                 return false;
             if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
@@ -12721,7 +12933,7 @@ awdlCoexBaRxPeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, int gen, uin
             cmd.remove_immediate_ba_tid = request.tid;
             cmd.modify_mask = IWX_STA_MODIFY_REMOVE_BA_TID;
             status = IWX_ADD_STA_SUCCESS;
-            err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+            err = awdlRxBaSend(sc, &cmd, &status);
             if (!stillOurs())
                 return false;
             if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
@@ -12741,7 +12953,7 @@ awdlCoexBaRxPeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, int gen, uin
             cmd.rx_ba_window = htole16(request.window);
             cmd.modify_mask = IWX_STA_MODIFY_ADD_BA_TID;
             status = IWX_ADD_STA_SUCCESS;
-            err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+            err = awdlRxBaSend(sc, &cmd, &status);
             if (!stillOurs())
                 return false;
             awdlCoexBaStatus = err ? 0x80000000U | uint32_t(err) : status;
@@ -18993,6 +19205,7 @@ iwx_rm_sta(struct iwx_softc *sc, struct iwx_node *in)
         if (scdVer != 0 && scdVer != IWX_FW_CMD_VER_UNKNOWN &&
             awdlBaTxQueue >= 0 && awdlBaTxQueue < int(nitems(sc->txq)))
             (void)iwx_disable_txq(sc, kAwdlBaStationId, awdlBaTxQueue, sc->txq[awdlBaTxQueue].tid);
+        (void)awdlRxBaDropAll(sc, kAwdlBaStationId, uint8_t(awdlBaTids));   // best effort: the station goes anyway
         struct iwx_rm_sta_cmd removePeer;
         memset(&removePeer, 0, sizeof(removePeer));
         removePeer.sta_id = kAwdlBaStationId;
@@ -23200,7 +23413,7 @@ static void itlFwDiagPublish()
                   (unsigned long long)(itlFwLastRestartUS / 1000), itlFwDisables,
                   (unsigned long long)(itlFwLastDisableUS / 1000), itlFwCmdTimeouts,
                   itlFwLastTimeoutCmd, (unsigned long long)(itlFwLastTimeoutUS / 1000));
-    for (unsigned i = 1; i < 13 && used + 1 < sizeof(text); ++i)
+    for (unsigned i = 1; i < 16 && used + 1 < sizeof(text); ++i)
         awdlAppendFmt(text, sizeof(text), used, " %u", itlFwRestartSites[i]);
     root->setProperty("ITLFwRestarts", text);
     char rec[1400] = {};
@@ -26545,7 +26758,11 @@ awdlCoexTxSetup(struct iwx_softc *sc)
                     awdlCoexOrphanQueue = queue;
                     awdlCoexOrphanGen = gen;
                 } else {
+                    // Released by the firmware: free it too, as the other teardowns do. A ring only reset stays
+                    // allocated in txq[queue], and the station's next Block Ack queue given that number fails
+                    // "queue-not-free".
                     iwx_reset_tx_ring(sc, &sc->txq[queue]);
+                    iwx_free_tx_ring(sc, &sc->txq[queue]);
                 }
             }
         }
@@ -28305,7 +28522,7 @@ awdlBaHandle(struct iwx_softc *sc)
         cmd.remove_immediate_ba_tid = request.tid;
         cmd.modify_mask = IWX_STA_MODIFY_REMOVE_BA_TID;
         status = IWX_ADD_STA_SUCCESS;
-        err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+        err = awdlRxBaSend(sc, &cmd, &status);
         if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
             awdlBaSessionStatus = err ? 0x80000000U | uint32_t(err) : status;
             awdlBaFailed = true;
@@ -28328,7 +28545,7 @@ awdlBaHandle(struct iwx_softc *sc)
         cmd.rx_ba_window = htole16(request.window);
         cmd.modify_mask = IWX_STA_MODIFY_ADD_BA_TID;
         status = IWX_ADD_STA_SUCCESS;
-        err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+        err = awdlRxBaSend(sc, &cmd, &status);
         awdlBaSessionStatus = err ? 0x80000000U | uint32_t(err) : status;
         if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS || !(status & IWX_ADD_STA_BAID_VALID_MASK)) {
             awdlBaFailed = true;
@@ -32595,7 +32812,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         awdlCoexRtNoCh6 = PE_parse_boot_argn("-itlawdlrtnoch6", &dummy, sizeof(dummy));
         awdlSchedSp = itlResFlag("-itlschedsp", kItlResWork);
         awdlSchedStatusPublish();   // ITLAWDLSchedStatus from the start, "off (...)" included
-        itlFwCrashRec = itlResFlag("-itlfwcrashrec", kItlResDiag);
+        itlFwCrashRec = !PE_parse_boot_argn("-itlnofwcrashrec", &dummy, sizeof(dummy));
         itlRxDiag = itlResFlag("-itlrxdiag", 0);
         awdlAirtime = itlResFlag("-itlawdlairtime", kItlResDiag);
         awdlAmsduRx = PE_parse_boot_argn("-itlawdlamsdurx", &dummy, sizeof(dummy));
@@ -33038,6 +33255,9 @@ iwx_init_task(void *arg1)
 #else
         that->iwx_init(ifp);
 #endif
+    // The crash that caused this restart, if it was one: published now rather than at the next AWDL tick,
+    // which never comes while AWDL is idle.
+    itlFwDiagPublish();
     
     //    rw_exit(&sc->ioctl_rwl);
     splx(s);

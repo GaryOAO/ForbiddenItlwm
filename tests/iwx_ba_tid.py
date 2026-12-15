@@ -224,6 +224,7 @@ static bool awdlBaFilterOff = false;
 enum { kBaTxOff = 0 };
 static int awdlBaTxState = kBaTxOff;
 static int awdlBaTxQueue = -1;
+static uint32_t awdlBaTids;   // the monitor peer's receive sessions, dropped before its station (awdlRxBaDropAll)
 static uint64_t awdlBaTxLastAskUS = 0;
 static int awdlBaTxAsks = 0;
 static uint64_t awdlBaTxRestUntilUS = 0;
@@ -271,6 +272,9 @@ struct iwx_scd_queue_cfg_cmd {
 
 struct task {};
 struct taskq {};
+static void task_add(struct taskq *, struct task *) {}
+static unsigned g_test_restarts[16];
+static void itlFwNoteRestart(unsigned s) { if (s < 16) ++g_test_restarts[s]; }
 static taskq g_systq;
 static taskq *systq = &g_systq;
 
@@ -436,6 +440,7 @@ struct iwx_softc {
     struct ieee80211com sc_ic;
     int ns_nstate = IEEE80211_S_RUN;
     struct task ba_task;
+    struct task init_task;
     struct iwx_ba_task_data ba_rx;
     struct iwx_ba_task_data ba_tx;
     struct iwx_tid_data sc_tid_data[IWX_MAX_TID_COUNT + 1];
@@ -655,6 +660,7 @@ public:
     int iwx_flush_sta_tids(struct iwx_softc *, int, uint16_t);
     int iwx_disable_mgmt_queue(struct iwx_softc *) { return 0; }
     int iwx_disable_txq(struct iwx_softc *, int, int, uint8_t) { return 0; }
+    int awdlRxBaDropAll(struct iwx_softc *, uint8_t, uint8_t) { return 0; }
     int iwx_tvqm_alloc_txq(struct iwx_softc *, int, int);
     void iwx_tvqm_disable_txq(struct iwx_softc *, int, int, int);
     static void iwx_ba_lock_retry_timeout(void *);

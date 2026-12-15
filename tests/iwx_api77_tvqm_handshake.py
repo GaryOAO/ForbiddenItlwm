@@ -538,6 +538,7 @@ static uint32_t IWX_READ(iwx_softc *, uint32_t r) {
 static void IWX_WRITE(iwx_softc *, uint32_t, uint32_t) {}
 static void task_add(taskq *, task *t) { g_events.push_back(std::string("task_add:") + t->name); }
 static void itlFwNoteRestart(unsigned s) { g_events.push_back("fw_restart:" + std::to_string(s)); }
+static void itlFwDiagPublish() { g_events.push_back("fw_diag_publish"); }
 static void rfkillPollArm(iwx_softc *) {}
 static void ieee80211_set_link_state(ieee80211com *, int) { g_events.push_back("link_up"); }
 static unsigned ieee80211_chan2ieee(ieee80211com *, ieee80211_channel *) { return 149; }
@@ -653,6 +654,9 @@ static uint8_t g_phy_ver = 4;
 static int g_assign_qid = 2;
 static bool g_use_real_send_cmd = false;
 static bool g_fail_remove = false;
+// Runs while the rollback's or the disable's SCD_QUEUE_REMOVE waits (a restart or a device stop, say).
+static void (*g_during_remove)(iwx_softc *) = nullptr;
+static uint64_t *g_epoch = nullptr;
 static iwx_rx_packet g_resp_pkt;
 static uint32_t g_last_tx_flags = 0;
 
@@ -784,6 +788,7 @@ public:
             } else {
                 g_events.push_back("scd_v3_remove:tid=" + std::to_string(c->u.remove.tid));
                 if (g_fail_remove) g_resp_pkt.hdr.group_id = IWX_CMD_FAILED_MSK;
+                if (g_during_remove) g_during_remove(sc);
             }
             hcmd->resp_pkt = &g_resp_pkt;
             return 0;
@@ -1034,6 +1039,73 @@ int main() {
         assert((send_frame(0x88, 0x8e, true) & IWX_TX_FLAGS_HIGH_PRI) != 0);  // G2 prepended-mbuf
         assert((send_frame(0x08, 0x00, false) & IWX_TX_FLAGS_HIGH_PRI) == 0); // IPv4 normal data
         drv.iwx_free_tx_ring(sc, &sc->txq[1]);
+    }
+
+    // 7. codex review P0-1: a disable from an earlier generation (a task that slept through a restart) touches
+    //    nothing; a disable for a queue number that is another TID's, or that the station doesn't own, touches
+    //    nothing either. Only a mapping still naming the queue is cleared.
+    {
+        ItlIwx *drvp = new ItlIwx();   // the driver object is too large for main's frame many times over
+        ItlIwx &drv = *drvp;
+        DmaTag dma;
+        iwx_softc *sc = &drv.com;
+        sc->sc_dmat = &dma;
+        iwx_node bss{};
+        sc->sc_ic.ic_bss = &bss.in_ni;
+        sc->sc_flags = IWX_FLAG_STA_ACTIVE;
+        g_add_sta_ver = 12; g_scd_ver = 3; g_assign_qid = 2; g_fail_remove = false;
+        sc->first_data_qid = 1;
+        int q = drv.iwx_tvqm_alloc_txq(sc, 0, 0);
+        assert(q == 2 && sc->sc_tid_data[0].qid == 2 && sc->sc_tvqm_q_state[2] == IWX_TXQ_ACTIVE);
+        g_events.clear();
+        drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation - 1);         // stale generation
+        assert(sc->sc_tid_data[0].qid == 2 && sc->sc_tvqm_q_state[2] == IWX_TXQ_ACTIVE && g_events.empty());
+        drv.iwx_tvqm_disable_txq(sc, 3, 2, sc->sc_generation);             // queue 2 is TID 0's, not TID 3's
+        assert(sc->sc_tid_data[0].qid == 2 && sc->sc_tvqm_q_state[2] == IWX_TXQ_ACTIVE && g_events.empty());
+        drv.iwx_tvqm_disable_txq(sc, 0, 5, sc->sc_generation);             // never the station's (FREE)
+        assert(sc->sc_tid_data[0].qid == 2 && g_events.empty());
+        // A restart while the disable's remove waits: the new generation's state is left as it is.
+        g_during_remove = [](iwx_softc *s) { ++s->sc_generation; };
+        drv.iwx_tvqm_disable_txq(sc, 0, 2, sc->sc_generation);
+        g_during_remove = nullptr;
+        assert(sc->sc_tid_data[0].qid == IWX_INVALID_QUEUE);              // cleared before the wait, as its own
+        assert(sc->sc_tvqm_q_state[2] == IWX_TXQ_DISABLING);              // not freed or quarantined by the old call
+        drv.iwx_free_tx_ring(sc, &sc->txq[2]);
+        delete drvp;
+    }
+
+    // 8. codex review P0-4: a rollback whose remove fails after the device was stopped (dmaEpoch moved) writes no
+    //    queue table of the next generation and leaves recycling alone; one that fails while a stop is only starting
+    //    (generation moved, device not yet stopped) defers recycling but still records nothing.
+    {
+        for (int mode = 0; mode < 2; ++mode) {
+            ItlIwx *drvp = new ItlIwx();
+            ItlIwx &drv = *drvp;
+            DmaTag dma;
+            iwx_softc *sc = &drv.com;
+            sc->sc_dmat = &dma;
+            iwx_node bss{};
+            sc->sc_ic.ic_bss = &bss.in_ni;
+            sc->sc_flags = IWX_FLAG_STA_ACTIVE;
+            g_add_sta_ver = 12; g_scd_ver = 3; g_assign_qid = 2;
+            sc->first_data_qid = 1;
+            // Queue 2 is taken by a ring the station doesn't know: the enable fails "queue-not-free", then rolls back.
+            assert(drv.iwx_alloc_tx_ring(sc, &sc->txq[2], 2) == 0);
+            g_fail_remove = true;
+            g_epoch = &drv.dmaEpoch;
+            g_during_remove = mode == 0 ? [](iwx_softc *s) { ++s->sc_generation; ++*g_epoch; }   // device stopped
+                                        : [](iwx_softc *s) { ++s->sc_generation; };               // stop starting
+            const int before = sc->sc_orphan_quarantined_count;
+            const int err = drv.iwx_tvqm_enable_txq(sc, 0, 0, 16);
+            g_during_remove = nullptr;
+            g_fail_remove = false;
+            assert(err < 0);
+            assert(sc->sc_orphan_quarantined_count == before);
+            assert(sc->txq[2].qid == 2 && sc->sc_tvqm_q_state[2] == IWX_TXQ_FREE);   // the other ring is untouched
+            assert(dma.deferCount == (mode == 0 ? 0 : dma.deferCount) && (mode == 0 || dma.deferCount > 0));
+            drv.iwx_free_tx_ring(sc, &sc->txq[2]);
+            delete drvp;
+        }
     }
 
     std::puts("API 77 TVQM lifecycle, FW_ERR fast-abort, and 4-way handshake M2/SP/G2: passed");

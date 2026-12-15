@@ -563,6 +563,7 @@ static int awdlCoexPendingSlot = -1;
 static int awdlCoexOrphanQueue = -1;
 static int awdlCoexOrphanGen = -1;
 static int awdlBaTxQueue = -1;
+static uint32_t awdlBaTids;   // the monitor peer's receive sessions (awdlRxBaDropAll)
 static bool awdlSchedCh6Added = false;
 static bool awdlSchedHandleAdded = false;
 static bool awdlSchedSpActive = false;
@@ -743,6 +744,7 @@ public:
     uint8_t iwx_lookup_cmd_ver(struct iwx_softc *, uint8_t, uint8_t) { return 3; }
     int iwx_disable_mgmt_queue(struct iwx_softc *) { return 0; }
     int iwx_disable_txq(struct iwx_softc *, int, int, uint8_t) { return 0; }
+    int awdlRxBaDropAll(struct iwx_softc *, uint8_t, uint8_t) { return 0; }
     int iwx_phy_ctxt_cmd(struct iwx_softc *, struct iwx_phy_ctxt *, uint8_t, uint8_t, uint32_t, uint32_t) { return 0; }
     int awdlSchedSpCancel(struct iwx_softc *) { return 0; }
     int awdlCoexListener(struct iwx_softc *, bool) { return 0; }

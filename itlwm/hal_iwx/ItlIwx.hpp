@@ -569,6 +569,9 @@ public:
     int    awdlCoexBaRemovePeer(struct iwx_softc *, ItlAWDL::PeerSlot &);
     int    awdlCoexBaRemoveAllPeers(struct iwx_softc *);
     int    awdlCoexBaAddPeer(struct iwx_softc *, ItlAWDL::PeerSlot &, const uint8_t *);
+    int    awdlRxBaidCmd(struct iwx_softc *, const struct iwx_rx_baid_cfg_cmd *, uint32_t *baid, bool *refused);
+    int    awdlRxBaSend(struct iwx_softc *, const struct iwx_add_sta_cmd *, uint32_t *);
+    int    awdlRxBaDropAll(struct iwx_softc *, uint8_t station, uint8_t tids);
     bool   awdlCoexBaRxPeer(struct iwx_softc *, ItlAWDL::PeerSlot &, int, uint32_t, uint64_t);
     bool   awdlCoexBaTxPeer(struct iwx_softc *, ItlAWDL::PeerSlot &, int, uint32_t, uint64_t);
     bool   awdlBaAskPass(struct iwx_softc *, ItlAWDL::PeerSlot &, unsigned slot, uint64_t now);

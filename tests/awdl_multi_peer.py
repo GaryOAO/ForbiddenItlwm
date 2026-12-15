@@ -29,6 +29,10 @@ bodies = "\n".join([
     source[source.index("struct AwdlSendingPeer {"):source.index("\n};\n", source.index("struct AwdlSendingPeer {")) + 4],
     static("static bool awdlPeerAnyAdded()"),
     static("static void awdlCoexBaFail(ItlAWDL::PeerSlot &slot, int gen)"),
+    source[source.index("static uint8_t awdlRxBaid["):source.index("\n}\n", source.index("static void awdlRxBaidSync(")) + 3],
+    method("int ItlIwx::\nawdlRxBaidCmd("),
+    method("int ItlIwx::\nawdlRxBaSend("),
+    method("int ItlIwx::\nawdlRxBaDropAll("),
     method("int ItlIwx::\nawdlCoexBaRemovePeer("),
     method("int ItlIwx::\nawdlCoexBaAddPeer("),
     method("bool ItlIwx::\nawdlCoexBaRxPeer("),
@@ -47,6 +51,8 @@ program = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <string>
@@ -72,6 +78,30 @@ enum { IWX_ADD_STA = 0x18, IWX_REMOVE_STA = 0x19, IWX_STA_LINK = 0, IWX_STA_MODE
     kAwdlCoexMacId = 2, kCoexSlotBaAnswer = 3, kCoexSlotBaAsk, kCoexSlotDelba,
     IWX_STA_MODIFY_TID_DISABLE_TX = 0x2, IWX_DEFAULT_QUEUE_SIZE = 256, IWX_STA_FLG_DISABLE_TX = 1 << 4,
     IWX_CMD_ASYNC = 1, IWX_DATA_PATH_GROUP = 5, IWX_SCD_QUEUE_CONFIG_CMD = 0x17, IWX_FW_CMD_VER_UNKNOWN = 99 };
+// RX_BAID_ALLOCATION_CONFIG_CMD, which firmware with BAID_ML_SUPPORT (API 77) takes instead of ADD_STA's BA fields.
+#define isset(a, i) ((a)[(i) >> 3] & (1 << ((i) & 7)))
+#define setbit(a, i) ((a)[(i) >> 3] |= (1 << ((i) & 7)))
+#define IWX_WIDE_ID(g, c) (((g) << 8) | (c))
+enum { IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT = 63, IWX_RX_BAID_ALLOCATION_CONFIG_CMD = 0x16, IWX_RX_BAID_ACTION_ADD = 0,
+    IWX_RX_BAID_ACTION_REMOVE = 2, IWX_RX_REORDER_DATA_INVALID_BAID = 0x7f, IWX_MAX_BAID = 32, IWX_STATION_COUNT = 16,
+    IWX_MAX_TID_COUNT = 8, IWX_ADD_STA_BAID_MASK = 0x7f00, IWX_ADD_STA_BAID_SHIFT = 8, kBaidCmd = 0x516 };
+#define le32toh(x) (x)
+enum { IWX_CMD_WANT_RESP = 0x2, IWX_CMD_FAILED_MSK = 0x40 };
+struct iwx_cmd_header { uint8_t code, flags, idx, qid; } __attribute__((packed));
+struct iwx_rx_packet { uint32_t len_n_flags; struct { uint8_t cmd, group_id; uint16_t sequence; } hdr; uint8_t data[]; }
+    __attribute__((packed));
+static uint32_t iwx_rx_packet_payload_len(const iwx_rx_packet *p) { return p->len_n_flags; }
+struct iwx_host_cmd { const void *data[2]; iwx_rx_packet *resp_pkt; size_t resp_pkt_len; uint32_t flags; uint16_t len[2];
+    uint32_t id; };
+struct iwx_rx_baid_cfg_resp { uint32_t baid; } __attribute__((packed));
+struct iwx_rx_baid_cfg_cmd {
+    uint32_t action;
+    union {
+        struct { uint32_t sta_id_mask; uint8_t tid; uint8_t reserved[3]; uint16_t ssn, win_size; } __attribute__((packed)) alloc;
+        struct { uint32_t baid; } __attribute__((packed)) remove_v1;
+        struct { uint32_t sta_id_mask; uint32_t tid; } __attribute__((packed)) remove;
+    };
+} __attribute__((packed));
 enum { kCoexBaTxOff, kCoexBaTxAsking, kCoexBaTxAgreed, kCoexBaTxFailed, kCoexBaTxEnabling };
 constexpr uint8_t kAwdlBaStationId = 3, kAwdlBaTxTid = 0;
 constexpr uint32_t kAwdlBaTxAsksMax = 40;
@@ -87,7 +117,7 @@ struct iwx_add_sta_cmd { uint8_t add_modify; uint16_t tid_disable_tx; uint32_t m
 struct iwx_rm_sta_cmd { uint8_t sta_id; };
 struct iwx_tx_ring { int queued, cur; };
 struct ieee80211com { void *ic_bss = nullptr; };
-struct iwx_softc { int sc_generation = 7; iwx_tx_ring txq[8] = {}; ieee80211com sc_ic; };
+struct iwx_softc { int sc_generation = 7; iwx_tx_ring txq[8] = {}; ieee80211com sc_ic; uint8_t sc_enabled_capa[16] = {}; };
 static ItlAWDL::PeerSlot awdlPeers[ItlAWDL::kMaxPeerSlots];
 static ItlAWDL::PeerSlot &awdlPeer = awdlPeers[0];
 static unsigned awdlPeerSlotsUsable = 3;
@@ -150,6 +180,17 @@ static std::vector<std::vector<uint8_t>> sent;
 static int failAddFor = -1;     // ADD_STA (new station) fails for this station number
 static int nextQueue = 5, queueFail;
 static int declineBaFor = -1;   // ADD_BA_TID on this station answers "no room for another session"
+static int baidVer = 2;         // RX_BAID_ALLOCATION_CONFIG_CMD version (1 removes by BAID)
+static uint32_t nextBaid = 3;   // the BAID the next add gets
+struct BaidCmd { uint32_t action, staMask, tid, baid; uint16_t ssn, window; };
+static std::vector<BaidCmd> baidCmds;
+static unsigned addStaBaFields;  // ADD_STA commands that carried add/remove_immediate_ba_tid
+// How the firmware answers the next RX_BAID commands: normally; with its failure bit; with no packet; with an
+// answer of the wrong size; or not at all (the transport's timeout).
+enum BaidAnswer { kBaidNormal, kBaidFailedBit, kBaidNoPacket, kBaidBadLength, kBaidTimeout };
+static BaidAnswer baidAnswerAdd = kBaidNormal, baidAnswerRemove = kBaidNormal;
+static void (*duringBaid)() = nullptr;   // runs while an RX_BAID command waits (a restart, say)
+static unsigned freedResponses, allocatedResponses;
 static void (*duringAdd)(int station) = nullptr;   // runs while ADD_STA (new station) waits, as the gate lets RX in
 static unsigned rateInits, rateStation;
 class ItlIwx {
@@ -167,8 +208,55 @@ public:
         rateStation = awdlBaTlcStation;
         return 0;
     }
+    int iwx_send_cmd(iwx_softc *, iwx_host_cmd *hcmd) {
+        assert(hcmd->id == IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_RX_BAID_ALLOCATION_CONFIG_CMD));
+        assert((hcmd->flags & IWX_CMD_WANT_RESP) && hcmd->len[0] == sizeof(iwx_rx_baid_cfg_cmd));
+        const auto *b = static_cast<const iwx_rx_baid_cfg_cmd *>(hcmd->data[0]);
+        BaidCmd k{b->action, 0, 0, 0, 0, 0};
+        if (b->action == IWX_RX_BAID_ACTION_ADD) {
+            k.staMask = b->alloc.sta_id_mask;
+            k.tid = b->alloc.tid;
+            k.ssn = b->alloc.ssn;
+            k.window = b->alloc.win_size;
+        } else if (baidVer == 1) {
+            k.baid = b->remove_v1.baid;
+        } else {
+            k.staMask = b->remove.sta_id_mask;
+            k.tid = b->remove.tid;
+        }
+        baidCmds.push_back(k);
+        commands.push_back(Command{kBaidCmd, uint8_t(__builtin_ctz(k.staMask ? k.staMask : 1)), uint8_t(b->action),
+                                   uint8_t(k.tid), {}});
+        if (duringBaid)
+            duringBaid();
+        const BaidAnswer answer = b->action == IWX_RX_BAID_ACTION_ADD ? baidAnswerAdd : baidAnswerRemove;
+        hcmd->resp_pkt = nullptr;
+        if (answer == kBaidTimeout)
+            return EWOULDBLOCK;
+        if (answer == kBaidNoPacket)
+            return 0;
+        auto *pkt = static_cast<iwx_rx_packet *>(calloc(1, sizeof(iwx_rx_packet) + 8));
+        ++allocatedResponses;
+        pkt->len_n_flags = answer == kBaidBadLength ? 2 : sizeof(iwx_rx_baid_cfg_resp);
+        pkt->hdr.group_id = answer == kBaidFailedBit ? IWX_CMD_FAILED_MSK : 0;
+        // The firmware answers with the BAID (the add) or 0; "no room" is the invalid BAID.
+        uint32_t baid = 0;
+        if (b->action == IWX_RX_BAID_ACTION_ADD)
+            baid = (declineBaFor >= 0 && k.staMask == (1U << declineBaFor)) ? uint32_t(IWX_RX_REORDER_DATA_INVALID_BAID) :
+                nextBaid++;
+        memcpy(pkt->data, &baid, sizeof(baid));
+        hcmd->resp_pkt = pkt;
+        return 0;
+    }
+    void iwx_free_resp(iwx_softc *, iwx_host_cmd *hcmd) {
+        free(hcmd->resp_pkt);
+        hcmd->resp_pkt = nullptr;
+        ++freedResponses;
+    }
     int iwx_send_cmd_pdu_status(iwx_softc *, int id, size_t, const void *data, uint32_t *status) {
+        assert(id == IWX_ADD_STA);
         const auto *c = static_cast<const iwx_add_sta_cmd *>(data);
+        addStaBaFields += c->modify_mask == IWX_STA_MODIFY_ADD_BA_TID || c->modify_mask == IWX_STA_MODIFY_REMOVE_BA_TID;
         Command k{id, c->sta_id, c->modify_mask, c->modify_mask == IWX_STA_MODIFY_ADD_BA_TID ? c->add_immediate_ba_tid :
                   c->modify_mask == IWX_STA_MODIFY_TID_DISABLE_TX ? uint8_t(c->tid_disable_tx & 1) :
                   c->remove_immediate_ba_tid, {}};
@@ -201,7 +289,9 @@ public:
     int g_scd_ver = IWX_FW_CMD_VER_UNKNOWN;
     int g_disable_txq_err = 0;
     int iwx_flush_sta_tids(iwx_softc *, int, int) { return 0; }
-    uint8_t iwx_lookup_cmd_ver(iwx_softc *, uint8_t, uint8_t) { return uint8_t(g_scd_ver); }
+    uint8_t iwx_lookup_cmd_ver(iwx_softc *, uint8_t, uint8_t cmd) {
+        return uint8_t(cmd == IWX_RX_BAID_ALLOCATION_CONFIG_CMD ? baidVer : g_scd_ver);
+    }
     int iwx_disable_txq(iwx_softc *, int, int, uint8_t) { return g_disable_txq_err; }
     void iwx_reset_tx_ring(iwx_softc *, iwx_tx_ring *) {}
     void iwx_free_tx_ring(iwx_softc *, iwx_tx_ring *) {}
@@ -212,6 +302,9 @@ public:
         sent.push_back(std::vector<uint8_t>(frame, frame + length));
         return true;
     }
+    int awdlRxBaidCmd(iwx_softc *, const iwx_rx_baid_cfg_cmd *, uint32_t *, bool *);
+    int awdlRxBaSend(iwx_softc *, const iwx_add_sta_cmd *, uint32_t *);
+    int awdlRxBaDropAll(iwx_softc *, uint8_t station, uint8_t tids);
     int awdlCoexBaRemovePeer(iwx_softc *, ItlAWDL::PeerSlot &);
     int awdlCoexBaAddPeer(iwx_softc *, ItlAWDL::PeerSlot &, const uint8_t *);
     bool awdlCoexBaRxPeer(iwx_softc *, ItlAWDL::PeerSlot &, int, uint32_t, uint64_t);
@@ -263,6 +356,14 @@ static void reset() {
     sent.clear();
     failAddFor = -1;
     declineBaFor = -1;
+    baidVer = 2;
+    nextBaid = 3;
+    baidCmds.clear();
+    addStaBaFields = 0;
+    baidAnswerAdd = baidAnswerRemove = kBaidNormal;
+    duringBaid = nullptr;
+    memset(awdlRxBaid, 0, sizeof(awdlRxBaid));
+    awdlRxBaidGen = -1;
     duringAdd = nullptr;
     awdlCoexBaFailedGen = -1;
     awdlPeerSlotsUsable = 3;
@@ -672,6 +773,194 @@ int main() {
         early.cached(nullptr, 0, quiet, 0);                                // expired by a pass at uptime 0
         assert(early.next(nullptr, 0, 0) && early.wanting() == 1);
     }
+    // Firmware with BAID_ML_SUPPORT (API 77): the peers' receive sessions go through RX_BAID_ALLOCATION_CONFIG_CMD and
+    // never through ADD_STA's BA fields, which made that firmware assert (UMAC 0x20103121, station in data1) right after
+    // an AWDL peer's ADDBA (live capture 2026-12-15: both joins). Same answers and bookkeeping as before.
+    reset();
+    setbit(hardware.sc_enabled_capa, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT);
+    {
+        const uint32_t declinedBefore = awdlCoexBaRxDeclined;
+        assert(deliver(request(10, 0, 1)) && deliver(request(11, 0, 2)) && deliver(request(11, 5, 3)));
+        settle();
+        assert(awdlPeers[0].added && awdlPeers[1].added && !awdlPeers[2].added);
+        assert(addStaBaFields == 0);                                           // not one ADD_STA BA field
+        assert(count(0x18, 3, 0) == 1 && count(0x18, 5, 0) == 1);             // the stations still come by ADD_STA
+        assert(count(kBaidCmd, 3, IWX_RX_BAID_ACTION_ADD) == 1 && count(kBaidCmd, 5, IWX_RX_BAID_ACTION_ADD) == 2);
+        for (const auto &b : baidCmds)
+            assert(b.action == IWX_RX_BAID_ACTION_ADD && b.window == 64 &&
+                   (b.staMask == 1U << 3 || b.staMask == 1U << 5) && b.tid < 8);
+        assert(awdlPeers[0].rxTids == 0x01 && awdlPeers[1].rxTids == 0x21);
+        assert(sent.size() == 3 && awdlCoexBaRxDeclined == declinedBefore);
+        // The idle further slot: its sessions are removed (by station and TID, version 2) before its station.
+        clockUS += 61000000ULL;
+        for (unsigned i = 0; i < 2; ++i) {
+            for (unsigned t = 0; t < 8; ++t)
+                if (awdlPeers[i].rxTids & (1U << t))
+                    awdlPeers[i].rxTidLastUS[t] = clockUS - 61000000ULL;
+            awdlPeers[i].lastUS = clockUS - 61000000ULL;
+        }
+        for (int round = 0; round < 12; ++round) {
+            settle();
+            clockUS += 1000000ULL;
+        }
+        assert(awdlPeers[0].added && !awdlPeers[1].added);
+        assert(addStaBaFields == 0 && count(kBaidCmd, 5, IWX_RX_BAID_ACTION_REMOVE) == 2 && count(0x19, 5) == 1);
+        size_t lastRemove = 0, removeSta = 0;
+        for (size_t i = 0; i < commands.size(); ++i) {
+            if (commands[i].id == kBaidCmd && commands[i].sta == 5 && commands[i].mask == IWX_RX_BAID_ACTION_REMOVE)
+                lastRemove = i;
+            if (commands[i].id == 0x19 && commands[i].sta == 5)
+                removeSta = i;
+        }
+        assert(lastRemove < removeSta);
+        unsigned removedTids = 0;
+        for (const auto &b : baidCmds)
+            if (b.action == IWX_RX_BAID_ACTION_REMOVE) {
+                assert((b.staMask == 1U << 5 || b.staMask == 1U << 3) && b.tid < 8);   // slot 0's idle session too
+                if (b.staMask == 1U << 5)
+                    removedTids |= 1U << b.tid;
+            }
+        assert(removedTids == 0x21);
+    }
+    ++cases;
+    // The firmware has no BAID left (answers the invalid BAID): the peer is declined, as with ADD_STA's
+    // IMMEDIATE_BA_FAILURE, and nothing is removed for it later.
+    reset();
+    setbit(hardware.sc_enabled_capa, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT);
+    declineBaFor = 3;
+    {
+        const uint32_t declinedBefore = awdlCoexBaRxDeclined;
+        assert(deliver(request(10, 0, 1)));
+        settle();
+        assert(awdlPeers[0].added && awdlPeers[0].rxTids == 0 && awdlCoexBaRxDeclined == declinedBefore + 1);
+        assert(count(kBaidCmd, 3, IWX_RX_BAID_ACTION_ADD) >= 1 && addStaBaFields == 0);
+        const size_t before = baidCmds.size();
+        driver.awdlRxBaDropAll(&hardware, 3, 0xff);
+        assert(baidCmds.size() == before);                                     // nothing of ours to remove
+    }
+    ++cases;
+    // Version 1 removes by the BAID the add got; a station's removal takes its sessions with it.
+    reset();
+    setbit(hardware.sc_enabled_capa, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT);
+    baidVer = 1;
+    nextBaid = 9;
+    {
+        assert(deliver(request(10, 0, 1)) && deliver(request(11, 6, 2)));
+        settle();
+        assert(awdlPeers[1].added && awdlPeers[1].rxTids == 0x40 && awdlPeers[1].station == 5);
+        uint32_t baid = 0xff;
+        for (const auto &b : baidCmds)
+            if (b.action == IWX_RX_BAID_ACTION_ADD && b.staMask == 1U << 5)
+                baid = b.baid;
+        (void)baid;
+        // The add for station 5 came second: BAID 10.
+        assert(driver.awdlCoexBaRemovePeer(&hardware, awdlPeers[1]) == 0);
+        assert(!baidCmds.empty() && baidCmds.back().action == IWX_RX_BAID_ACTION_REMOVE && baidCmds.back().baid == 10);
+        assert(!commands.empty() && commands.back().id == 0x19 && commands.back().sta == 5);
+        const size_t before = baidCmds.size();
+        driver.awdlRxBaDropAll(&hardware, 5, 0x40);                            // already gone: no second remove
+        assert(baidCmds.size() == before);
+    }
+    ++cases;
+    // After a firmware restart (new generation) the old BAIDs are gone with it: no remove is sent for them.
+    reset();
+    setbit(hardware.sc_enabled_capa, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT);
+    {
+        assert(deliver(request(10, 0, 1)));
+        settle();
+        assert(awdlPeers[0].rxTids == 0x01);
+        const size_t before = baidCmds.size();
+        ++hardware.sc_generation;
+        driver.awdlRxBaDropAll(&hardware, 3, 0x01);
+        assert(baidCmds.size() == before);
+        hardware.sc_generation = 7;
+    }
+    ++cases;
+    // How the firmware's answer to an add is read: only its own refusal (failure bit, or no BAID) declines the
+    // request; no answer, a timeout or an answer of the wrong size is an error, which fails the slot instead of
+    // passing for a refusal (codex review P0-2). Every answer packet is freed.
+    {
+        const struct { BaidAnswer answer; bool declined; uint32_t status; } rows[] = {
+            {kBaidFailedBit, true, 0}, {kBaidTimeout, false, 0x80000000U | EWOULDBLOCK},
+            {kBaidNoPacket, false, 0x80000000U | EIO}, {kBaidBadLength, false, 0x80000000U | EPROTO},
+        };
+        for (const auto &row : rows) {
+            reset();
+            setbit(hardware.sc_enabled_capa, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT);
+            baidAnswerAdd = row.answer;
+            const uint32_t declinedBefore = awdlCoexBaRxDeclined;
+            assert(deliver(request(10, 0, 1)));
+            pass();
+            assert(awdlPeers[0].added && awdlPeers[0].rxTids == 0 && !awdlRxBaid[3][0]);
+            if (row.declined) {
+                assert(awdlCoexBaRxDeclined == declinedBefore + 1 && awdlCoexBaFailedGen != hardware.sc_generation);
+            } else {
+                assert(awdlCoexBaRxDeclined == declinedBefore && awdlCoexBaFailedGen == hardware.sc_generation);
+                assert(awdlCoexBaStatus == row.status);
+            }
+            assert(allocatedResponses == freedResponses);
+            ++cases;
+        }
+    }
+    // A remove the firmware refuses keeps the session recorded and fails the slot, so its station isn't reused this
+    // generation; a later add for the same station and TID removes the recorded session first (codex review P0-3).
+    reset();
+    setbit(hardware.sc_enabled_capa, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT);
+    {
+        assert(deliver(request(10, 0, 1)) && deliver(request(11, 0, 2)));
+        settle();
+        assert(awdlPeers[1].station == 5 && awdlPeers[1].rxTids == 0x01 && awdlRxBaid[5][0]);
+        baidAnswerRemove = kBaidFailedBit;
+        assert(driver.awdlCoexBaRemovePeer(&hardware, awdlPeers[1]) == EIO);
+        assert(awdlPeers[1].failedGen == hardware.sc_generation && awdlRxBaid[5][0]);
+        assert(!commands.empty() && commands.back().id == 0x19 && commands.back().sta == 5);   // the station still goes
+        baidAnswerRemove = kBaidNormal;
+        iwx_add_sta_cmd add{};
+        add.sta_id = 5;
+        add.add_immediate_ba_tid = 0;
+        add.rx_ba_window = 64;
+        add.modify_mask = IWX_STA_MODIFY_ADD_BA_TID;
+        uint32_t status = 0;
+        const size_t before = baidCmds.size();
+        assert(driver.awdlRxBaSend(&hardware, &add, &status) == 0 && (status & IWX_ADD_STA_BAID_VALID_MASK));
+        assert(baidCmds.size() == before + 2 && baidCmds[before].action == IWX_RX_BAID_ACTION_REMOVE &&
+               baidCmds[before].staMask == 1U << 5 && baidCmds[before + 1].action == IWX_RX_BAID_ACTION_ADD);
+        // ... and if that first remove fails, so does the add, without asking the firmware for a second session.
+        baidAnswerRemove = kBaidTimeout;
+        const size_t before2 = baidCmds.size();
+        assert(driver.awdlRxBaSend(&hardware, &add, &status) == EWOULDBLOCK);
+        assert(baidCmds.size() == before2 + 1 && baidCmds.back().action == IWX_RX_BAID_ACTION_REMOVE && awdlRxBaid[5][0]);
+        assert(allocatedResponses == freedResponses);
+    }
+    ++cases;
+    // A restart while the removals wait: the rest of the old generation's removals are dropped and the new
+    // generation's records are left alone (codex review P0-3).
+    reset();
+    setbit(hardware.sc_enabled_capa, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT);
+    {
+        assert(deliver(request(10, 0, 1)) && deliver(request(11, 0, 2)) && deliver(request(11, 5, 3)));
+        settle();
+        assert(awdlPeers[1].rxTids == 0x21 && awdlRxBaid[5][0] && awdlRxBaid[5][5]);
+        duringBaid = [] {
+            ++hardware.sc_generation;                                  // the firmware restarts meanwhile ...
+            awdlRxBaidSync(hardware.sc_generation);
+            awdlRxBaid[5][5] = 7;                                      // ... and the new generation records a session
+            duringBaid = nullptr;
+        };
+        const size_t before = baidCmds.size();
+        assert(driver.awdlRxBaDropAll(&hardware, 5, 0x21) == ECANCELED);
+        assert(baidCmds.size() == before + 1 && awdlRxBaid[5][5] == 7 && awdlRxBaidGen == hardware.sc_generation);
+        hardware.sc_generation = 7;
+    }
+    ++cases;
+    // Firmware without it (API 68) keeps ADD_STA's BA fields and sends no RX_BAID command.
+    reset();
+    {
+        assert(deliver(request(10, 0, 1)));
+        settle();
+        assert(awdlPeers[0].rxTids == 0x01 && addStaBaFields == 1 && baidCmds.empty());
+    }
+    ++cases;
     // P2-B: awdlCoexBaRemovePeer() propagates non-zero iwx_disable_txq() error under SCD v3
     {
         ItlAWDL::PeerSlot p{};

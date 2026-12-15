@@ -181,7 +181,16 @@ struct iwx_tx_ring {
 };
 struct TidData { int qid = -1; };
 struct ieee80211com { int ic_opmode = IEEE80211_M_STA; int ic_state = IEEE80211_S_RUN; };
+// Restart requests from the extracted code (undrain failure, rollback without room): recorded, not run.
+struct itl_test_task { const char *name; };
+struct itl_test_taskq {};
+static itl_test_taskq g_test_systq;
+static itl_test_taskq *const systq = &g_test_systq;
+static unsigned g_test_restarts[16];
+static void itlFwNoteRestart(unsigned s) { if (s < 16) ++g_test_restarts[s]; }
+static void task_add(itl_test_taskq *, itl_test_task *) {}
 struct iwx_softc {
+    itl_test_task init_task{"init"};
     DmaTag *sc_dmat = nullptr;
     ieee80211com sc_ic;
     int sc_generation = 1;

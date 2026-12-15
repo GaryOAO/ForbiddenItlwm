@@ -32,7 +32,7 @@ for fn_sig in (
     assert "iwx_disable_txq(" in fn_body, f"missing iwx_disable_txq in {fn_sig}"
     assert fn_body.index("iwx_disable_txq(") < fn_body.index("IWX_REMOVE_STA"), f"iwx_disable_txq must run before IWX_REMOVE_STA in {fn_sig}"
     if "awdlCoexBaRemovePeer" in fn_sig:
-        assert "return flushErr ? flushErr : (disErr ? disErr : rmErr);" in fn_body
+        assert "return flushErr ? flushErr : (disErr ? disErr : (rmErr ? rmErr : baidErr));" in fn_body
 
 
 rx_pkt_src = extract_fn(iwx_src, "void ItlIwx::\niwx_rx_pkt(")
@@ -378,6 +378,7 @@ static bool awdlCoexTx = false;
 static bool awdlCoexData = false;
 static bool awdlBaStationAdded = false;
 static int awdlBaGeneration = 0, awdlBaResponseLength = 0, awdlBaTxState = 0, awdlBaTxQueue = -1;
+static uint32_t awdlBaTids;   // the monitor peer's receive sessions (awdlRxBaDropAll)
 static uint64_t awdlBaTxLastAskUS = 0, awdlBaTxRestUntilUS = 0;
 static unsigned awdlBaTxAsks = 0, awdlBaTxToken = 0;
 static bool awdlBaPeerAccepted = false, awdlBaFilterOff = false;
@@ -393,7 +394,16 @@ static bool awdlCoexBaQueueCurrent(int, const void *, const void *, int) {
 }
 static void awdlLog(...) {}
 
+// Restart requests from the extracted code (undrain failure, rollback without room): recorded, not run.
+struct itl_test_task { const char *name; };
+struct itl_test_taskq {};
+static itl_test_taskq g_test_systq;
+static itl_test_taskq *const systq = &g_test_systq;
+static unsigned g_test_restarts[16];
+static void itlFwNoteRestart(unsigned s) { if (s < 16) ++g_test_restarts[s]; }
+static void task_add(itl_test_taskq *, itl_test_task *) {}
 struct iwx_softc {
+    itl_test_task init_task{"init"};
     struct ieee80211com sc_ic;
     int sc_generation = 1;
     int sc_device_family = IWX_DEVICE_FAMILY_AX210;
@@ -536,6 +546,7 @@ struct ItlIwx {
     int iwx_tvqm_enable_txq(struct iwx_softc *, int, int, uint32_t, int = IWX_STATION_ID, const CoexBaQueueOwner * = nullptr);
     void iwx_tvqm_disable_txq(struct iwx_softc *, int, int, int);
     int iwx_disable_txq(struct iwx_softc *, int, int, uint8_t);
+    int awdlRxBaDropAll(struct iwx_softc *, uint8_t, uint8_t) { return 0; }
     int iwx_disable_mgmt_queue(struct iwx_softc *);
     int iwx_rm_sta(struct iwx_softc *, struct iwx_node *);
     int iwx_schedule_protect_session(struct iwx_softc *, struct iwx_node *, uint32_t);
