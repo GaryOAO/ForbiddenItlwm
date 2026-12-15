@@ -21062,9 +21062,9 @@ iwx_mac_ctxt_cmd_fill_sta(struct iwx_softc *sc, struct iwx_node *in,
         sta->assoc_beacon_arrive_time = htole32(ni->ni_rstamp);
     }
     sta->bi = htole32(ni->ni_intval);
-    sta->bi_reciprocal = htole32(iwx_reciprocal(ni->ni_intval));
+    sta->reserved1 = 0;
     sta->dtim_interval = htole32(ni->ni_intval * ni->ni_dtimperiod);
-    sta->dtim_reciprocal = htole32(iwx_reciprocal(sta->dtim_interval));
+    sta->data_policy = htole32(0);
     sta->listen_interval = htole32(10);
     sta->assoc_id = htole32(IEEE80211_AID(ni->ni_associd));
 }
@@ -21108,15 +21108,13 @@ iwx_mac_ctxt_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action,
         if (awdlBaMacType == IWX_FW_MAC_TYPE_IBSS) {
             // No beacon template is ever sent, so this context shouldn't beacon.
             cmd.ibss.bi = htole32(100);
-            cmd.ibss.bi_reciprocal = htole32(iwx_reciprocal(100));
         } else if (awdlBaMacType) {
             // Associated, so the firmware treats the peer's sessions as live. No AP exists
             // here, so there are no beacons, and nothing in monitor mode acts on missing them.
             cmd.sta.is_assoc = htole32(action != IWX_FW_CTXT_ACTION_ADD);
             cmd.sta.bi = htole32(100);
-            cmd.sta.bi_reciprocal = htole32(iwx_reciprocal(100));
             cmd.sta.dtim_interval = htole32(100);
-            cmd.sta.dtim_reciprocal = htole32(iwx_reciprocal(100));
+            cmd.sta.data_policy = htole32(0);
             cmd.sta.listen_interval = htole32(10);
             cmd.sta.assoc_id = htole32(1);
         }

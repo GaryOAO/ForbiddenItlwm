@@ -35,7 +35,7 @@ struct iwx_node { Phy *in_phyctxt=nullptr; };
 struct ieee80211com { ieee80211_node *ic_bss=nullptr; uint8_t ic_myaddr[6]={0,1,2,3,4,5}; };
 struct iwx_softc { ieee80211com sc_ic; int sc_generation=1; };
 static unsigned ieee80211_chan2ieee(ieee80211com*,const ieee80211_channel *p){return p->number;}
-struct iwx_mac_ctx_cmd { uint32_t id_and_color,action,mac_type,tsf_id; uint8_t node_addr[6],bssid_addr[6];uint32_t cck_rates,ofdm_rates,filter_flags; struct { uint32_t is_assoc,bi,bi_reciprocal,dtim_interval,dtim_reciprocal,listen_interval,assoc_id; } sta; };
+struct iwx_mac_ctx_cmd { uint32_t id_and_color,action,mac_type,tsf_id; uint8_t node_addr[6],bssid_addr[6];uint32_t cck_rates,ofdm_rates,filter_flags; struct { uint32_t is_assoc,bi,reserved1,dtim_interval,data_policy,listen_interval,assoc_id; } sta; };
 enum { IWX_FW_CTXT_ACTION_ADD=1,IWX_FW_CTXT_ACTION_MODIFY=2,IWX_FW_CTXT_ACTION_REMOVE=3,IWX_FW_MAC_TYPE_LISTENER=4,IWX_FW_MAC_TYPE_P2P_DEVICE=6,IWX_FW_MAC_TYPE_P2P_STA=7,IWX_TSF_ID_B=1,IWX_MAC_CONTEXT_CMD=77,kAwdlCoexMacId=1,kCoexBaTxAsking=1,kCoexBaTxAgreed=2 };
 enum { IWX_MAC_FILTER_IN_PROMISC=1,IWX_MAC_FILTER_IN_CONTROL_AND_MGMT=2,IWX_MAC_FILTER_ACCEPT_GRP=4,IWX_MAC_FILTER_IN_BEACON=64,IWX_MAC_FILTER_IN_PROBE_REQUEST=4096 };
 static bool awdlCoexAddrKnown=true,awdlCoexBaFilterOff=false,awdlCoexBaTxEnabled=true,awdlCoexPromiscLive=false,awdlCoexPromiscUncertain=false;
@@ -51,7 +51,6 @@ static void iwx_ack_rates(iwx_softc*,iwx_node*,int *cck,int *ofdm){*cck=15;*ofdm
 static int injected; static iwx_mac_ctx_cmd submitted;
 static bool awdlSchedP2pDev=false,awdlSchedP2pDevFellBack=false; static int awdlSchedP2pDevStatus;
 static uint32_t awdlSchedListenerType=IWX_FW_MAC_TYPE_P2P_DEVICE;
-static inline uint32_t iwx_reciprocal(uint32_t v){return v?0xffffffffU/v:0;}
 static bool controlWantedFlag=false,awdlCoexControlRxRestorePending=false;
 static uint64_t controlDeadline=0;
 static bool awdlControlReceiveProbeWanted(iwx_softc*,uint64_t now){return controlWantedFlag&&now<controlDeadline;}

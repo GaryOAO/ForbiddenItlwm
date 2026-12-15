@@ -4771,9 +4771,9 @@ struct iwx_sf_cfg_cmd {
  * @beacon_time: beacon transmit time in system time
  * @beacon_tsf: beacon transmit time in TSF
  * @bi: beacon interval in TU
- * @bi_reciprocal: 2^32 / bi
+ * @reserved1: reserved
  * @dtim_interval: dtim transmit time in TU
- * @dtim_reciprocal: 2^32 / dtim_interval
+ * @reserved2: reserved
  * @mcast_qid: queue ID for multicast traffic
  *    NOTE: obsolete from VER2 and on
  * @beacon_template: beacon template ID
@@ -4782,9 +4782,9 @@ struct iwx_mac_data_ap {
     uint32_t beacon_time;
     uint64_t beacon_tsf;
     uint32_t bi;
-    uint32_t bi_reciprocal;
+    uint32_t reserved1;
     uint32_t dtim_interval;
-    uint32_t dtim_reciprocal;
+    uint32_t reserved2;
     uint32_t mcast_qid;
     uint32_t beacon_template;
 } __packed; /* AP_MAC_DATA_API_S_VER_2 */
@@ -4794,16 +4794,24 @@ struct iwx_mac_data_ap {
  * @beacon_time: beacon transmit time in system time
  * @beacon_tsf: beacon transmit time in TSF
  * @bi: beacon interval in TU
- * @bi_reciprocal: 2^32 / bi
+ * @reserved: reserved
  * @beacon_template: beacon template ID
  */
 struct iwx_mac_data_ibss {
     uint32_t beacon_time;
     uint64_t beacon_tsf;
     uint32_t bi;
-    uint32_t bi_reciprocal;
+    uint32_t reserved;
     uint32_t beacon_template;
 } __packed; /* IBSS_MAC_DATA_API_S_VER_1 */
+
+#define IWX_MAC_DATA_POLICY_TWT_SUPPORTED               (1 << 0)
+#define IWX_MAC_DATA_POLICY_MORE_DATA_ACK_SUPPORTED     (1 << 1)
+#define IWX_MAC_DATA_POLICY_FLEXIBLE_TWT_SUPPORTED      (1 << 2)
+#define IWX_MAC_DATA_POLICY_PROTECTED_TWT_SUPPORTED     (1 << 3)
+#define IWX_MAC_DATA_POLICY_BROADCAST_TWT_SUPPORTED     (1 << 4)
+#define IWX_MAC_DATA_POLICY_COEX_HIGH_PRIORITY_ENABLE   (1 << 5)
+#define IWX_MAC_DATA_POLICY_VALID_MASK                  0x3fU
 
 /**
  * struct iwx_mac_data_sta - configuration data for station MAC context
@@ -4811,24 +4819,25 @@ struct iwx_mac_data_ibss {
  * @dtim_time: DTIM arrival time in system time
  * @dtim_tsf: DTIM arrival time in TSF
  * @bi: beacon interval in TU, applicable only when associated
- * @bi_reciprocal: 2^32 / bi , applicable only when associated
+ * @reserved1: reserved (must be 0; replaced bi_reciprocal in VER_2)
  * @dtim_interval: DTIM interval in TU, applicable only when associated
- * @dtim_reciprocal: 2^32 / dtim_interval , applicable only when associated
+ * @data_policy: IWX_MAC_DATA_POLICY_* bitmask (replaced dtim_reciprocal in VER_2)
  * @listen_interval: in beacon intervals, applicable only when associated
  * @assoc_id: unique ID assigned by the AP during association
+ * @assoc_beacon_arrive_time: system time of first beacon after association
  */
 struct iwx_mac_data_sta {
     uint32_t is_assoc;
     uint32_t dtim_time;
     uint64_t dtim_tsf;
     uint32_t bi;
-    uint32_t bi_reciprocal;
+    uint32_t reserved1;
     uint32_t dtim_interval;
-    uint32_t dtim_reciprocal;
+    uint32_t data_policy;
     uint32_t listen_interval;
     uint32_t assoc_id;
     uint32_t assoc_beacon_arrive_time;
-} __packed; /* IWX_STA_MAC_DATA_API_S_VER_1 */
+} __packed; /* IWX_STA_MAC_DATA_API_S_VER_2 */
 
 /**
  * struct iwx_mac_data_go - configuration data for P2P GO MAC context
@@ -4852,7 +4861,7 @@ struct iwx_mac_data_go {
 struct iwx_mac_data_p2p_sta {
     struct iwx_mac_data_sta sta;
     uint32_t ctwin;
-} __packed; /* P2P_STA_MAC_DATA_API_S_VER_1 */
+} __packed; /* P2P_STA_MAC_DATA_API_S_VER_2 */
 
 /**
  * struct iwx_mac_data_pibss - Pseudo IBSS config data

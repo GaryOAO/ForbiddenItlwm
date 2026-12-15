@@ -382,10 +382,11 @@ struct iwx_ac_qos {
     uint16_t edca_txop;
 } __packed;
 struct iwx_mac_data_ibss {
-    uint32_t is_short_ssid;
-    uint32_t beacon_interval;
+    uint32_t beacon_time;
+    uint64_t beacon_tsf;
     uint32_t bi;
-    uint32_t bi_reciprocal;
+    uint32_t reserved;
+    uint32_t beacon_template;
 } __packed;
 struct iwx_mac_ctx_cmd {
     uint32_t id_and_color;
@@ -719,7 +720,8 @@ int main() {
         assert(cmd->sta.dtim_tsf == 0);
         assert(cmd->sta.assoc_beacon_arrive_time == 0);
         assert(cmd->sta.listen_interval == 10);
-        assert(cmd->sta.bi_reciprocal == iwx_reciprocal(100));
+        assert(cmd->sta.reserved1 == 0);
+        assert(cmd->sta.data_policy == 0);
 
         // Assoc call with missing dtimperiod: still fills STA + keeps FILTER_IN_BEACON
         bss.in_ni.ni_dtimperiod = 0;
@@ -730,12 +732,17 @@ int main() {
         assert(cmd->sta.assoc_id == 7);
         assert(cmd->sta.assoc_beacon_arrive_time == 123456);
         assert(cmd->sta.dtim_time == 123456 + 100 * IEEE80211_DUR_TU);
+        assert(cmd->sta.reserved1 == 0);
+        assert(cmd->sta.data_policy == 0);
 
-        // Assoc call with dtimperiod = 2: no FILTER_IN_BEACON, DTIM fields populated
-        bss.in_ni.ni_dtimperiod = 2;
+        // Assoc call with dtimperiod = 3 (dtim_interval = 300): no FILTER_IN_BEACON, VER_2 data_policy == 0
+        bss.in_ni.ni_dtimperiod = 3;
         assert(drv.iwx_mac_ctxt_cmd(sc, &bss, IWX_FW_CTXT_ACTION_MODIFY, 1) == 0);
         cmd = (const iwx_mac_ctx_cmd *)drv.cmds.back().payload.data();
         assert((cmd->filter_flags & IWX_MAC_FILTER_IN_BEACON) == 0);
+        assert(cmd->sta.dtim_interval == 300);
+        assert(cmd->sta.reserved1 == 0);
+        assert(cmd->sta.data_policy == 0);
         assert(cmd->sta.dtim_time == 123456 + 100 * IEEE80211_DUR_TU);
         assert(cmd->sta.dtim_tsf == tsf + 100 * IEEE80211_DUR_TU);
     }
