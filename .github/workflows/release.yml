@@ -144,6 +144,12 @@ jobs:
       - name: Checkout ForbiddenItlwm
         uses: actions/checkout@v4
 
+      - name: Generate FwBinary.cpp for firmware/PNVM tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/zlib_compress_fw.py include/FwBinary.cpp itlwm/firmware/ --fw-profile all
+
       - name: Run tools/test_awdl.py
         shell: bash
         env:
