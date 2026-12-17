@@ -47,12 +47,13 @@ subprocess.run(["python3", str(root / "tests/awdl_scan_visibility.py")], check=T
 # The pattern set for the bluetoothd installed here (PR #1); 26.7.1's set elsewhere.
 build = subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip()
 pattern_set = {"25G241": "2671", "25G332": "2672", "25G342": "2673"}.get(build, "2671")
-subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), "--set", pattern_set], check=True)
+if build.startswith("25") and not os.environ.get("FORBIDDEN_SKIP_HOST_BLUETOOTHD"):
+    subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), "--set", pattern_set], check=True)
 # The advertising set count after a Bluetooth off/on (one window for every Tahoe build).
-if build.startswith("25"):
+if build.startswith("25") and not os.environ.get("FORBIDDEN_SKIP_HOST_BLUETOOTHD"):
     subprocess.run(["python3", str(root / "tests/btleadv_advsets.py")], check=True)
 # -btleadvlocalkeys & -btleadvirklist (Instant Hotspot): check against this Mac's bluetoothd on Tahoe.
-if not os.environ.get("FORBIDDEN_SKIP_LOCALKEYS") and build.startswith("25"):
+if not os.environ.get("FORBIDDEN_SKIP_LOCALKEYS") and not os.environ.get("FORBIDDEN_SKIP_HOST_BLUETOOTHD") and build.startswith("25"):
     subprocess.run(["python3", str(root / "tests/btleadv_localkeys.py")], check=True)
     subprocess.run(["python3", str(root / "tests/btleadv_irk_patterns.py")], check=True)
 # The same-channel probe model and its source pins (PR #47); it builds its own test (audit T02).

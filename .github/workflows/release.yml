@@ -1,0 +1,219 @@
+name: Build & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub Release from this run"
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: "Tag name when publishing manually (e.g. v0.7.0-api77.1)"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark release as a pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os_label }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: tahoe
+            os_label: Tahoe
+          - target: sequoia
+            os_label: Sequoia
+          - target: sonoma
+            os_label: Sonoma
+          - target: ventura
+            os_label: Ventura
+
+    steps:
+      - name: Checkout ForbiddenItlwm
+        uses: actions/checkout@v4
+
+      - name: Checkout MacKernelSDK
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          ref: 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+          path: MacKernelSDK
+
+      - name: Fetch Lilu headers outside workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/Lilu"
+          git -C "${RUNNER_TEMP}/Lilu" init -q
+          git -C "${RUNNER_TEMP}/Lilu" remote add origin https://github.com/acidanthera/Lilu.git
+          git -C "${RUNNER_TEMP}/Lilu" fetch --depth 1 origin 05001c3997eb2d7f342ebf006068702732710e37
+          git -C "${RUNNER_TEMP}/Lilu" checkout -q FETCH_HEAD
+
+      - name: Resolve version labels
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          KEXT_VER="$(sed -n "s/.*VER='\([^']*\)'.*/\1/p" tools/build.py | head -n 1)"
+          BTLE_VER="$(sed -n "s/.*VERSION='\([^']*\)'.*/\1/p" tools/build_btleadv.py | head -n 1)"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            LABEL="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            LABEL="${INPUT_TAG#v}"
+          else
+            LABEL="${KEXT_VER}-${GITHUB_SHA:0:7}"
+          fi
+          echo "label=${LABEL}" >> "${GITHUB_OUTPUT}"
+          echo "btle_ver=${BTLE_VER}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build ForbiddenItlwm.kext (${{ matrix.os_label }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/build.py --target "${{ matrix.target }}" --out "build/${{ matrix.target }}" -j 4
+          plutil -lint "build/${{ matrix.target }}/ForbiddenItlwm.kext/Contents/Info.plist"
+          file "build/${{ matrix.target }}/ForbiddenItlwm.kext/Contents/MacOS/ForbiddenItlwm" | tee /dev/stderr | grep -q "Mach-O 64-bit kext bundle x86_64"
+
+      - name: Run ABI vtable audit (${{ matrix.os_label }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.target }}" == "ventura" ]]; then
+            python3 tools/abi/audit_ventura.py "build/ventura/obj"
+          else
+            python3 tools/abi/audit_vtable.py --target "${{ matrix.target }}" --build "build/${{ matrix.target }}" --lifecycle-overrides
+          fi
+
+      - name: Build BTLEAdvFixup.kext (${{ matrix.os_label }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          TREE="${RUNNER_TEMP}/btleadv-tree"
+          mkdir -p "${TREE}/Lilu.kext/Contents"
+          ln -sfn "${PWD}/MacKernelSDK" "${TREE}/MacKernelSDK"
+          ln -sfn "${RUNNER_TEMP}/Lilu/Lilu" "${TREE}/Lilu.kext/Contents/Resources"
+          python3 tools/build_btleadv.py --target "${{ matrix.target }}" --tree "${TREE}" --out "build/btleadv-${{ matrix.target }}"
+          plutil -lint "build/btleadv-${{ matrix.target }}/BTLEAdvFixup.kext/Contents/Info.plist"
+          file "build/btleadv-${{ matrix.target }}/BTLEAdvFixup.kext/Contents/MacOS/BTLEAdvFixup" | tee /dev/stderr | grep -q "Mach-O 64-bit kext bundle x86_64"
+
+      - name: Package kext archives (${{ matrix.os_label }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIST_DIR="${PWD}/dist"
+          mkdir -p "${DIST_DIR}"
+          LABEL="${{ steps.meta.outputs.label }}"
+          BTLE_VER="${{ steps.meta.outputs.btle_ver }}"
+          (cd "build/${{ matrix.target }}" && zip -r -y "${DIST_DIR}/ForbiddenItlwm-${LABEL}-${{ matrix.os_label }}.zip" ForbiddenItlwm.kext)
+          (cd "build/btleadv-${{ matrix.target }}" && zip -r -y "${DIST_DIR}/BTLEAdvFixup-${BTLE_VER}-${{ matrix.os_label }}.zip" BTLEAdvFixup.kext)
+          ls -lh "${DIST_DIR}"
+
+      - name: Upload kext artifacts (${{ matrix.os_label }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: kexts-${{ matrix.target }}
+          path: dist/*.zip
+          retention-days: 30
+
+  test:
+    name: Host Protocol & Driver Tests (ASan/UBSan)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout ForbiddenItlwm
+        uses: actions/checkout@v4
+
+      - name: Run tools/test_awdl.py
+        shell: bash
+        env:
+          FORBIDDEN_SKIP_HOST_BLUETOOTHD: "1"
+        run: |
+          set -euo pipefail
+          python3 tools/test_awdl.py
+
+  release:
+    name: Publish GitHub Release
+    needs:
+      - build
+      - test
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all kext artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: kexts-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums and publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="v0.7.0-${GITHUB_SHA:0:7}"
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "${INPUT_PRERELEASE}" == "true" ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          cd dist
+          sha256sum *.zip | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          {
+            printf '## ForbiddenItlwm %s\n\n' "${TAG}"
+            printf 'Each `.zip` archive contains only the corresponding `.kext` bundle (required by GitHub Release assets since `.kext` is a macOS directory bundle).\n\n'
+            printf -- '- **ForbiddenItlwm.kext**: Tahoe (`26.7.x`), Sequoia (`15.7.x`/`15.8.x`), Sonoma (`14.8.x`), Ventura (`13.7.8`)\n'
+            printf -- '- **BTLEAdvFixup.kext**: matching per-macOS builds\n'
+            printf -- '- **Highlights over upstream `0.7.0-beta.4`**: API-77 firmware (`-77.ucode`) & segmented PNVM/IML, OpenBSD `if_iwx` reliability ports, TVQM/BAID lifecycle hardening, native AWDL TX Block Ack (`VHT80 2SS`), LLW pump/recovery telemetry, and full ASan/UBSan + 4-target ABI verification.\n\n'
+            printf '### SHA-256 Checksums\n```\n'
+            cat SHA256SUMS.txt
+            printf '```\n'
+          } > RELEASE_NOTES.md
+
+          ASSETS=(*.zip SHA256SUMS.txt)
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSETS[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file RELEASE_NOTES.md --prerelease="${IS_PRERELEASE}"
+          else
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "ForbiddenItlwm ${TAG}" \
+              --notes "$(cat RELEASE_NOTES.md)" \
+              --generate-notes \
+              --target "${GITHUB_SHA}" \
+              --prerelease="${IS_PRERELEASE}"
+          fi

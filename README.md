@@ -2,11 +2,39 @@
 
 <h1 align="center">ForbiddenItlwm</h1>
 
+<p align="center">
+  <a href="https://github.com/GaryOAO/ForbiddenItlwm/actions/workflows/release.yml"><img src="https://github.com/GaryOAO/ForbiddenItlwm/actions/workflows/release.yml/badge.svg" alt="Build & Release"></a>
+  <a href="https://github.com/GaryOAO/ForbiddenItlwm/releases"><img src="https://img.shields.io/github/v/release/GaryOAO/ForbiddenItlwm?include_prereleases" alt="Latest Release"></a>
+</p>
+
 <p align="center"><em>Because AirDrop was never supposed to work on Intel Wi-Fi.</em></p>
 
-**AirDrop for Intel Wi-Fi cards on macOS.** ForbiddenItlwm is a fork of AirportItlwm that adds AWDL, the peer-to-peer Wi-Fi link AirDrop runs on. Apple's own Wi-Fi stack does the rest. Normal Wi-Fi stays connected while AirDrop works.
+<p align="center"><a href="README_zh.md">中文说明</a> | <a href="https://github.com/GaryOAO/ForbiddenItlwm/releases">Releases</a></p>
 
-> **New beta: [0.7.0-beta.4](https://github.com/retropineaple/ForbiddenItlwm/releases/tag/v0.7.0-beta.4).** Ventura 13.7.8 (22H730) gets experimental builds: Wi-Fi, Bluetooth and AirDrop discovery work there, but AirDrop sends and joining Instant Hotspot don't yet. Turning Bluetooth off and on no longer makes `bluetoothd` restart, and with `-btleadvirklist` Bluetooth mice and keyboards that reconnect with their public address are no longer ignored (#153, #156). AirDrop sends with short guard interval on 80 MHz (#154), a failed AirDrop queue setup no longer leaves a firmware queue behind (#148), and the opt-in `-itlwmrfkillpower` (Tahoe and Sequoia) shows Wi-Fi as off while the hardware airplane switch is on. Tahoe 26.7.4's build 25G424 is now verified. Works on macOS Tahoe 26.7.x and Sequoia 15.7.x and 15.8.x, with Sonoma 14.8.x test builds and Ventura 13.7.8 experimental builds; each macOS version has its own kexts. AirDrop still needs only `-btleadv` in `boot-args`. See the [CHANGELOG](CHANGELOG.md).
+**AirDrop, Wireless Sidecar (`llw0`), and Intel Wi-Fi (`iwx` API-77) on macOS.** This repository is a fork of [`retropineaple/ForbiddenItlwm`](https://github.com/retropineaple/ForbiddenItlwm) (`0.7.0-beta.4`) with automated GitHub Actions builds and Releases.
+
+## What's New in This Fork (`GaryOAO/ForbiddenItlwm`)
+
+Download pre-built kext archives (`ForbiddenItlwm.kext` and `BTLEAdvFixup.kext` for Tahoe, Sequoia, Sonoma, and Ventura) from **[Releases](https://github.com/GaryOAO/ForbiddenItlwm/releases)**. Each `.zip` archive contains only the `.kext` bundle.
+
+- **Intel `iwx` API-77 firmware (`-77.ucode`) & segmented PNVM/IML:** Upgrades AX200/AX201/AX210/AX211 from legacy API-68 to API-77 firmware with TLV-gated commands (`STA_MAC_DATA_API_S_VER_2`), PNVM status handling, and runtime fallback (`itlwm_iwx_api68=1` to force `-68.ucode`).
+- **Wireless Sidecar / Continuity (`llw0`) & Native AWDL TX Block Ack:**
+  - Exposes the companion `llw0` low-latency Skywalk interface (on by default; `-itlawdlnollw` to disable), RealTimeGroup PHY sharing (`-itlawdlnortgshare`), and real-time `llw0` TX pacing (`-itlawdlrtgate` / `-itlawdlrtnoch6`).
+  - Enables **native API-77 AWDL TX Block Ack / A-MPDU aggregation** (`ITLAWDLCoexNativeBaTxEnabled`, on by default on TLC-offload + BAID_ML + MLD-API + SCD v3 + BA v5 firmware; `-itlawdlnonativebatx` to disable), verified up to `VHT 80 MHz 2SS` (`MCS8`/`MCS9`) on AX210.
+  - Hardens TVQM/BAID/TXQ queue ownership, station identity, and teardown sequencing to prevent firmware `SYSASSERT` on session close/re-add.
+  - For T2-less `MacPro7,1` / `iMacPro1,1` Hackintosh systems with AMD Navi GPUs, pair with [VCPHWUnlock](https://github.com/GaryOAO/VCPHWUnlock) to unlock local hardware HEVC encoding for Sidecar and AirPlay.
+- **OpenBSD `if_iwx` reliability & Wi-Fi coexistence:** Ports OpenBSD `if_iwx` (1.45 → 1.230) stability fixes, M4/group-key recovery, scan/join recovery, BT coexistence, and configurable power save (`itlwm_ps=N` / `-itlwmpsoff`).
+- **Automated GitHub Actions CI & Releases:** Every push and `v*` tag automatically builds `ForbiddenItlwm.kext` + `BTLEAdvFixup.kext` for Tahoe, Sequoia, Sonoma, and Ventura, runs all 4 ABI vtable audits plus host ASan/UBSan protocol tests, and publishes kext archives with `SHA256SUMS.txt`.
+
+> Please report issues specific to this fork in **[GaryOAO/ForbiddenItlwm Issues](https://github.com/GaryOAO/ForbiddenItlwm/issues)** rather than upstream `retropineaple/ForbiddenItlwm`.
+
+---
+
+### Upstream Base (`0.7.0-beta.4`)
+
+ForbiddenItlwm is a fork of AirportItlwm that adds AWDL, the peer-to-peer Wi-Fi link AirDrop runs on. Apple's own Wi-Fi stack does the rest. Normal Wi-Fi stays connected while AirDrop works.
+
+> **Upstream base: [0.7.0-beta.4](https://github.com/retropineaple/ForbiddenItlwm/releases/tag/v0.7.0-beta.4).** Ventura 13.7.8 (22H730) gets experimental builds: Wi-Fi, Bluetooth and AirDrop discovery work there, but AirDrop sends and joining Instant Hotspot don't yet. Turning Bluetooth off and on no longer makes `bluetoothd` restart, and with `-btleadvirklist` Bluetooth mice and keyboards that reconnect with their public address are no longer ignored (#153, #156). AirDrop sends with short guard interval on 80 MHz (#154), a failed AirDrop queue setup no longer leaves a firmware queue behind (#148), and the opt-in `-itlwmrfkillpower` (Tahoe and Sequoia) shows Wi-Fi as off while the hardware airplane switch is on. Tahoe 26.7.4's build 25G424 is now verified. Works on macOS Tahoe 26.7.x and Sequoia 15.7.x and 15.8.x, with Sonoma 14.8.x test builds and Ventura 13.7.8 experimental builds; each macOS version has its own kexts. AirDrop still needs only `-btleadv` in `boot-args`. See the [CHANGELOG](CHANGELOG.md).
 
 ## ⚠️ Read this first
 
@@ -96,8 +124,8 @@ Please report what you find, working or not, in a [GitHub issue](https://github.
 - **Slow connects, mostly iPhone → Mac, and a failed first send after the iPhone was idle** (sending again works). Some users still see a failed first iPhone → Mac send now and then on 0.7.0-beta.1 ([#45](https://github.com/retropineaple/ForbiddenItlwm/issues/45), [#128](https://github.com/retropineaple/ForbiddenItlwm/issues/128)); 0.7.0-beta.2 keeps the iPhone in macOS's connected devices, which may help, and the rest is being worked on. 0.7.0-alpha.1's experimental flags (`itlawdlsched=1 -btleadvnodupfilter`, see [BOOT-FLAGS](docs/BOOT-FLAGS.md#experimental)) address the causes found on the project's hackintosh (AX211): connects take about 1 to 2 s, the first send no longer fails, even after the iPhone sat idle for a long time, and Mac → iPhone no longer sits on "Waiting". Reports from other machines are needed. In 0.7.0-alpha.1 the scheduler runs on AX210-family cards only; 0.7.0-alpha.2 adds the AX200 family. From 0.7.0-beta.1 the scheduler is on by default, so only `-btleadvnodupfilter` is still an extra flag.
 - **Normal Wi-Fi loses some speed while AirDrop's listener runs** (they share the radio).
 - **Boot flags:** up to 0.7.0-alpha.1 a long list; from 0.7.0-alpha.2 only `-btleadv` (the rest are defaults). Sleep untested on the project's hackintosh (one user reports four of five nights fine; 0.6.0-beta.4 fixes the failed wake they caught, [#38](https://github.com/retropineaple/ForbiddenItlwm/issues/38)), tested with iPhones (users report iPads working, and AirDrop with a Mac as the other device, [#33](https://github.com/retropineaple/ForbiddenItlwm/issues/33), [#81](https://github.com/retropineaple/ForbiddenItlwm/issues/81)).
-- **Not working yet:**
-  - **Sidecar and Universal Control over Wi-Fi:** the driver doesn't support the traffic registration they need ([#42](https://github.com/retropineaple/ForbiddenItlwm/issues/42)). Sidecar over USB works.
+- **Partially tested / not working yet:**
+  - **Sidecar over Wi-Fi (`llw0`):** Supported in this fork (`llw0` + real-time TX pacing + native API-77 AWDL TX Block Ack on by default; tested on AX210 + macOS Tahoe 26.7.3 `25G342` + iPad Pro). On T2-less `MacPro7,1` / `iMacPro1,1` AMD Navi systems, pair with [VCPHWUnlock](https://github.com/GaryOAO/VCPHWUnlock) for local hardware HEVC encoding. Universal Control over Wi-Fi and long-term sleep/wake stress remain under verification.
   - **Internet Sharing over Wi-Fi:** the card can't act as an access point ([#28](https://github.com/retropineaple/ForbiddenItlwm/issues/28)). Sharing over Bluetooth or USB works.
 - **Instant Hotspot** (joining the iPhone's hotspot from the Wi-Fi menu) works from 0.7.0-beta.2 on Tahoe, with `-btleadvlocalkeys -btleadvirklist` next to `-btleadv` ([BOOT-FLAGS](docs/BOOT-FLAGS.md#experimental)). The patterns were checked on Tahoe 26.7, 26.7.1, 26.7.2 (25G332) and 26.7.3, and the same flags cover Sequoia 15.7.3, 15.7.8, 15.7.9, 15.8, 15.8.1, 15.8.2 (24H232) and 15.8.3 and Sonoma 14.8.7 to 14.8.9, untested there. On 26.7.2 (25G330), the 26.7.4 beta (25G422), 15.7.4, 15.8.2 (24H230), 14.8.3 and 14.8.4, `bluetoothd` wasn't available to check: the patches apply only if its bytes match, and `BTLEAdvLocalKeys` and `BTLEAdvIrkPatches` stay 0 if they don't. Without them, or on other builds, its Bluetooth connection to the iPhone times out ([#39](https://github.com/retropineaple/ForbiddenItlwm/issues/39), [#40](https://github.com/retropineaple/ForbiddenItlwm/issues/40)): join the hotspot as a normal network, with its password, instead.
 - **Two Apple devices sending to the Mac at once is untested.** From 0.7.0-beta.1 each Apple device gets its own Block Ack station (`-itlawdlmultipeer`, on by default), so a second device nearby (another Mac, an iPad) no longer keeps an iPhone waiting ([#81](https://github.com/retropineaple/ForbiddenItlwm/issues/81)). The Mac sending to two devices is confirmed ([#103](https://github.com/retropineaple/ForbiddenItlwm/issues/103)); two devices sending to the Mac at the same time still needs reports. See TROUBLESHOOTING.
@@ -125,7 +153,9 @@ What's planned: [ROADMAP](docs/ROADMAP.md).
 
 ## Credits
 
-ForbiddenItlwm builds on a lot of other people's work:
+This fork builds on upstream **[retropineaple/ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm)** and the projects it relies on:
+
+- **[retropineaple/ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm)**: the upstream AirDrop/AWDL Intel Wi-Fi driver and BTLEAdvFixup base (`0.7.0-beta.4`).
 
 - **[itlwm / AirportItlwm](https://github.com/OpenIntelWireless/itlwm)** by zxystd and the OpenIntelWireless contributors: the Intel Wi-Fi driver this is built on.
 - **laobamac**, for AirportItlwm on macOS Tahoe and Sequoia (version 2.4.1), the exact code this fork starts from, including the native Sequoia Wi-Fi support the Sequoia build is based on.
