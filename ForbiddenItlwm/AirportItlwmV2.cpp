@@ -70,6 +70,7 @@ volatile uint64_t itlAWDLUmiAtUS;
 // 1 while the companion low-latency interface (llw0 / Continuity Camera) is active.
 volatile uint32_t itlAWDLLlwActive;
 extern void itlAWDLTouchLlwTraffic();
+extern void itlAWDLKickDataTx();
 static bool itlAWDLUmiOn()
 {
     static int cached = -1;
@@ -296,6 +297,7 @@ static void itlReportAWDLData(AirportItlwm *self);
 static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender);
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <AWDLObservation.hpp>
+#include <AWDLLlwRetire.hpp>
 #include <sys/_netstat.h>
 #include <net/kpi_interface.h>
 #include <netinet/in.h>
@@ -435,8 +437,13 @@ IOReturn ItlAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_pee
 {
     if (!nativeState.accept)
         return unsupported("setAWDL_PEER_TRAFFIC_REGISTRATION");
-    // Acknowledged only. Its embedded pointer is neither read nor kept.
-    return data ? kIOReturnSuccess : kIOReturnBadArgument;
+    // A request is not evidence of a working Universal Control session. The OS-specific
+    // layout is not established; do not dereference or persist any part of the supplied object.
+    if (!data)
+        return kIOReturnBadArgument;
+    const auto count = __atomic_add_fetch(&peerTrafficRequests, 1U, __ATOMIC_RELAXED);
+    setProperty("ItlwmAWDLPeerTrafficRequests", count, 32);
+    return kIOReturnSuccess;
 }
 
 // -itlpeercache: IO80211 asks the driver to keep an AWDL peer in the "firmware
@@ -1423,6 +1430,8 @@ UInt32 ItlAWDLInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 
             auto &frame = transmitFrames[(transmitHead + transmitQueued) % transmitFrameCount];
             memcpy(frame.bytes, bytes, length);
             frame.length = uint16_t(length);
+            frame.enqueueUS = 0;
+            frame.llwEpoch = 0;
             frame.lowLatency = 0;
             ++transmitQueued;
             queued = true;
@@ -1434,9 +1443,11 @@ UInt32 ItlAWDLInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 
     return accepted;
 }
 
-bool ItlAWDLInterface::enqueueLowLatencyTransmit(const uint8_t *bytes, size_t length)
+bool ItlAWDLInterface::enqueueLowLatencyTransmit(const ItlLLWInterface *source, const uint8_t *bytes, size_t length)
 {
-    if (companionStopping || !dataTransmitEnabled || !bytes || length < 14 ||
+    if (!queueWorkLoop || !queueWorkLoop->inGate())
+        return false;
+    if (!source || source != companionLLW || llwTearingDown || companionStopping || !dataTransmitEnabled || !bytes || length < 14 ||
         length > sizeof(transmitFrames->bytes) || !transmitFrames || transmitQueued >= transmitFrameCount) {
         ++transmitDropped;
         return false;
@@ -1450,10 +1461,74 @@ bool ItlAWDLInterface::enqueueLowLatencyTransmit(const uint8_t *bytes, size_t le
     auto &frame = transmitFrames[(transmitHead + transmitQueued) % transmitFrameCount];
     memcpy(frame.bytes, bytes, length);
     frame.length = uint16_t(length);
+    frame.enqueueUS = itlAWDLUptimeUS();
+    frame.llwEpoch = llwTxEpoch;
     frame.lowLatency = 1;
     ++transmitQueued;
     itlAWDLTouchLlwTraffic();
     return true;
+}
+
+void ItlAWDLInterface::copyLlwWaitCounts(ItlAWDL::PumpWaitCounts &out)
+{
+    static uint64_t nextInstance;
+    if (!llwPumpWaitInstance)
+        llwPumpWaitInstance = __atomic_add_fetch(&nextInstance, 1ULL, __ATOMIC_RELAXED);
+    out.instance = llwPumpWaitInstance;
+    for (unsigned i = 0; i < 10; ++i)
+        out.bins[i] = llwWaitBins[i];
+}
+
+void ItlAWDLInterface::retireLlwCopies()
+{
+    // The companion is unpublished under this same gate. Only copies, never Skywalk
+    // packet ownership or already submitted radio packets, are affected by this retire.
+    llwTxEpoch = ItlAWDL::nextLlwTxEpoch(llwTxEpoch);
+    llwPumpWaitInstance = 0;   // Do not join wait observations across companions.
+    if (transmitQueued && transmitFrames && transmitFrames[transmitHead].lowLatency)
+        transmitHeldMark = 0;
+    unsigned retired = ItlAWDL::retireQueuedLlw(transmitFrames, transmitFrameCount, transmitHead, transmitQueued);
+    const int parked = ItlAWDL::retireParkedLlw<parkedPeerMax>(parkedFrames, parkedFrameCount, parkedHead,
+        parkedUsed, parkedQueued, parkedPeerTable, parkedPeerCount, parkedPeer);
+    if (parked >= 0)
+        retired += unsigned(parked);
+    else
+        ++llwRetireParkedInvalid;
+    llwRetiredTx += retired;
+    transmitDropped += retired;
+}
+
+void ItlAWDLInterface::discardRetiredLlwHead()
+{
+    while (transmitQueued && isRetiredLlw(transmitFrames[transmitHead])) {
+        transmitHead = (transmitHead + 1) % transmitFrameCount;
+        --transmitQueued;
+        ++transmitPopped;
+        ++transmitDropped;
+        ++llwRetiredTx;
+    }
+}
+
+void ItlAWDLInterface::publishLlwRetired()
+{
+    if (llwRetiredPublished != llwRetiredTx) {
+        llwRetiredPublished = llwRetiredTx;
+        setProperty("ItlwmLLWRetiredTx", llwRetiredPublished, 32);
+    }
+}
+
+void ItlAWDLInterface::noteLlwWait(const TransmitFrame &frame)
+{
+    if (!frame.lowLatency || !frame.enqueueUS)
+        return;
+    const uint64_t now = itlAWDLUptimeUS();
+    if (now < frame.enqueueUS)
+        return;
+    const uint64_t wait = now - frame.enqueueUS;
+    ++llwWaitBins[ItlAWDL::flightBin(wait)];
+    ++llwWaitSamples;
+    if (wait > llwWaitPeakUS)
+        llwWaitPeakUS = wait > 0xffffffffULL ? 0xffffffffU : uint32_t(wait);
 }
 
 bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *written,
@@ -1492,7 +1567,9 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
         uint32_t oldest = 0;
         for (unsigned i = 0; i < parkedPeerCount; ++i) {
             const uint32_t order = parkedFrames[parkedPeerTable[i].first].order;
-            if (!peerHeld(parkedPeerTable[i].addr) && (pick < 0 || int32_t(order - oldest) < 0)) {
+            const auto &frame = parkedFrames[parkedPeerTable[i].first];
+            if ((isRetiredLlw(frame) || !peerHeld(parkedPeerTable[i].addr)) &&
+                (pick < 0 || int32_t(order - oldest) < 0)) {
                 pick = int(i);
                 oldest = order;
             }
@@ -1502,11 +1579,14 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
         auto &peer = parkedPeerTable[pick];
         const unsigned index = peer.first;
         auto &frame = parkedFrames[index];
-        const auto result = frame.lowLatency
+        const bool retired = isRetiredLlw(frame);
+        const auto result = retired ? ItlAWDL::BuildResult::Invalid : frame.lowLatency
             ? ItlAWDL::buildPlainDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
                                                        transmitSequence, output, available, written)
             : ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
                                                   transmitSequence, output, available, written);
+        if (retired)
+            ++llwRetiredTx;
         peer.first = frame.next;
         if (!--peer.count) {
             parkedPeerTable[pick] = parkedPeerTable[--parkedPeerCount];
@@ -1520,12 +1600,16 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
         notePeer();
         ++transmitPopped;
         if (result == ItlAWDL::BuildResult::Ready) {
+            noteLlwWait(frame);
             ++transmitSequence;
             return true;
         }
         ++transmitDropped;
     }
     while (transmitQueued) {
+        discardRetiredLlwHead();
+        if (!transmitQueued)
+            break;
         const auto &frame = transmitFrames[transmitHead];
         const auto result = frame.lowLatency
             ? ItlAWDL::buildPlainDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
@@ -1561,6 +1645,8 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
                 slot.length = frame.length;
                 slot.next = 0xffff;
                 slot.order = ++parkedSerial;
+                slot.enqueueUS = frame.enqueueUS;
+                slot.llwEpoch = frame.llwEpoch;
                 slot.lowLatency = frame.lowLatency;
                 memcpy(slot.bytes, frame.bytes, frame.length);
                 if (behindParked) {
@@ -1599,6 +1685,7 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
         --transmitQueued;
         ++transmitPopped;
         if (result == ItlAWDL::BuildResult::Ready) {
+            noteLlwWait(frame);
             if (parkedQueued)
                 ++transmitPassed;   // Went ahead of the held peer's frames.
             ++transmitSequence;
@@ -1612,7 +1699,10 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
 bool ItlAWDLInterface::popTransmitFor(uint8_t *output, size_t available, size_t *written, const uint8_t *destination,
                                       size_t maxLength)
 {
-    if (!output || !written || !destination || parkedQueued || !transmitQueued)
+    if (!output || !written || !destination || parkedQueued)
+        return false;
+    discardRetiredLlwHead();
+    if (!transmitQueued)
         return false;
     const auto &frame = transmitFrames[transmitHead];
     if (frame.length < 14 || !ItlAWDL::sameAddress(frame.bytes, destination))
@@ -1629,6 +1719,7 @@ bool ItlAWDLInterface::popTransmitFor(uint8_t *output, size_t available, size_t 
     transmitHead = (transmitHead + 1) % transmitFrameCount;
     --transmitQueued;
     ++transmitPopped;
+    noteLlwWait(frame);
     ++transmitSequence;
     *written = length;
     return true;
@@ -1662,6 +1753,18 @@ bool ItlAWDLInterface::serviceTransmit()
         }
     }
     const bool llwMore = companionLLW ? companionLLW->serviceTransmit() : false;
+    if (llwRetiredPublished != llwRetiredTx)
+        publishLlwRetired();
+    // llw0 has its own completions. Do not wait for an unrelated awdl0 completion to expose wait.
+    if ((llwWaitSamples && !llwWaitPublished) || uint32_t(llwWaitSamples - llwWaitPublished) >= 1024U) {
+        llwWaitPublished = llwWaitSamples;
+        if (auto *bins = OSData::withBytes(llwWaitBins, sizeof(llwWaitBins))) {
+            setProperty("ItlwmLLWHostWaitBins", bins);
+            bins->release();
+            setProperty("ItlwmLLWHostWaitPeakUS", llwWaitPeakUS, 32);
+            setProperty("ItlwmLLWHostWaitSamples", llwWaitSamples, 32);
+        }
+    }
     return transmitQueued || parkedQueued || transmitDoneCount || llwMore;
 }
 
@@ -1745,7 +1848,6 @@ void ItlAWDLInterface::releaseNetworkResources()
             llw->detach(provider);
         llw->release();
         llw->release();
-        setProperty("ItlwmLLWActive", false);
     }
     transmitQueued = 0;
     transmitHead = 0;
@@ -2257,10 +2359,11 @@ UInt32 ItlLLWInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 c
     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || !dataTransmitEnabled)
         return 0;
     UInt32 accepted = 0;
+    const uint32_t beforeOffered = txOffered, beforeDropped = txDropped, beforeNotTaken = txNotTaken;
     for (; accepted < count && transmitDoneCount < transmitDoneCapacity; ++accepted) {
         UInt32 length = 0;
         const auto *bytes = itlPacketFrame(reinterpret_cast<ItlSkywalkPacketView *>(packets[accepted]), &length);
-        if (bytes && length >= 14 && parentAWDL && parentAWDL->enqueueLowLatencyTransmit(bytes, length)) {
+        if (bytes && length >= 14 && parentAWDL && parentAWDL->enqueueLowLatencyTransmit(this, bytes, length)) {
             ++txAccepted;
         } else {
             ++txDropped;
@@ -2268,23 +2371,51 @@ UInt32 ItlLLWInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 c
         transmitDone[transmitDoneCount++] = packets[accepted];
     }
     txOffered += count;
-    if (txAccepted == 1 || !(txAccepted % 64)) {
+    // Publish on crossing a 2048-packet boundary, not equality (callbacks have variable size).
+    // Surface the first error immediately. An unconsumed suffix is not an accepted/dropped packet.
+    txNotTaken += count - accepted;
+    if (count && (!beforeOffered || (beforeOffered >> 11) != (txOffered >> 11) ||
+                  (!beforeDropped && txDropped) || (!beforeNotTaken && txNotTaken))) {
+        setProperty("ItlwmLLWTxNotTaken", txNotTaken, 32);
         setProperty("ItlwmLLWTxOffered", txOffered, 32);
         setProperty("ItlwmLLWTxAccepted", txAccepted, 32);
         setProperty("ItlwmLLWTxDropped", txDropped, 32);
     }
+    if (accepted > 0)
+        itlAWDLKickDataTx();
     return accepted;
 }
 
 bool ItlLLWInterface::serviceTransmit()
 {
-    if (transmitDoneCount && addedQueues > 1 && packetQueues[1]) {
-        const unsigned count = min(transmitDoneCount, 32U);
-        if (itlTxComplete(packetQueues[1], reinterpret_cast<void *const *>(transmitDone), count, 0) == kIOReturnSuccess) {
-            transmitDoneCount -= count;
-            memmove(transmitDone, transmitDone + count, transmitDoneCount * sizeof(transmitDone[0]));
+    if (!transmitDoneCount || returningTx || addedQueues <= 1 || !packetQueues[1])
+        return transmitDoneCount != 0;
+    // The shared gate serializes callers. Only complete the prefix owned at entry; a re-entrant
+    // submission appends to the suffix. Never re-submit a prefix in a nested service callback.
+    returningTx = true;
+    const unsigned pending = transmitDoneCount;
+    const unsigned batch = txCompleteBatch ? txCompleteBatch : 32U;
+    unsigned done = 0;
+    while (done < pending && transmitDoneCount >= pending && addedQueues > 1 && packetQueues[1]) {
+        const unsigned count = min(pending - done, batch);
+        const auto result = itlTxComplete(packetQueues[1], reinterpret_cast<void *const *>(transmitDone + done), count, 0);
+        if (result != kIOReturnSuccess) {
+            ++txCompletionErrors;
+            if (txCompletionErrors == 1 || !(txCompletionErrors % 64)) {
+                setProperty("ItlwmLLWTxCompleteLastError", uint32_t(result), 32);
+                setProperty("ItlwmLLWTxCompleteErrors", txCompletionErrors, 32);
+            }
+            break;
         }
+        done += count;
     }
+    // Full drain: no copies. Backpressure: move the uncompleted suffix exactly once in FIFO order.
+    if (done && transmitDoneCount >= done) {
+        transmitDoneCount -= done;
+        if (transmitDoneCount)
+            memmove(transmitDone, transmitDone + done, transmitDoneCount * sizeof(transmitDone[0]));
+    }
+    returningTx = false;
     return transmitDoneCount != 0;
 }
 
@@ -2292,15 +2423,9 @@ void ItlLLWInterface::drainTransmitDone()
 {
     if (!transmitDoneCount)
         return;
-    if (addedQueues > 1 && packetQueues[1]) {
-        while (transmitDoneCount) {
-            const unsigned count = min(transmitDoneCount, 32U);
-            if (itlTxComplete(packetQueues[1], reinterpret_cast<void *const *>(transmitDone), count, 0) != kIOReturnSuccess)
-                break;
-            transmitDoneCount -= count;
-            memmove(transmitDone, transmitDone + count, transmitDoneCount * sizeof(transmitDone[0]));
-        }
-    }
+    if (serviceTransmit())
+        setProperty("ItlwmLLWTxAbandonedAtStop", transmitDoneCount, 32);
+    // Ownership cannot be carried into a different Skywalk queue after teardown.
     transmitDoneCount = 0;
 }
 
@@ -2417,8 +2542,16 @@ IOReturn ItlLLWInterface::initializeNetwork(IO80211Controller *controller,
     queueWorkLoop = workLoop;
     queueWorkLoop->retain();
 
+    // Match awdl0's 2048-packet Skywalk virtual TX pool (iface162) so llw0's 960-packet
+    // FQ-CoDel queue plus avconferenced's direct user channel (mode 0x5000, 128 slots)
+    // and submission/completion rings never starve under 60fps Sidecar RTP bursts.
+    uint32_t txPoolPackets = 2048;
+    int requestedPool = 0;
+    if (PE_parse_boot_argn("itlllwtxpool", &requestedPool, sizeof(requestedPool)) &&
+        requestedPool >= 896 && requestedPool <= 8192)
+        txPoolPackets = uint32_t(requestedPool);
     const IOSkywalkPacketBufferPool::PoolOptions txOptions = {
-        512, 512, kItlAWDLPacketBufferSize, 1, 4096, 0, 0
+        txPoolPackets, txPoolPackets, kItlAWDLPacketBufferSize, 1, 4096, 0, 0
     };
     const IOSkywalkPacketBufferPool::PoolOptions rxOptions = {
         1024, 1024, kItlAWDLPacketBufferSize, 1, 4096, 0, 0
@@ -2433,13 +2566,28 @@ IOReturn ItlLLWInterface::initializeNetwork(IO80211Controller *controller,
         requestedPoolType >= 0 && requestedPoolType <= 2)
         poolType = UInt32(requestedPoolType);
 
+    // XNU netif_vp_na_txsync (avconferenced's direct Skywalk user channel on llw0) drops any
+    // packet beyond IOSkywalkTxSubmissionQueue's (capacity - 1 - in_flight) free slots
+    // immediately instead of queueing it. Size the TX submission and completion queues to
+    // 1024 (capped at txPoolPackets / 2) so 100-250 packet Sidecar IDR keyframe bursts never
+    // drop tail packets while leaving at least half of txPool free.
+    const uint32_t maxTxQueue = min(1024U, txPoolPackets / 2U);
+    txQueueCapacity = maxTxQueue;
+    int requestedQueue = 0;
+    if (PE_parse_boot_argn("itlllwtxqueue", &requestedQueue, sizeof(requestedQueue)) &&
+        requestedQueue >= 64 && uint32_t(requestedQueue) <= maxTxQueue)
+        txQueueCapacity = uint32_t(requestedQueue);
+    txCompleteBatch = min(txQueueCapacity / 2U, 256U);
+
     txPool = IOSkywalkPacketBufferPool::withName("itlwm-llw-tx", this, poolType, &txOptions);
     rxPool = IOSkywalkPacketBufferPool::withName("itlwm-llw-rx", this, poolType, &rxOptions);
+    setProperty("ItlwmLLWTxPoolPackets", txPoolPackets, 32);
+    setProperty("ItlwmLLWTxQueueCapacity", txQueueCapacity, 32);
     if (!txPool || !rxPool)
         return fail(kIOReturnNoMemory);
 
-    packetQueues[0] = itlMakeTxSubmission(txPool, 64, 0, this, handleTransmitSubmission, nullptr, 0);
-    packetQueues[1] = itlMakeTxCompletion(txPool, 64, 0, this, nullptr, nullptr, 0);
+    packetQueues[0] = itlMakeTxSubmission(txPool, txQueueCapacity, 0, this, handleTransmitSubmission, nullptr, 0);
+    packetQueues[1] = itlMakeTxCompletion(txPool, txQueueCapacity, 0, this, nullptr, nullptr, 0);
     packetQueues[2] = itlMakeRxSubmission(rxPool, 128, 1, 0, this, handleReceiveSupply, nullptr, 0);
     packetQueues[3] = itlMakeRxCompletion(rxPool, 128, 0, this, nullptr, nullptr, 0);
     for (auto queue : packetQueues)
@@ -2501,10 +2649,16 @@ ItlLLWInterface *ItlAWDLInterface::detachCompanionLocked()
     if (!llw)
         return nullptr;
     llw->retain();
+    llwTearingDown = true;
     __atomic_store_n(&companionLLW, nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&itlAWDLLlwActive, 0U, __ATOMIC_SEQ_CST);
+    retireLlwCopies();   // Reentrant teardown callbacks must already see the new epoch.
     itlVirtualSetCompanionLLW(this, nullptr);
     llw->prepareForTeardown();
+    publishLlwRetired();
+    if (llwRetireParkedInvalid)
+        setProperty("ItlwmLLWRetireParkedInconsistent", llwRetireParkedInvalid, 32);
+    setProperty("ItlwmLLWActive", false);
     return llw;
 }
 
@@ -2516,8 +2670,6 @@ void ItlAWDLInterface::destroyCompanionLLW()
             auto *self = static_cast<ItlAWDLInterface *>(owner);
             auto **out = static_cast<ItlLLWInterface **>(arg0);
             *out = self->detachCompanionLocked();
-            if (*out)
-                self->llwTearingDown = true;
             return kIOReturnSuccess;
         }, this, &llw);
     } else {
@@ -2539,7 +2691,6 @@ void ItlAWDLInterface::destroyCompanionLLW()
     } else {
         llwTearingDown = false;
     }
-    setProperty("ItlwmLLWActive", false);
 }
 
 IOReturn ItlAWDLInterface::setCOMPANION_SKYWALK_IF_CREATE(apple80211_companion_skywalk_if_create *data)
@@ -2949,6 +3100,12 @@ unsigned itlAWDLTransmitQueued(IOEthernetController *owner)
     return controller ? controller->queuedAWDLTransmit() : 0;
 }
 
+bool itlAWDLCopyLlwWaitCounts(IOEthernetController *owner, ItlAWDL::PumpWaitCounts &out)
+{
+    auto *controller = OSDynamicCast(AirportItlwm, owner);
+    return controller && controller->copyAWDLLlwWaitCounts(out);
+}
+
 bool itlAWDLServiceTransmit(IOEthernetController *owner)
 {
     auto *controller = OSDynamicCast(AirportItlwm, owner);
@@ -2960,11 +3117,15 @@ IOReturn AirportItlwm::buildAWDLTransmit(mbuf_t *packet, const uint8_t *holdPayl
 {
     if (!packet || *packet || !_fWorkloop || !_fWorkloop->inGate() || !awdlManagementInputEnabled || !fAWDLInterface)
         return kIOReturnNotReady;
+    // An idle 1-ms pump and the final pop of each burst do not need an mbuf/cluster. A parked-only
+    // queue is still non-empty: popTransmit must be allowed to unpark it when the peer returns.
+    auto *interface = static_cast<ItlAWDLInterface *>(fAWDLInterface);
+    if (!interface->hasTransmitForBuild())
+        return kIOReturnNotFound;
     mbuf_t result = nullptr;
     if (mbuf_getpacket(MBUF_DONTWAIT, &result) || !result)
         return kIOReturnNoMemory;
     size_t length = 0;
-    auto *interface = static_cast<ItlAWDLInterface *>(fAWDLInterface);
     interface->retain();
     const bool ready = interface->popTransmit(static_cast<uint8_t *>(mbuf_data(result)), mbuf_maxlen(result), &length, holdPayloadFor,
                                                  holdEverySize, pass, holdList);
@@ -2991,6 +3152,8 @@ IOReturn AirportItlwm::buildAWDLTransmitFor(mbuf_t *packet, const uint8_t *desti
     if (!packet || *packet || !destination || !_fWorkloop || !_fWorkloop->inGate() || !awdlManagementInputEnabled ||
         !fAWDLInterface)
         return kIOReturnNotReady;
+    if (!static_cast<ItlAWDLInterface *>(fAWDLInterface)->queuedTransmit())
+        return kIOReturnNotFound;
     mbuf_t result = nullptr;
     if (mbuf_getpacket(MBUF_DONTWAIT, &result) || !result)
         return kIOReturnNoMemory;
@@ -3016,6 +3179,14 @@ unsigned AirportItlwm::queuedAWDLTransmit()
     if (!_fWorkloop || !_fWorkloop->inGate() || !awdlManagementInputEnabled || !fAWDLInterface)
         return 0;
     return static_cast<ItlAWDLInterface *>(fAWDLInterface)->queuedTransmit();
+}
+
+bool AirportItlwm::copyAWDLLlwWaitCounts(ItlAWDL::PumpWaitCounts &out)
+{
+    if (!_fWorkloop || !_fWorkloop->inGate() || !awdlManagementInputEnabled || !fAWDLInterface)
+        return false;
+    static_cast<ItlAWDLInterface *>(fAWDLInterface)->copyLlwWaitCounts(out);
+    return true;
 }
 
 unsigned AirportItlwm::heldShortAWDLTransmit()
@@ -3796,6 +3967,31 @@ void AirportItlwm::publishStaTelemetry()
              (unsigned long long)snap.ba_notif_fail);
     setProperty("ItlwmStaTxStats", txText);
 
+    char hwDiagText[320];
+    snprintf(hwDiagText, sizeof(hwDiagText),
+             "integrated=%u ltr_en=%u ltr_wr=%u soc=0x%x/%u bt_kills=%llu(%llu) rts_fail=%llu retries=%llu "
+             "media_us=%u/%u ext_cca=%u@%llu bt_ntf=%u(ag=%u,ci=%u,lut=%u/%u,loss=%u/%u)",
+             snap.sc_integrated, snap.sc_ltr_enabled, snap.ltr_csr_writes,
+             snap.soc_conf_flags, snap.soc_conf_latency,
+             (unsigned long long)snap.tx_bt_kills,
+             (unsigned long long)snap.tx_bt_killed_frames,
+             (unsigned long long)snap.tx_rts_fails,
+             (unsigned long long)snap.tx_frame_retries,
+             snap.tx_media_us_last, snap.tx_media_us_max,
+             snap.ext_cca_count, (unsigned long long)snap.ext_cca_last_ms,
+             snap.bt_notif_count, snap.bt_activity_grading, snap.bt_ci_compliance,
+             snap.bt_primary_lut, snap.bt_secondary_lut,
+             snap.bt_wifi_loss_low, snap.bt_wifi_loss_hi);
+    setProperty("ItlwmStaTxHwDiag", hwDiagText);
+    // The station's channel width and its cap (ItlCcaWidth.hpp): the width now, the cap in force (by hand or by the
+    // automatic step-down on the firmware's EXT_CCA notification) and how long it still holds, the notifications in
+    // the window, and the step-downs, stalls taken as this condition, and caps that ran out.
+    char ccaText[160];
+    snprintf(ccaText, sizeof(ccaText), "width=%u cap=%u%s hold_left_s=%u ext_cca_recent=%u step_downs=%u cca_stalls=%u "
+             "expired=%u", snap.sta_width_mhz, snap.cca_cap, snap.cca_manual ? "(manual)" : "", snap.cca_hold_left_s,
+             snap.cca_recent, snap.cca_step_downs, snap.cca_stalls, snap.cca_expiries);
+    setProperty("ItlwmCcaWidth", ccaText);
+
     char baText[256];
     snprintf(baText, sizeof(baText),
              "ba_mask=0x%02x tid_disable_tx=0x%04x qids=%u,%u,%u,%u,%u,%u,%u,%u,mgmt:%u",
@@ -4331,8 +4527,11 @@ bool AirportItlwm::startDriver(IOService *provider)
 #ifdef AIRPORT_WCL
     itlMccProbeReadBios(pciNub);
     extern int itlwmHeRuntime;
-    int he_enabled = 0;
-    itlwmHeRuntime = (PE_parse_boot_argn("itlwm_he", &he_enabled, sizeof(he_enabled)) && he_enabled == 1) ? 1 : 0;
+    // Wi-Fi 6 is on unless itlwm_he=0 (2026-12-15: joined at 80 MHz HE beside a Wi-Fi 6 router on firmware 77,
+    // 1200 Mbit/s link rate, 3600 of 3600 pings; until then it was opt-in with itlwm_he=1, never tried with such a
+    // router). kern.itlwm_he switches it while running; a width cap (ItlCcaWidth.hpp) joins without it.
+    int he_enabled = 1;
+    itlwmHeRuntime = (!PE_parse_boot_argn("itlwm_he", &he_enabled, sizeof(he_enabled)) || he_enabled != 0) ? 1 : 0;
     if (itlwmHeRuntime)
         fHalService->get80211Controller()->ic_userflags |= IEEE80211_F_HEON;
     // itlwm_lqmint=N (1..60 s): link-quality updates to WCL only on a 3 dB RSSI change or every N s.

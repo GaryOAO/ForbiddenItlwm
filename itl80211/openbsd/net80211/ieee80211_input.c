@@ -2183,8 +2183,10 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
          */
         if ((ni->ni_capinfo ^ capinfo) &
             IEEE80211_CAPINFO_SHORT_SLOTTIME) {
+            /* The bit only means something on 2.4 GHz (ERP): elsewhere the slot is always 9 us. */
             ieee80211_set_shortslottime(ic,
                                         ic->ic_curmode == IEEE80211_MODE_11A ||
+                                        !IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) ||
                                         (capinfo & IEEE80211_CAPINFO_SHORT_SLOTTIME));
         }
         
@@ -3081,8 +3083,14 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
     else
         ic->ic_flags &= ~IEEE80211_F_SHPREAMBLE;
     
+    /*
+     * Outside 2.4 GHz the slot is always 9 us (OFDM PHY), and APs there often leave the Short Slot Time bit clear:
+     * in 11n/11ac/11ax mode (ic_curmode is not 11A then) the bit alone used to give the firmware the 20 us slot,
+     * which doubles every backoff and AIFS on 5 GHz. mac80211 always uses the short slot there.
+     */
     ieee80211_set_shortslottime(ic,
                                 ic->ic_curmode == IEEE80211_MODE_11A ||
+                                !IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) ||
                                 (ni->ni_capinfo & IEEE80211_CAPINFO_SHORT_SLOTTIME));
     /*
      * Honor ERP protection.

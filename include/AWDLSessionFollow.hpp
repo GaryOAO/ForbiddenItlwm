@@ -20,8 +20,9 @@
 
 namespace ItlAWDL {
 
-inline bool sharedPrimary(unsigned station, unsigned listener, bool stationSub80, int listenerWidth) {
-    return station == listener && !(stationSub80 && listenerWidth == 80);
+inline bool sharedPrimary(unsigned station, unsigned listener, bool stationSub80, int listenerWidth,
+                          bool phyShared = true) {
+    return phyShared && station == listener && !(stationSub80 && listenerWidth == 80);
 }
 
 inline bool reservedStationSlot(unsigned i, unsigned listener, unsigned station) {

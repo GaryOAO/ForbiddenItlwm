@@ -1,0 +1,67 @@
+#include <WCL.hpp>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+enum { IEEE80211_F_RSNON = 1, IEEE80211_CHAN_WIDTH_40 = 40,
+       IEEE80211_HT_RATESET_MIMO4_SGI = 7, IEEE80211_HT_NUM_RATESETS = 16 };
+struct ieee80211com { unsigned ic_flags; bool ic_wcl_enterprise; };
+struct Hal {
+    ieee80211com ic{};
+    ieee80211com *get80211Controller() { return &ic; }
+};
+struct AirportItlwmSkywalkInterface {
+    bool wclStopping = false, wclPortAuthorizedNotified = false;
+    Hal *fHalService = nullptr;
+    std::vector<unsigned> reasons;
+    bool valid = true;
+    void notifyWCLPortAuthorized(bool);
+    void wclPost(unsigned id, const void *buf, size_t len, bool) {
+        if (id != 0x4c || len != 40) { valid = false; return; }
+        struct AirportWCL::SupplicantEvent ev{};
+        memcpy(&ev, buf, len);
+        valid &= ev.status == 0xe0820406u && ev.flags == 0 &&
+                 ev.mode == !fHalService->ic.ic_wcl_enterprise;
+        reasons.push_back(ev.reason);
+    }
+};
+@notify@
+
+struct ieee80211_ht_rateset {
+    unsigned nrates, rates[8], mask, low, high, sgi;
+};
+@table@
+struct Node { int ni_txmcs, ni_chw, sgi; };
+bool ieee80211_node_supports_sgi(Node *n) { return n->sgi; }
+uint64_t speed(Node *ni) {
+    uint64_t bps = 0;
+    @ht@
+    return bps;
+}
+int main() {
+    for (int mode = 0; mode < 4; ++mode) {
+        Hal hal;
+        hal.ic.ic_flags = mode == 0 ? 0 : IEEE80211_F_RSNON;
+        hal.ic.ic_wcl_enterprise = mode == 2;
+        AirportItlwmSkywalkInterface iface;
+        iface.fHalService = &hal;
+        iface.wclStopping = mode == 3;
+        iface.notifyWCLPortAuthorized(false);
+        iface.notifyWCLPortAuthorized(false);
+        iface.notifyWCLPortAuthorized(true);
+        std::vector<unsigned> expected;
+        if (mode == 1 || mode == 2) expected = {0xe0822c00u, 0xe0822c15u};
+        printf("CASE authorization/%d %d\n", mode, iface.valid && iface.reasons == expected);
+    }
+    // Select the expected row by metadata, independently of the driver's index math.
+    for (int width : {20, 40}) for (int gi : {0, 1}) for (int m = 0; m < 24; ++m) {
+        Node node{m, width, gi};
+        uint64_t expected = 0;
+        for (int i = width == 20 ? 0 : 8; i < (width == 20 ? 8 : 16); ++i) {
+            auto &row = ieee80211_std_ratesets_11n[i];
+            if (row.sgi == unsigned(gi) && (row.mask & (1u << m)))
+                expected = row.rates[m - row.low] * 500000ULL;
+        }
+        printf("CASE ht%d/sgi%d/mcs%d %d\n", width, gi, m, expected && expected == speed(&node));
+    }
+}

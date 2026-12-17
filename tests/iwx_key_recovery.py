@@ -555,6 +555,7 @@ static uint32_t awdlCoexStationTransitionOwner = 0;
 static int awdlCoexStationTransitionGen = -1;
 static int awdlCoexStationReadyGen = -1;
 static bool awdlCoexAdded = false;
+static int awdlCoexGeneration = -1;
 static bool awdlCoexMultiActive = false;
 static int awdlCoexAddingGen = -1;
 static bool awdlCoexTxStaAdded = false;
@@ -1366,6 +1367,26 @@ int main() {
         g_if_input_hook = nullptr;
         drv.iwx_notif_intr(sc);
         assert(g_awdl_start_calls == 1);
+
+        // Stale awdlCoexAdded from an earlier firmware generation must NOT suppress listener re-add.
+        sc->sc_generation = 2;
+        awdlCoexAdded = true;
+        awdlCoexGeneration = 1;
+        bss.in_ni.ni_port_valid = 0;
+        rb_stat = 3;
+        g_if_input_hook = [&](struct iwx_softc *, struct mbuf_list *) {
+            bss.in_ni.ni_port_valid = 1;
+        };
+        drv.iwx_notif_intr(sc);
+        assert(g_awdl_start_calls == 2);
+
+        // Live awdlCoexAdded in the current generation does not re-trigger.
+        awdlCoexGeneration = sc->sc_generation;
+        bss.in_ni.ni_port_valid = 0;
+        rb_stat = 4;
+        drv.iwx_notif_intr(sc);
+        assert(g_awdl_start_calls == 2);
+        g_if_input_hook = nullptr;
     }
 
     // -----------------------------------------------------------------------

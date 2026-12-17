@@ -1,0 +1,40 @@
+int main() {
+    ItlIwx drv;
+    iwx_node bss;
+    auto &sc = drv.com;
+    const char *names[] = {"authorized", "revoked", "disconnect", "reset", "shutdown", "hw-error"};
+    for (int mode = 0; mode < 6; ++mode) {
+        reset_env(drv, bss);
+        sc.sc_ic.ic_state = IEEE80211_S_ASSOC;
+        sc.ns_nstate = IEEE80211_S_RUN;
+        sc.sc_ic.ic_flags = IEEE80211_F_RSNON;
+        bss.in_ni.ni_port_valid = 0;
+        bss.in_ni.ni_flags = IEEE80211_NODE_TXRXPROT;
+        bss.in_ni.ni_assoc_gen = bss.in_ni.ni_m4_gen = 1;
+        bss.in_ni.ni_chan = &sc.sc_ic.ic_channels[149];
+        bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_80;
+        sc.sc_phyctxt[0].channel = bss.in_ni.ni_chan;
+        ItlIwx::iwx_newstate_task(&sc);
+        bool ok = !awdlCoexAdded && g_scheduled_tasks.empty();
+        iwx_tx_data tx{};
+        tx.is_eapol_m4 = tx.m4_gen = tx.assoc_gen = 1;
+        g_in_notif_intr = true;
+        iwx_handle_m4_tx_done(&sc, &tx, IWX_TX_STATUS_SUCCESS, false);
+        g_in_notif_intr = false;
+        ok &= !g_sync_listener_called_in_intr && !awdlCoexAdded && !bss.in_ni.ni_port_valid &&
+              g_scheduled_tasks.size() == 1 && g_scheduled_tasks[0] == &sc.port_auth_task;
+        g_scheduled_tasks.clear();
+        ItlIwx::iwx_port_auth_task(&sc);
+        ok &= bss.in_ni.ni_port_valid && !awdlCoexAdded &&
+              g_scheduled_tasks.size() == 1 && g_scheduled_tasks[0] == &sc.awdl_start_task;
+        // A dequeued callback may still execute after cancellation.
+        if (mode == 1) bss.in_ni.ni_port_valid = 0;
+        if (mode == 2) ItlIwx::iwx_newstate(&sc.sc_ic, IEEE80211_S_SCAN, -1);
+        if (mode == 3) ++sc.sc_generation;
+        if (mode == 4) sc.sc_flags |= IWX_FLAG_SHUTDOWN;
+        if (mode == 5) sc.sc_flags |= IWX_FLAG_HW_ERR;
+        ItlIwx::awdlCoexStartTask(&sc);
+        ok &= (awdlCoexAdded == (mode == 0));
+        printf("CASE deferred-start/%s %d\n", names[mode], ok);
+    }
+}

@@ -155,6 +155,8 @@ static void itlFwNoteRestart(unsigned) {}   // crash counter, off in the driver 
 // handle, off in the driver unless -itlschedhandle: never added here, so never removed.
 static bool awdlSchedHandleAdded = false, awdlSchedHandleOff = false; static int awdlSchedHandleGen = -1;
 static uint32_t awdlSchedHandleRemoves, awdlSchedHandleErr;
+#include <AWDLSchedRestart.hpp>
+static ItlAWDL::SchedCmdOff awdlSchedCmdOff;   // the generation a scheduler command was refused in
 static int splnet() { return 0; }
 static void splx(int) {}
 static bool isset(int *a, int n) { return a[n]; }

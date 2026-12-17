@@ -26,6 +26,9 @@ int main() {
     assert(sharedPrimary(149, 149, false, 80));
     assert(!sharedPrimary(149, 149, true, 80));
     assert(!sharedPrimary(36, 149, true, 20));
+    assert(!sharedPrimary(149, 149, true, 20, false));
+    assert(!sharedPrimary(149, 149, false, 80, false));
+    assert(!sharedPrimary(149, 149, false, 20, false));
     for (uint8_t channel : {44, 149}) {
         uint8_t plan[16];
         memset(plan, channel, sizeof(plan));

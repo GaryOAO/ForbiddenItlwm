@@ -7,6 +7,7 @@
 #include "AWDLInactiveProtocol.hpp"
 #include <AWDLTxPass.hpp>
 #include <AWDLPeerCache.hpp>
+#include <AWDLLLWPumpMeter.hpp>
 #include <IOKit/IOLocks.h>
 
 class ItlLLWInterface;
@@ -58,8 +59,16 @@ public:
     bool popTransmitFor(uint8_t *, size_t, size_t *, const uint8_t *destination, size_t maxLength);
     // Frames macOS has queued that the driver hasn't taken yet.
     unsigned queuedTransmit() const { return transmitQueued + parkedQueued; }
+    void copyLlwWaitCounts(ItlAWDL::PumpWaitCounts &out);
+    // In the shared gate, before mbuf allocation. Keep bin 0 comparable with pre-fast-path builds.
+    bool hasTransmitForBuild() {
+        if (queuedTransmit())
+            return true;
+        ++transmitDepthBins[0];
+        return false;
+    }
     unsigned heldShortTransmit() const { return transmitHeldShort; }
-    bool enqueueLowLatencyTransmit(const uint8_t *bytes, size_t length);
+    bool enqueueLowLatencyTransmit(const ItlLLWInterface *source, const uint8_t *bytes, size_t length);
     bool hasCompanionLLW() const { return __atomic_load_n(&companionLLW, __ATOMIC_ACQUIRE) != nullptr; }
     IOReturn initializeNetwork(IO80211Controller*, IOWorkLoop*, const ether_addr&);
     IOReturn receiveManagementFrame(IO80211Controller*, const uint8_t*, size_t, uint32_t, int32_t);
@@ -187,7 +196,23 @@ private:
     UInt32 acceptTransmit(IOSkywalkPacket *const *, UInt32);
     // Only under the shared gate. Each frame is a copy, so no packet waits on the radio.
     // next/order: for parked frames only, the next parked frame of the same peer and when it was parked.
-    struct TransmitFrame { uint16_t length; uint16_t next; uint32_t order; uint8_t lowLatency; uint8_t bytes[1514]; };
+    // LLW only: host queue residence, not over-the-air time. Never include a held peer's identity.
+    struct TransmitFrame {
+        uint64_t enqueueUS;
+        uint16_t length, next;
+        uint32_t order, llwEpoch;
+        uint8_t lowLatency, bytes[1514];
+    };
+    static_assert(sizeof(TransmitFrame) == 1536, "session tag fits existing alignment padding");
+    uint32_t llwTxEpoch = 1, llwRetiredTx = 0, llwRetiredPublished = 0, llwRetireParkedInvalid = 0;
+    bool isRetiredLlw(const TransmitFrame &frame) const { return frame.lowLatency && frame.llwEpoch != llwTxEpoch; }
+    void retireLlwCopies();
+    void discardRetiredLlwHead();
+    void publishLlwRetired();
+    void noteLlwWait(const TransmitFrame &frame);
+    uint64_t llwPumpWaitInstance = 0;  // Allocated once, under the gate, only if sampled.
+    uint32_t llwWaitBins[10] = {};
+    uint32_t llwWaitSamples = 0, llwWaitPublished = 0, llwWaitPeakUS = 0;
     IO80211Controller *ownerController = nullptr;
     ItlLLWInterface *companionLLW = nullptr;
     uint8_t llwParamsStorage[0x2c] = {};
@@ -195,6 +220,7 @@ private:
     bool companionStopping = false;
     bool llwTearingDown = false;
     uint32_t llwParamsSets = 0, llwCreateCalls = 0, llwDestroyCalls = 0;
+    uint32_t peerTrafficRequests = 0;   // Presence only: no peer, service name or embedded address is retained.
     ItlLLWInterface *detachCompanionLocked();
     void destroyCompanionLLW();
     // itlawdltxqueue=N, 128 to 4096: frames held while the radio can't send, such as while the

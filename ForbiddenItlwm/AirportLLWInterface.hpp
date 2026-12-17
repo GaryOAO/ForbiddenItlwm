@@ -66,9 +66,13 @@ private:
     uint8_t localFrameAddress[6] = {};
     uint8_t uniqueId[8] = {};
 
-    static constexpr unsigned transmitDoneCapacity = 256;
+    static constexpr unsigned transmitDoneCapacity = 2048;
     IOSkywalkPacket *transmitDone[transmitDoneCapacity] = {};
     unsigned transmitDoneCount = 0;
+    bool returningTx = false;
+    uint32_t txNotTaken = 0, txCompletionErrors = 0;
+    uint32_t txQueueCapacity = 1024;
+    uint32_t txCompleteBatch = 256;
 
     uint32_t rxDelivered = 0;
     uint32_t rxAllocFail = 0;

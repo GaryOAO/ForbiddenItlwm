@@ -639,6 +639,24 @@ struct iwx_diag_stats {
     uint32_t m4_acked_count;
     uint32_t rekey_count;
     uint32_t txq_quarantine;
+    uint64_t tx_bt_kills;
+    uint64_t tx_bt_killed_frames;
+    uint64_t tx_rts_fails;
+    uint64_t tx_frame_retries;
+    uint32_t tx_media_us_max;
+    uint16_t tx_media_us_last;
+    uint32_t ext_cca_count;
+    uint64_t ext_cca_last_ms;
+    uint32_t bt_notif_count;
+    uint32_t bt_activity_grading;
+    uint32_t bt_ci_compliance;
+    uint8_t  bt_primary_lut;
+    uint8_t  bt_secondary_lut;
+    uint8_t  bt_wifi_loss_low;
+    uint8_t  bt_wifi_loss_hi;
+    uint32_t ltr_csr_writes;
+    uint32_t soc_conf_flags;
+    uint32_t soc_conf_latency;
 };
 
 struct iwx_softc {

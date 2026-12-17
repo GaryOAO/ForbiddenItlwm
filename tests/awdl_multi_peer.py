@@ -34,6 +34,8 @@ bodies = "\n".join([
     method("int ItlIwx::\nawdlRxBaSend("),
     method("int ItlIwx::\nawdlRxBaDropAll("),
     method("int ItlIwx::\nawdlCoexBaRemovePeer("),
+    static("static bool iwx_fw_takes_legacy_tid_modify("),
+    static("static bool iwx_fw_takes_native_awdl_tx_ba("),
     method("int ItlIwx::\nawdlCoexBaAddPeer("),
     method("bool ItlIwx::\nawdlCoexBaRxPeer("),
     static("static bool awdlCoexBaQueueCurrent(int generation, uint32_t listener, uint32_t peer, uint8_t slot)\n"),
@@ -41,7 +43,6 @@ bodies = "\n".join([
     static("static bool awdlBaPeerAway(const ItlAWDL::PeerSlot &p, uint64_t now)"),
     static("static uint32_t &awdlBaAsks(ItlAWDL::PeerSlot &p)"),
     method("bool ItlIwx::\nawdlBaAskPass("),
-    static("static bool iwx_fw_takes_legacy_tid_modify("),
     method("bool ItlIwx::\nawdlCoexBaTxPeer("),
     static("static inline bool awdlCoexLlwTrafficActive(uint64_t nowUS)"),
     static("static bool awdlPeerGateClosed(ItlAWDL::PeerSlot &p, uint64_t now)"),
@@ -67,6 +68,7 @@ program = r'''
 #define htole32(x) (x)
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define nitems(a) (sizeof(a) / sizeof((a)[0]))
+#define IWX_AGG_SSN_TO_TXQ_IDX(x, n) ((x) & ((n) - 1))
 #define IEEE80211_ADDR_COPY(d, s) memcpy(d, s, 6)
 #define IWX_FW_CMD_ID_AND_COLOR(id, c) ((id) | ((c) << 8))
 enum { IWX_ADD_STA = 0x18, IWX_REMOVE_STA = 0x19, IWX_STA_LINK = 0, IWX_STA_MODE_MODIFY = 1,
@@ -78,12 +80,15 @@ enum { IWX_ADD_STA = 0x18, IWX_REMOVE_STA = 0x19, IWX_STA_LINK = 0, IWX_STA_MODE
     IWX_STA_FLG_MIMO_EN_MSK = 3 << 28, IWX_STA_FLG_MAX_AGG_SIZE_MSK = 15 << 19, IWX_STA_FLG_AGG_MPDU_DENS_MSK = 7 << 23,
     kAwdlCoexMacId = 2, kCoexSlotBaAnswer = 3, kCoexSlotBaAsk, kCoexSlotDelba,
     IWX_STA_MODIFY_TID_DISABLE_TX = 0x2, IWX_DEFAULT_QUEUE_SIZE = 256, IWX_STA_FLG_DISABLE_TX = 1 << 4,
-    IWX_CMD_ASYNC = 1, IWX_DATA_PATH_GROUP = 5, IWX_SCD_QUEUE_CONFIG_CMD = 0x17, IWX_FW_CMD_VER_UNKNOWN = 99 };
+    IWX_STA_FLG_DRAIN_FLOW = 1 << 12,
+    IWX_CMD_ASYNC = 1, IWX_DATA_PATH_GROUP = 5, IWX_SCD_QUEUE_CONFIG_CMD = 0x17, IWX_BA_NOTIF = 0xc5,
+    IWX_FW_CMD_VER_UNKNOWN = 99 };
 // RX_BAID_ALLOCATION_CONFIG_CMD, which firmware with BAID_ML_SUPPORT (API 77) takes instead of ADD_STA's BA fields.
 #define isset(a, i) ((a)[(i) >> 3] & (1 << ((i) & 7)))
 #define setbit(a, i) ((a)[(i) >> 3] |= (1 << ((i) & 7)))
 #define IWX_WIDE_ID(g, c) (((g) << 8) | (c))
-enum { IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT = 63, IWX_RX_BAID_ALLOCATION_CONFIG_CMD = 0x16, IWX_RX_BAID_ACTION_ADD = 0,
+enum { IWX_UCODE_TLV_CAPA_TLC_OFFLOAD = 43, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT = 63,
+    IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT = 96, IWX_RX_BAID_ALLOCATION_CONFIG_CMD = 0x16, IWX_RX_BAID_ACTION_ADD = 0,
     IWX_RX_BAID_ACTION_REMOVE = 2, IWX_RX_REORDER_DATA_INVALID_BAID = 0x7f, IWX_MAX_BAID = 32, IWX_STATION_COUNT = 16,
     IWX_MAX_TID_COUNT = 8, IWX_ADD_STA_BAID_MASK = 0x7f00, IWX_ADD_STA_BAID_SHIFT = 8, kBaidCmd = 0x516 };
 #define le32toh(x) (x)
@@ -116,7 +121,7 @@ struct iwx_add_sta_cmd { uint8_t add_modify; uint16_t tid_disable_tx; uint32_t m
     uint8_t sta_id, modify_mask; uint8_t station_type; uint32_t station_flags, station_flags_msk;
     uint8_t add_immediate_ba_tid, remove_immediate_ba_tid; uint16_t add_immediate_ba_ssn, rx_ba_window; };
 struct iwx_rm_sta_cmd { uint8_t sta_id; };
-struct iwx_tx_ring { int queued, cur; };
+struct iwx_tx_ring { int queued, cur, tail, qid, tid; unsigned ring_count; void *desc; };
 struct ieee80211com { void *ic_bss = nullptr; };
 struct iwx_softc { int sc_generation = 7; iwx_tx_ring txq[8] = {}; ieee80211com sc_ic; uint8_t sc_enabled_capa[16] = {};
                   int sc_awdl_rx_baid_gen = -1; uint8_t sc_awdl_rx_baid[IWX_STATION_COUNT][IWX_MAX_TID_COUNT] = {}; };
@@ -149,7 +154,7 @@ static int awdlCoexBaGen = 7;
 static unsigned awdlCoexChannel = 149;
 constexpr uint64_t kAwdlGateAwWindowUS = 4000, kAwdlGateAwakeUS = 100000;
 static int awdlCoexBaFailedGen = -1, awdlCoexBaTxResetting = -1;
-static bool awdlCoexAdded = true, awdlCoexBaFilterOff, awdlCoexBaTxEnabled = true;
+static bool awdlCoexAdded = true, awdlCoexBaFilterOff, awdlCoexBaTxEnabled = true, awdlNativeBaTxEnabled = true;
 static uint32_t awdlCoexToken = 5, awdlCoexBaStatus, awdlCoexBaSessions, awdlCoexBaAnswers, awdlCoexBaAnswerErrors,
     awdlCoexBaOtherPeer, awdlCoexBaRxIdleTeardowns, awdlCoexBaDelbasSent, awdlCoexDelbaForced, awdlCoexDelbaConfirmed,
     awdlCoexDelbaRxTidRemoved, awdlCoexRateWindowOK, awdlCoexRateWindowFailed, awdlCoexBaRxDeclined, awdlCoexBaRxCancelled,
@@ -176,7 +181,7 @@ static bool awdlCoexScheduleCurrent() { return false; }
 static uint32_t awdlCoexBaTxAsks, awdlCoexBaTxIdleHolds, awdlCoexBaAsksSkippedAway, awdlCoexAskSkipsSinceLast,
     awdlCoexBaTxAskRounds, awdlPeerBaAsksSent, awdlPeerBaAsksSkippedAway, awdlPeerBaAskRounds, awdlPeerBaIdleHolds;
 static int awdlCoexBaWidth(ieee80211com *) { return 80; }
-struct Command { int id; uint8_t sta, mask, tid; uint8_t addr[6]; uint32_t flags; };
+struct Command { int id; uint8_t sta, mask, tid; uint8_t addr[6]; uint32_t flags; uint16_t tidDisableTx = 0; };
 static std::vector<Command> commands;
 static std::vector<std::vector<uint8_t>> sent;
 static int failAddFor = -1;     // ADD_STA (new station) fails for this station number
@@ -263,8 +268,24 @@ public:
                   c->modify_mask == IWX_STA_MODIFY_TID_DISABLE_TX ? uint8_t(c->tid_disable_tx & 1) :
                   c->remove_immediate_ba_tid, {}};
         memcpy(k.addr, c->addr, 6);
-        k.flags = c->station_flags_msk == IWX_STA_FLG_DISABLE_TX ? 0x100 | c->station_flags : 0;
+        k.flags = c->station_flags_msk == IWX_STA_FLG_DISABLE_TX ? 0x100 | c->station_flags :
+                  c->station_flags_msk == IWX_STA_FLG_DRAIN_FLOW ? 0x200 | c->station_flags : 0;
+        k.tidDisableTx = c->tid_disable_tx;
         commands.push_back(k);
+        if (c->add_modify && c->station_flags_msk == IWX_STA_FLG_DRAIN_FLOW) {
+            const bool draining = (c->station_flags & IWX_STA_FLG_DRAIN_FLOW) != 0;
+            g_close.push_back(draining ? 10 : 11);
+            if (draining && g_drain_err) {
+                *status = IWX_ADD_STA_SUCCESS;
+                return g_drain_err;
+            }
+            if (!draining && g_undrain_err) {
+                *status = IWX_ADD_STA_SUCCESS;
+                return g_undrain_err;
+            }
+            *status = IWX_ADD_STA_SUCCESS;
+            return 0;
+        }
         if (!c->add_modify && duringAdd)
             duringAdd(c->sta_id);
         if (!c->add_modify && c->sta_id == failAddFor) {
@@ -289,14 +310,22 @@ public:
         return 0;
     }
     int g_scd_ver = IWX_FW_CMD_VER_UNKNOWN;
+    int g_ba_notif_ver = IWX_FW_CMD_VER_UNKNOWN;
     int g_disable_txq_err = 0;
-    int iwx_flush_sta_tids(iwx_softc *, int, int) { return 0; }
+    int g_drain_err = 0;
+    int g_undrain_err = 0;
+    std::vector<int> g_close;  // 10=drain, 1=flush, 11=undrain, 2=SCD remove, 3=ring free
+    int g_flush_err = 0;
+    int iwx_flush_sta_tids(iwx_softc *, int, int) { g_close.push_back(1); return g_flush_err; }
     uint8_t iwx_lookup_cmd_ver(iwx_softc *, uint8_t, uint8_t cmd) {
         return uint8_t(cmd == IWX_RX_BAID_ALLOCATION_CONFIG_CMD ? baidVer : g_scd_ver);
     }
-    int iwx_disable_txq(iwx_softc *, int, int, uint8_t) { return g_disable_txq_err; }
+    uint8_t iwx_lookup_notif_ver(iwx_softc *, uint8_t, uint8_t cmd) {
+        return uint8_t(cmd == IWX_BA_NOTIF ? g_ba_notif_ver : IWX_FW_CMD_VER_UNKNOWN);
+    }
+    int iwx_disable_txq(iwx_softc *, int, int, uint8_t) { g_close.push_back(2); return g_disable_txq_err; }
     void iwx_reset_tx_ring(iwx_softc *, iwx_tx_ring *) {}
-    void iwx_free_tx_ring(iwx_softc *, iwx_tx_ring *) {}
+    void iwx_free_tx_ring(iwx_softc *, iwx_tx_ring *r) { g_close.push_back(3); r->ring_count=0; }
     int awdlCoexMacSend(iwx_softc *, uint32_t) { return 0; }
     bool awdlCoexSendMgmt(iwx_softc *, const uint8_t *frame, size_t length, uint8_t) {
         if (sent.size() < sizeof(sentFor))
@@ -1073,6 +1102,97 @@ int main() {
         driver.g_scd_ver = IWX_FW_CMD_VER_UNKNOWN;
         driver.g_disable_txq_err = 0;
     }
+    ++cases;
+    // API77/SCD v3: only a known virgin live queue can skip TXPATH_FLUSH.
+    {
+        auto exercise=[&](bool untouched,int queued,int version,int disableErr,int flushErr,int expected,
+                          const std::vector<int>& calls){
+            auto &p=awdlPeers[1];
+            p={}; p.added=true; p.station=5; p.txQueue=5; p.txV3NoDoorbell=untouched;
+            auto &q=hardware.txq[5];
+            q={queued,511,255,5,0,256,&q};
+            if(queued) q.cur=512;
+            awdlCoexBaGen=hardware.sc_generation;
+            driver.g_scd_ver=version; driver.g_disable_txq_err=disableErr; driver.g_flush_err=flushErr;
+            driver.g_close.clear();
+            assert(driver.awdlCoexBaRemovePeer(&hardware,p)==expected && driver.g_close==calls);
+            assert(!p.added && p.txQueue<0 && !p.txV3NoDoorbell);
+            if(expected) assert(q.ring_count==256 && p.failedGen==hardware.sc_generation);
+            else assert(q.ring_count==0);
+        };
+        exercise(true,0,3,0,0,0,{2,3});
+        exercise(false,0,3,0,0,0,{10,1,11,2,3}); // emptied after past submission: drain -> flush -> undrain -> remove
+        exercise(true,1,3,0,0,0,{10,1,11,2,3});  // any backlog overrides a contradictory witness
+        exercise(true,0,2,0,0,0,{1,2,3});        // other firmware keeps the previous flush
+        exercise(true,0,3,EIO,0,EIO,{2});        // remove refusal retains the ring and failed peer quarantine
+        exercise(false,1,3,0,EIO,EIO,{10,1,11}); // failed flush still undrains and cannot disable/free
+        // Drain failure on SCD v3 must NEVER call TXPATH_FLUSH (would assert UMAC on undrained station).
+        driver.g_drain_err = EIO;
+        exercise(false,1,3,0,0,EIO,{10});
+        driver.g_drain_err = 0;
+        // Undrain failure on SCD v3 must retain the ring and quarantine the peer.
+        driver.g_undrain_err = EIO;
+        exercise(false,1,3,0,0,EIO,{10,1,11});
+        driver.g_undrain_err = 0;
+        driver.g_scd_ver=IWX_FW_CMD_VER_UNKNOWN;
+        driver.g_disable_txq_err=driver.g_flush_err=0;
+        puts("V3 peer teardown: virgin/used/in-flight/old ABI, drain-flush-undrain and failed commands retained/quarantined (host mocks only)");
+    }
+    ++cases;
+    // API 77 native AWDL TX BA (TLC_OFFLOAD + BAID_ML + MLD_API + SCD v3 + BA_NOTIF v5):
+    // peer station is added with tid_disable_tx = 0, allocates TID 0 queue + TLC + ADDBA, and
+    // transitions kCoexBaTxEnabling -> kCoexBaTxAgreed with ZERO ADD_STA (STA_MODIFY_TID_DISABLE_TX).
+    reset();
+    setbit(hardware.sc_enabled_capa, IWX_UCODE_TLV_CAPA_TLC_OFFLOAD);
+    setbit(hardware.sc_enabled_capa, IWX_UCODE_TLV_CAPA_BAID_ML_SUPPORT);
+    setbit(hardware.sc_enabled_capa, IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT);
+    driver.g_scd_ver = 3;
+    driver.g_ba_notif_ver = 5;
+    awdlNativeBaTxEnabled = true;
+    nextQueue = 6;
+    rateInits = 0;
+    {
+        assert(deliver(request(10, 0, 1)) && deliver(request(11, 0, 2)));
+        settle();
+        ItlAWDL::PeerSlot &p = awdlPeers[1];
+        assert(p.added && p.station == 5 && p.txNativeBa && p.txState == kCoexBaTxOff);
+        bool sawZeroTidDisable = false;
+        for (const auto &c : commands)
+            if (c.id == IWX_ADD_STA && c.sta == 5 && c.mask == 0 && c.tidDisableTx == 0)
+                sawZeroTidDisable = true;
+        assert(sawZeroTidDisable);
+        p.accepted = true;
+        sent.clear();
+        (void)driver.awdlCoexBaTxPeer(&hardware, p, hardware.sc_generation, awdlCoexToken, clockUS);
+        assert(p.txState == kCoexBaTxAsking && p.txQueue == 6 && p.txV3NoDoorbell && rateInits == 1 && rateStation == 5);
+        clockUS += 300000ULL;
+        assert(driver.awdlCoexBaTxPeer(&hardware, p, hardware.sc_generation, awdlCoexToken, clockUS));
+        assert(p.txAsks == 1 && sent.size() == 1);
+        p.txState = kCoexBaTxEnabling;
+        const size_t cmdsBeforeEnable = commands.size();
+        (void)driver.awdlCoexBaTxPeer(&hardware, p, hardware.sc_generation, awdlCoexToken, clockUS);
+        assert(p.txState == kCoexBaTxAgreed && commands.size() == cmdsBeforeEnable);
+        for (const auto &c : commands)
+            assert(!(c.id == IWX_ADD_STA && (c.mask & IWX_STA_MODIFY_TID_DISABLE_TX)));
+        // Opt-out (-itlawdlnonativebatx): falls back to tid_disable_tx = 0xffff and refuses TX BA on API 77.
+        awdlNativeBaTxEnabled = false;
+        assert(deliver(request(12, 0, 3)));
+        settle();
+        ItlAWDL::PeerSlot &q = awdlPeers[2];
+        assert(q.added && !q.txNativeBa);
+        q.accepted = true;
+        (void)driver.awdlCoexBaTxPeer(&hardware, q, hardware.sc_generation, awdlCoexToken, clockUS);
+        assert(q.txState == kCoexBaTxFailed && q.txQueue < 0);
+        // Even if forced to Enabling without txNativeBa, must fail without STA_MODIFY_TID_DISABLE_TX.
+        q.txState = kCoexBaTxEnabling;
+        (void)driver.awdlCoexBaTxPeer(&hardware, q, hardware.sc_generation, awdlCoexToken, clockUS);
+        assert(q.txState == kCoexBaTxFailed);
+        for (const auto &c : commands)
+            assert(!(c.id == IWX_ADD_STA && (c.mask & IWX_STA_MODIFY_TID_DISABLE_TX)));
+        awdlNativeBaTxEnabled = true;
+    }
+    driver.g_scd_ver = IWX_FW_CMD_VER_UNKNOWN;
+    driver.g_ba_notif_ver = IWX_FW_CMD_VER_UNKNOWN;
     ++cases;
     printf("PASS %u multi-peer receive and send Block Ack scenarios on the real task steps (host mocks only)\n", cases);
 }

@@ -219,6 +219,7 @@ struct ieee80211_edca_ac_params { uint8_t ac_ecwmin, ac_ecwmax, ac_aifsn; uint16
 
 struct ieee80211_node {
     uint8_t ni_macaddr[6];
+    uint8_t ni_bssid[6];
     uint8_t ni_tstamp[8];
     uint32_t ni_rstamp;
     uint16_t ni_intval;
@@ -514,6 +515,11 @@ struct SentCmd {
     std::vector<uint8_t> payload;
 };
 
+// The channel width cap read as a join starts (ItlCcaWidth.hpp, tests/cca_width.cpp): the seam only.
+static unsigned g_cca_at_join;
+static const uint8_t *g_cca_at_join_bssid;
+static void itlCcaWidthAtJoin(iwx_softc *, const uint8_t *bssid) { ++g_cca_at_join; g_cca_at_join_bssid = bssid; }
+
 class ItlIwx {
 public:
     IOWorkLoop workloop;
@@ -800,7 +806,9 @@ int main() {
         sc->sc_ic.ic_bss = &bss.in_ni;
         setbit(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD);
 
+        const unsigned joinsBefore = g_cca_at_join;
         assert(drv.iwx_auth(sc) == 0);
+        assert(g_cca_at_join == joinsBefore + 1 && g_cca_at_join_bssid != nullptr);   // once per join, with its BSSID
         assert(drv.last_protect_duration == 900);
 
         // Zero ni_intval defaults to 900

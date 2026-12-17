@@ -214,14 +214,47 @@ u1_m2_rx_pkt_hunks = [
                 if (!IWX_NOTIF_FITS(pkt, struct iwx_datapath_monitor_notif))
                     break;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwx_datapath_monitor_notif *);
+                const uint32_t monType = le32toh(notif->type);
+                if (monType == IWX_DP_MON_NOTIF_TYPE_EXT_CCA) {
+                    const uint64_t ccaNow = awdlUptimeUS();
+                    sc->sc_diag.ext_cca_count++;
+                    sc->sc_diag.ext_cca_last_ms = ccaNow / 1000;
+                    itlCcaWidthOnNotif(sc, ccaNow);
+                }
                 DPRINTF(("%s: datapath monitor notif type=%u link=%u\\n",
-                         DEVNAME(sc), le32toh(notif->type), notif->link_id));
+                         DEVNAME(sc), monType, notif->link_id));
                 break;
             }
 
-            case IWX_BT_PROFILE_NOTIFICATION:
-            case IWX_WIDE_ID(IWX_BT_COEX_GROUP, IWX_BT_COEX_PROFILE_NOTIF):
+            case IWX_BT_PROFILE_NOTIFICATION: {
+                const size_t payload = iwx_rx_packet_payload_len(pkt);
+                sc->sc_diag.bt_notif_count++;
+                if (payload >= offsetof(struct iwx_bt_coex_prof_old_notif, wifi_loss_low_rssi)) {
+                    struct iwx_bt_coex_prof_old_notif *notif;
+                    SYNC_RESP_STRUCT(notif, pkt, struct iwx_bt_coex_prof_old_notif *);
+                    sc->sc_diag.bt_ci_compliance = le32toh(notif->bt_ci_compliance);
+                    sc->sc_diag.bt_primary_lut = uint8_t(le32toh(notif->primary_ch_lut));
+                    sc->sc_diag.bt_secondary_lut = uint8_t(le32toh(notif->secondary_ch_lut));
+                    sc->sc_diag.bt_activity_grading = le32toh(notif->bt_activity_grading);
+                    if (payload >= sizeof(*notif)) {
+                        sc->sc_diag.bt_wifi_loss_low = notif->wifi_loss_low_rssi;
+                        sc->sc_diag.bt_wifi_loss_hi = notif->wifi_loss_mid_high_rssi;
+                    }
+                }
                 break;
+            }
+            case IWX_WIDE_ID(IWX_BT_COEX_GROUP, IWX_BT_COEX_PROFILE_NOTIF): {
+                sc->sc_diag.bt_notif_count++;
+                if (IWX_NOTIF_FITS(pkt, struct iwx_bt_coex_profile_notif)) {
+                    struct iwx_bt_coex_profile_notif *notif;
+                    SYNC_RESP_STRUCT(notif, pkt, struct iwx_bt_coex_profile_notif *);
+                    sc->sc_diag.bt_wifi_loss_low = MAX(notif->wifi_loss_low_rssi[1][0],
+                                                       notif->wifi_loss_low_rssi[1][1]);
+                    sc->sc_diag.bt_wifi_loss_hi = MAX(notif->wifi_loss_mid_high_rssi[1][0],
+                                                      notif->wifi_loss_mid_high_rssi[1][1]);
+                }
+                break;
+            }
 
             /* undocumented notification from iwx-ty-a0-gf-a0-77 image */
             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, 0xf8):
@@ -393,6 +426,86 @@ assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='6413a7f4d3d4d89b364bd
 # same rule as iwx_rx_frame's receive isolation (awdlCoexListenerFrame, tests/awdl_scan_visibility.py).
 a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a)
 mpdu_mq = s[a:b]
+# Undo the non-monitor RADA trailing FCS/MIC trim (2026-12-16: Linux iwl_mvm_create_skb / iwl_mld_build_rx_skb
+# IWL_RX_MPDU_MFLG1_MIC_CRC_LEN_MASK, and upfront mpdu_len <= maxlen - desc_size check).
+new_mq_hunk = """    len = le16toh(desc->mpdu_len);
+    if (len > maxlen - desc_size) {
+        IC2IFP(ic)->netStat->inputErrors++;
+        mbuf_freem(m);
+        return;
+    }
+    if (ic->ic_opmode != IEEE80211_M_MONITOR) {
+        // Strip trailing FCS/MIC bytes that RADA did not remove (e.g. management frames or promiscuous listener
+        // frames; Linux iwl_mvm_create_skb / iwl_mld_build_rx_skb: IWL_RX_MPDU_MFLG1_MIC_CRC_LEN_MASK).
+        const uint32_t mic_crc_len =
+            (desc->mac_flags1 & IWX_RX_MPDU_MFLG1_MIC_CRC_LEN_MASK) >> IWX_RX_MPDU_MFLG1_MIC_CRC_LEN_SHIFT;
+        if (mic_crc_len != 0) {
+            len = len > mic_crc_len ? len - mic_crc_len : 0;
+            ++awdlCoexRxMicCrcTrimmed;
+        }
+    }
+    const bool rxDescAx = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210;
+    const uint8_t rxDescChan = rxDescAx ? desc->v3.channel : desc->v1.channel;
+    const uint32_t rxDescRate = le32toh(rxDescAx ? desc->v3.rate_n_flags : desc->v1.rate_n_flags);
+    const uint8_t rxDescMask = rxDescAx ? desc->v3.mac_context : 0;
+    if (ic->ic_opmode == IEEE80211_M_MONITOR) {
+        /* Allow control frames in monitor mode. */
+        if (len < sizeof(struct ieee80211_frame_cts)) {
+            ic->ic_stats.is_rx_tooshort++;
+            itlRxDiagNote(2, ic, (const uint8_t *)pktdata + desc_size, len, rxDescAx, rxDescMask, rxDescChan, rxDescRate);
+            IC2IFP(ic)->netStat->inputErrors++;
+            mbuf_freem(m);
+            return;
+        }
+    } else if (len < sizeof(struct ieee80211_frame)) {
+        if (awdlCoexListenerFrame(ic, rxDescChan > 0 && rxDescChan < nitems(ic->ic_channels), rxDescChan, rxDescAx,
+                                  rxDescMask)) {
+            ++awdlCoexPromiscEarlyShort;
+            mbuf_freem(m);
+            return;
+        }
+        ic->ic_stats.is_rx_tooshort++;
+        itlRxDiagNote(2, ic, (const uint8_t *)pktdata + desc_size, len, rxDescAx, rxDescMask, rxDescChan, rxDescRate);
+        IC2IFP(ic)->netStat->inputErrors++;
+        mbuf_freem(m);
+        return;
+    }"""
+old_mq_hunk = """    len = le16toh(desc->mpdu_len);
+    const bool rxDescAx = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210;
+    const uint8_t rxDescChan = rxDescAx ? desc->v3.channel : desc->v1.channel;
+    const uint32_t rxDescRate = le32toh(rxDescAx ? desc->v3.rate_n_flags : desc->v1.rate_n_flags);
+    const uint8_t rxDescMask = rxDescAx ? desc->v3.mac_context : 0;
+    if (ic->ic_opmode == IEEE80211_M_MONITOR) {
+        /* Allow control frames in monitor mode. */
+        if (len < sizeof(struct ieee80211_frame_cts)) {
+            ic->ic_stats.is_rx_tooshort++;
+            if (len <= maxlen - desc_size)
+                itlRxDiagNote(2, ic, (const uint8_t *)pktdata + desc_size, len, rxDescAx, rxDescMask, rxDescChan, rxDescRate);
+            IC2IFP(ic)->netStat->inputErrors++;
+            mbuf_freem(m);
+            return;
+        }
+    } else if (len < sizeof(struct ieee80211_frame)) {
+        if (awdlCoexListenerFrame(ic, rxDescChan > 0 && rxDescChan < nitems(ic->ic_channels), rxDescChan, rxDescAx,
+                                  rxDescMask)) {
+            ++awdlCoexPromiscEarlyShort;
+            mbuf_freem(m);
+            return;
+        }
+        ic->ic_stats.is_rx_tooshort++;
+        if (len <= maxlen - desc_size)
+            itlRxDiagNote(2, ic, (const uint8_t *)pktdata + desc_size, len, rxDescAx, rxDescMask, rxDescChan, rxDescRate);
+        IC2IFP(ic)->netStat->inputErrors++;
+        mbuf_freem(m);
+        return;
+    }
+    if (len > maxlen - desc_size) {
+        IC2IFP(ic)->netStat->inputErrors++;
+        mbuf_freem(m);
+        return;
+    }"""
+assert mpdu_mq.count(new_mq_hunk) == 1
+mpdu_mq = mpdu_mq.replace(new_mq_hunk, old_mq_hunk)
 # Undo the receive timestamp's clock (2026-12-15: GP2, as Linux and OpenBSD, instead of the AP's TSF), checked in
 # tests/iwx_u1_m1_power_assoc.py.
 gp2_note = mpdu_mq.index("    // The device's clock (GP2), not the AP's TSF:")
@@ -461,4 +574,256 @@ assert hashlib.sha256(mpdu_mq.encode()).hexdigest()=='72cba63050902e8156a4d30627
 # tests/awdl_scan_visibility.py runs it).
 # ITLAWDLTimeline: an AWDL action frame from an added peer is also counted (awdlTimelinePeerAction), for the
 # per-second timeline (a loop over the peer slots and one counter; every receive check and the hand-off are unchanged).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='dfeb2a193ea7da074ac8b4b62e46252ef7cd8463e27e713f3f24a061b6a1c188'
+# Listener frames from HE peers (2026-12-16): an action frame split over mbufs is copied contiguous, and the 4-byte HT
+# Control of a +HTC frame (Order bit) is removed from action and QoS data frames before parsing, so the parser and
+# awdl0 see the plain header; a trailing FCS is cut when only then the TLVs parse. Failures are counted with the last
+# bad frame's head (ITLAWDLCoexActionForm/ActionBadHead). Plain frames take exactly the old path.
+# -itlawdlnativebaproof (read-only BA observation): retires the observation handle on peer DELBA; every receive check and hand-off are unchanged.
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a)
+rx_pin=s[a:b]
+ba_proof_delba=unrename("""                            if (awdlNativeBaProofEnabled && awdlNativeBaProof.retirePeer(sc->sc_generation,
+                                awdlCoexToken, uint32_t(awdlPeer.epoch), awdlPeerIndex(awdlPeer)))
+                                awdlPublishNativeBaTrial();\n""")
+assert rx_pin.count(ba_proof_delba)==1
+rx_pin=rx_pin.replace(ba_proof_delba,'',1)
+assert hashlib.sha256(rx_pin.encode()).hexdigest()=='0bf8fd860e7da969b64f127b5cb1032e56641513dcfab9416f76b8dda23d1ee7'
+raw_s=(R/'itlwm/hal_iwx/ItlIwx.cpp').read_text();ra=raw_s.index('iwx_rx_frame(struct');rx_frame_src=raw_s[ra:raw_s.index("\nvoid ItlIwx::",ra)]
+
+# Extracted production ASan/UBSan check for MFLG1_MIC_CRC_LEN FCS trim + AWDL Action/Data RX normalization.
+act_norm_a = rx_frame_src.index("            size_t coexLen = mbuf_len(m);")
+act_norm_b = rx_frame_src.index("            if (awdlCoexRx && coexContiguous && coexParse == ItlAWDL::ParseResult::Valid)")
+act_norm_src = rx_frame_src[act_norm_a:act_norm_b]
+
+data_norm_a = rx_frame_src.index("            size_t dataLen = mbuf_len(m);")
+data_norm_b = rx_frame_src.index("                    if (!(cf[4] & 1) && awdlCoexAddrKnown")
+data_norm_src = rx_frame_src[data_norm_a:data_norm_b]
+
+norm_prog = r'''
+#include <AWDLFrameParser.hpp>
+#include <AWDLDataFrame.hpp>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <cstdio>
+#include <vector>
+
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define nitems(x) (sizeof(x) / sizeof((x)[0]))
+#define IWX_RX_MPDU_MFLG1_MIC_CRC_LEN_MASK 0xf0
+#define IWX_RX_MPDU_MFLG1_MIC_CRC_LEN_SHIFT 3
+#define IWX_RATE_MCS_MOD_TYPE_POS 8
+#define IWX_RATE_MCS_MOD_TYPE_MSK (0x7 << 8)
+#define IWX_RATE_MCS_CHAN_WIDTH_POS 11
+#define IWX_RATE_MCS_CHAN_WIDTH_MSK (0x7 << 11)
+#define IWX_RATE_MCS_CHAN_WIDTH_80 (0x2 << 11)
+enum { IEEE80211_M_STA = 1, IEEE80211_M_MONITOR = 8, IWX_DEVICE_FAMILY_AX210 = 7 };
+struct ieee80211_frame { uint8_t b[24]; };
+struct ieee80211_frame_cts { uint8_t b[10]; };
+struct FakeMbuf {
+    std::vector<uint8_t> seg;
+    FakeMbuf *next = nullptr;
+    size_t pkthdr_len = 0;
+    bool freed = false;
+};
+using mbuf_t = FakeMbuf *;
+static size_t mbuf_len(mbuf_t m) { return m->seg.size(); }
+static FakeMbuf *mbuf_next(mbuf_t m) { return m->next; }
+static size_t mbuf_pkthdr_len(mbuf_t m) { return m->pkthdr_len; }
+static void mbuf_freem(mbuf_t m) { m->freed = true; }
+static int mbuf_copydata(mbuf_t m, size_t off, size_t len, void *out) {
+    uint8_t *dst = static_cast<uint8_t *>(out);
+    size_t cur = 0, copied = 0;
+    for (FakeMbuf *p = m; p && copied < len; p = p->next) {
+        if (cur + p->seg.size() > off) {
+            size_t start = off > cur ? off - cur : 0;
+            size_t take = MIN(p->seg.size() - start, len - copied);
+            memcpy(dst + copied, p->seg.data() + start, take);
+            copied += take;
+        }
+        cur += p->seg.size();
+    }
+    return copied == len ? 0 : 1;
+}
+struct NetStat { uint32_t inputErrors = 0; };
+struct Ifp { NetStat ns; NetStat *netStat = &ns; };
+struct Stats { uint32_t is_rx_tooshort = 0; };
+struct ieee80211com { int ic_opmode = IEEE80211_M_STA; uint8_t ic_channels[200] = {}; Stats ic_stats; Ifp ifp; };
+static Ifp *IC2IFP(ieee80211com *ic) { return &ic->ifp; }
+struct iwx_softc { int sc_device_family = IWX_DEVICE_FAMILY_AX210; };
+struct iwx_rx_mpdu_desc {
+    uint16_t mpdu_len = 0;
+    uint8_t mac_flags1 = 0;
+    struct { uint8_t channel = 149; uint32_t rate_n_flags = 0; uint8_t mac_context = 2; } v3, v1;
+};
+static uint16_t le16toh(uint16_t x) { return x; }
+static uint32_t le32toh(uint32_t x) { return x; }
+static bool listenerFrameFlag = true;
+static bool awdlCoexListenerFrame(ieee80211com *, bool, unsigned, bool, uint8_t) { return listenerFrameFlag; }
+static void itlRxDiagNote(unsigned, ieee80211com *, const uint8_t *, uint32_t, bool, uint8_t, uint8_t, uint32_t) {}
+
+static bool awdlCoexRx = true, awdlCoexData = true, awdlCoexCh6Group = false, awdlSchedCh6 = false;
+static unsigned awdlCoexChannel = 149, kAwdlSchedCh6Channel = 6;
+static uint32_t awdlCoexActionFix[3], awdlCoexActionFail[3], awdlCoexDataHtcStripped, awdlCoexRxMicCrcTrimmed;
+static uint32_t awdlCoexZeroPadTrimmed, awdlCoexActionBadLen, awdlCoexPromiscEarlyShort;
+static uint32_t awdlCoexDataRxGroup, awdlCoexDataRxUcast, awdlCoexDataRxRetry, awdlCoexRxModulation[8];
+static uint32_t awdlCoexRxWide80, awdlCoexRxVht80TwoStream, awdlCoexDataRxNotCopied, awdlCoexDataRx;
+static uint32_t awdlCoexDataRxOffChannel, awdlCoexDataRxUnknownPeer;
+static uint8_t awdlCoexActionBuf[2400], awdlCoexActionBadHead[48], awdlCoexDataBuf[2400];
+static bool peerKnownFlag = true;
+static uint64_t awdlUptimeUS() { return 1000000; }
+static bool awdlVht80TwoStream(uint32_t) { return false; }
+static bool awdlSchedSecondReceiveChannel(ieee80211com *, unsigned) { return false; }
+static bool awdlCoexPeerKnown(const uint8_t *, uint64_t) { return peerKnownFlag; }
+static void awdlCoexNoteRejectReason(const uint8_t *, uint64_t) {}
+
+static bool runMqTrim(ieee80211com *ic, iwx_softc *sc, iwx_rx_mpdu_desc *desc, mbuf_t m,
+                      const void *pktdata, size_t maxlen, size_t desc_size, uint32_t &len) {
+''' + new_mq_hunk.replace('return;', 'return false;') + r'''
+    return true;
+}
+
+static ItlAWDL::ParseResult runActionNorm(mbuf_t m, const uint8_t *&cf, size_t &outCoexLen) {
+''' + act_norm_src + r'''
+    outCoexLen = coexLen;
+    return coexParse;
+}
+
+static bool runDataNorm(ieee80211com *ic, mbuf_t m, const uint8_t *cf, bool chanValid, int chanidx,
+                        uint32_t rate_n_flags, size_t &outLen) {
+''' + data_norm_src + r'''
+                        outLen = dataLen;
+                        return true;
+                    }
+                }
+            }
+    return false;
+}
+
+static std::vector<uint8_t> makeValidAction() {
+    std::vector<uint8_t> f(40 + 3 + 27, 0);
+    f[0] = 0xd0; f[1] = 0x00;
+    const uint8_t dst[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+    const uint8_t src[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    memcpy(&f[4], dst, 6); memcpy(&f[10], src, 6); memcpy(&f[16], dst, 6);
+    f[24] = 0x7f; f[25] = 0x00; f[26] = 0x17; f[27] = 0xf2; f[28] = 0x08;
+    f[29] = 0x10; f[30] = 0x00; // PSF
+    f[40] = 4; f[41] = 27; f[42] = 0; // Sync TLV (27 bytes)
+    f[43] = 149; f[46] = 149; f[48] = 16; f[50] = 110;
+    memcpy(&f[43 + 21], src, 6);
+    return f;
+}
+
+static std::vector<uint8_t> makeValidQosData() {
+    std::vector<uint8_t> f(26 + 16 + 48, 0);
+    f[0] = 0x88; f[1] = 0x00;
+    const uint8_t dst[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee};
+    const uint8_t src[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    const uint8_t bssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+    memcpy(&f[4], dst, 6); memcpy(&f[10], src, 6); memcpy(&f[16], bssid, 6);
+    const uint8_t llc[16] = {0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0, 3, 4, 1, 0, 0, 0, 0x86, 0xdd};
+    memcpy(&f[26], llc, 16);
+    f[26 + 16 + 0] = 0x60; // IPv6
+    f[26 + 16 + 4] = 0x00; f[26 + 16 + 5] = 8; // 8-byte IPv6 payload
+    return f;
+}
+
+int main() {
+    ieee80211com ic; iwx_softc sc;
+    // 1. MFLG1_MIC_CRC_LEN = 4 bytes stripped in STA/coex mode, preserved in monitor mode.
+    auto baseAct = makeValidAction();
+    auto paddedFcs = baseAct;
+    paddedFcs.insert(paddedFcs.end(), 8, 0x00); // 8 zero-pad bytes (issue #6)
+    const uint8_t fcs[4] = {0xde, 0xad, 0xbe, 0xef};
+    paddedFcs.insert(paddedFcs.end(), fcs, fcs + 4); // 4 non-zero FCS bytes from promisc RADA bypass
+    iwx_rx_mpdu_desc desc;
+    desc.mpdu_len = uint16_t(paddedFcs.size());
+    desc.mac_flags1 = 2U << 4; // 2 * 2 = 4 bytes FCS
+    std::vector<uint8_t> pkt(64 + paddedFcs.size(), 0);
+    FakeMbuf m0;
+    uint32_t trimmedLen = 0;
+    assert(runMqTrim(&ic, &sc, &desc, &m0, pkt.data(), pkt.size(), 64, trimmedLen));
+    assert(trimmedLen == baseAct.size() + 8 && awdlCoexRxMicCrcTrimmed == 1);
+    m0.seg.assign(paddedFcs.begin(), paddedFcs.begin() + trimmedLen);
+    m0.pkthdr_len = trimmedLen;
+    const uint8_t *cf = m0.seg.data();
+    size_t coexLen = 0;
+    assert(runActionNorm(&m0, cf, coexLen) == ItlAWDL::ParseResult::Valid);
+    assert(coexLen == baseAct.size() && awdlCoexZeroPadTrimmed == 1);
+
+    // Monitor mode keeps FCS intact.
+    ic.ic_opmode = IEEE80211_M_MONITOR;
+    assert(runMqTrim(&ic, &sc, &desc, &m0, pkt.data(), pkt.size(), 64, trimmedLen));
+    assert(trimmedLen == paddedFcs.size() && awdlCoexRxMicCrcTrimmed == 1);
+    ic.ic_opmode = IEEE80211_M_STA;
+
+    // 20-byte BAR + 4-byte FCS (mpdu_len = 24) on promiscuous listener drops as awdlCoexPromiscEarlyShort.
+    desc.mpdu_len = 24;
+    FakeMbuf mBar;
+    assert(!runMqTrim(&ic, &sc, &desc, &mBar, pkt.data(), pkt.size(), 64, trimmedLen));
+    assert(mBar.freed && awdlCoexPromiscEarlyShort == 1 && ic.ic_stats.is_rx_tooshort == 0);
+
+    // 2. Fallback FCS + zero-padding trim in iwx_rx_frame even if mac_flags1 was 0.
+    FakeMbuf mFallback;
+    mFallback.seg = paddedFcs;
+    mFallback.pkthdr_len = paddedFcs.size();
+    cf = mFallback.seg.data();
+    assert(runActionNorm(&mFallback, cf, coexLen) == ItlAWDL::ParseResult::Valid);
+    assert(coexLen == baseAct.size() && awdlCoexActionFix[2] == 1 && awdlCoexZeroPadTrimmed == 2);
+
+    // 3. +HTC Action frame (4-byte HT Control present AND residual Order bit) + chained mbuf.
+    auto htcAct = baseAct;
+    htcAct[1] |= 0x80;
+    const uint8_t htcField[4] = {0x11, 0x22, 0x33, 0x44};
+    htcAct.insert(htcAct.begin() + 24, htcField, htcField + 4);
+    FakeMbuf s1, s2;
+    s1.seg.assign(htcAct.begin(), htcAct.begin() + 26);
+    s2.seg.assign(htcAct.begin() + 26, htcAct.end());
+    s1.next = &s2;
+    s1.pkthdr_len = htcAct.size();
+    cf = s1.seg.data();
+    assert(runActionNorm(&s1, cf, coexLen) == ItlAWDL::ParseResult::Valid);
+    assert(coexLen == baseAct.size() && !(cf[1] & 0x80) && awdlCoexActionFix[0] == 1 && awdlCoexActionFix[1] == 1);
+
+    auto resOrderAct = baseAct;
+    resOrderAct[1] |= 0x80;
+    FakeMbuf mRes;
+    mRes.seg = resOrderAct;
+    mRes.pkthdr_len = resOrderAct.size();
+    cf = mRes.seg.data();
+    assert(runActionNorm(&mRes, cf, coexLen) == ItlAWDL::ParseResult::Valid);
+    assert(coexLen == baseAct.size() && !(cf[1] & 0x80) && awdlCoexActionFix[1] == 2);
+
+    // 4. QoS Data: chained mbuf + +HTC (both 4-byte field and residual Order bit) + trailing 4-byte FCS.
+    auto baseData = makeValidQosData();
+    auto htcData = baseData;
+    htcData[1] |= 0x80;
+    htcData.insert(htcData.begin() + 26, htcField, htcField + 4);
+    htcData.insert(htcData.end(), fcs, fcs + 4);
+    FakeMbuf d1, d2;
+    d1.seg.assign(htcData.begin(), htcData.begin() + 31);
+    d2.seg.assign(htcData.begin() + 31, htcData.end());
+    d1.next = &d2;
+    d1.pkthdr_len = htcData.size();
+    size_t outDataLen = 0;
+    assert(runDataNorm(&ic, &d1, d1.seg.data(), true, 149, IWX_RATE_MCS_CHAN_WIDTH_80, outDataLen));
+    assert(outDataLen == baseData.size() && awdlCoexDataHtcStripped == 1 && awdlCoexDataRxNotCopied == 0);
+
+    auto resData = baseData;
+    resData[1] |= 0x80;
+    FakeMbuf dRes;
+    dRes.seg = resData;
+    dRes.pkthdr_len = resData.size();
+    assert(runDataNorm(&ic, &dRes, dRes.seg.data(), true, 149, 0, outDataLen));
+    assert(outDataLen == baseData.size() && awdlCoexDataHtcStripped == 2);
+
+    printf("PASS MFLG1_MIC_CRC_LEN FCS trim, zero-pad+FCS fallback, +HTC (present & residual), and chained-mbuf AWDL Action/Data RX\n");
+    return 0;
+}
+'''
+with tempfile.TemporaryDirectory(prefix='forbidden-rxnorm-') as d:
+ src_cpp = Path(d) / 'rxnorm.cpp'
+ exe_cpp = Path(d) / 'rxnorm'
+ src_cpp.write_text(norm_prog)
+ subprocess.run(['xcrun', 'clang++', '-std=c++14', '-fsanitize=address,undefined', '-I' + str(R / 'include'),
+                 str(src_cpp), '-o', str(exe_cpp)], check=True)
+ subprocess.run([str(exe_cpp)], check=True)

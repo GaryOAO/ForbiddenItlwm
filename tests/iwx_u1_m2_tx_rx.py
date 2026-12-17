@@ -36,9 +36,11 @@ extracted = "\n\n".join([
     extract_fn(iwx_src, "const struct iwx_rate *ItlIwx::\niwx_tx_fill_cmd("),
     extract_fn(iwx_src, "static int iwx_tid_live_queue(const struct iwx_softc *sc, int tid)\n{"),
     extract_fn(iwx_src, "int ItlIwx::\niwx_tx("),
-    extract_fn(iwx_src, "void ItlIwx::\niwx_rx_tx_cmd("),
     extract_fn(iwx_src, "static bool\niwx_txq_reclaim_ok("),
+    extract_fn(iwx_src, "void ItlIwx::\niwx_rx_tx_cmd("),
+    extract_fn(iwx_src, "static ItlAWDL::NativeBaOwner\nawdlNativeBaLiveOwner("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_rx_tx_ba_notif("),
+    extract_fn(iwx_src, "void ItlIwx::\niwx_ampdu_txq_advance("),
     extract_fn(iwx_src, "int ItlIwx::\niwx_disable_mgmt_queue("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_dump_driver_status("),
     extract_fn(iwx_src, "void ItlIwx::\niwx_watchdog("),
@@ -65,6 +67,7 @@ assert "iwx_cancel_session_protection(sc, in);" in run_fn
 
 program = r"""
 #define IWX_DEBUG 1
+#define IWX_TEST_AWDL_NATIVE_BA 1
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
@@ -259,6 +262,7 @@ enum {
 #define SEQ_LT(a, b) ((int16_t)((uint16_t((a) - (b))) << 4) < 0)
 
 constexpr uint8_t kAwdlBaStationId = 3;
+constexpr uint8_t kAwdlBaTxTid = 0;
 constexpr uint8_t kAwdlCh6TxStaId = 4;
 constexpr unsigned kAwdlAmsduTxBuffer = 4096;
 
@@ -267,6 +271,7 @@ struct Packet {
     uint32_t len = 0;
     uint32_t flags = MBUF_PKTHDR;
     bool freed = false;
+    unsigned proofId = 0;
 };
 using mbuf_t = Packet *;
 static int g_live_mbufs = 0;
@@ -477,13 +482,16 @@ struct iwx_tx_resp {
     uint16_t frame_ctrl; uint16_t tx_queue; uint16_t reserved2;
     iwx_agg_tx_status status;
 };
-struct iwx_compressed_ba_tfd { uint16_t q_num; uint16_t tfd_index; } __attribute__((packed));
+struct iwx_compressed_ba_tfd { uint16_t q_num, tfd_index; uint8_t scd_queue, tid, reserved[2]; } __attribute__((packed));
 struct iwx_compressed_ba_notif {
-    uint32_t flags; uint8_t sta_id; uint8_t reduced_txp; uint8_t tlc_rate_info; uint8_t retry_cnt;
-    uint32_t query_frame_cnt; uint32_t wireless_time; uint32_t tx_rate;
-    uint16_t txed; uint16_t done; uint16_t tfd_cnt;
+    uint32_t flags; uint8_t sta_id, reduced_txp, tlc_rate_info, retry_cnt;
+    uint32_t query_byte_cnt;
+    uint16_t query_frame_cnt, txed, done, reserved;
+    uint32_t wireless_time, tx_rate;
+    uint16_t tfd_cnt, ra_tid_cnt;
     iwx_compressed_ba_tfd tfd[16];
 } __attribute__((packed));
+static_assert(sizeof(iwx_compressed_ba_tfd)==8 && offsetof(iwx_compressed_ba_notif,tfd)==32,"BA v5 wire fixture");
 struct iwx_tx_queue_cfg_cmd { uint8_t sta_id; uint8_t tid; uint16_t flags; };
 struct iwx_tx_queue_cfg_rsp { uint16_t queue_number; uint16_t flags; uint16_t write_pointer; uint16_t reserved; };
 struct iwx_scd_queue_cfg_cmd {
@@ -516,7 +524,20 @@ struct iwx_softc {
     QFullMask qfullmsk;
     iwx_rxba_data sc_rxba_data[IWX_MAX_BAID];
     int sc_dmat = 0;
-    struct { uint32_t ba_notif_ok = 0; uint32_t ba_notif_fail = 0; uint32_t tx_postponed = 0; } sc_diag;
+    struct {
+        uint32_t ba_notif_ok = 0;
+        uint32_t ba_notif_fail = 0;
+        uint32_t tx_postponed = 0;
+        uint32_t ext_cca_count = 0;
+        uint64_t ext_cca_last_ms = 0;
+        uint32_t bt_notif_count = 0;
+        uint32_t bt_activity_grading = 0;
+        uint32_t bt_ci_compliance = 0;
+        uint8_t bt_primary_lut = 0;
+        uint8_t bt_secondary_lut = 0;
+        uint8_t bt_wifi_loss_low = 0;
+        uint8_t bt_wifi_loss_hi = 0;
+    } sc_diag;
     task init_task;
 };
 
@@ -537,9 +558,14 @@ static void IWX_WRITE(iwx_softc *, uint32_t, uint32_t) {}
 static unsigned g_restart_site, g_restart_calls;
 static bool g_restart_agg;
 static void itlFwNoteRestart(unsigned site, bool agg = false) { g_restart_site = site; g_restart_agg = agg; ++g_restart_calls; }
+// The extension-channel verdict on a stopped queue (ItlCcaWidth.hpp, tests/cca_width.cpp): the seam only.
+static bool g_cca_stall, g_cca_stall_station;
+static unsigned g_cca_stall_calls;
+static bool itlCcaWidthOnStall(iwx_softc *, uint64_t, bool stationQueue)
+{ ++g_cca_stall_calls; g_cca_stall_station = stationQueue; return stationQueue && g_cca_stall; }
 
 namespace ItlAWDL {
-struct PeerSlot { int txQueue = -1; bool added = false; int txState = 0; int epoch = 0; bool txAmsduAgreed = false; uint8_t accepted = 0; uint32_t delbaWaitGen = 0; int delbaWaitEpoch = 0; int delbaWaitTid = 0; uint32_t delbaAttemptId = 0; int delbaResult = 0; uint64_t txLastNotifUS = 0; uint64_t txLastAggUS = 0; struct { bool bulk = false; } txBulk; struct { bool paused = false; } pause; };
+struct PeerSlot { bool txV3NoDoorbell = false; int txQueue = -1; uint8_t station = 0xff; bool added = false; int txState = 0; int epoch = 0; bool txAmsduAgreed = false; uint8_t accepted = 0; uint32_t delbaWaitGen = 0; int delbaWaitEpoch = 0; int delbaWaitTid = 0; uint32_t delbaAttemptId = 0; int delbaResult = 0; uint64_t txLastNotifUS = 0; uint64_t txLastAggUS = 0; struct { bool bulk = false; } txBulk; struct { bool paused = false; } pause; };
 static bool sameAddress(const uint8_t *, const uint8_t *) { return false; }
 static bool amsduWellFormed(const uint8_t *, size_t, unsigned) { return false; }
 static bool isAddbaFrame(const uint8_t *, size_t) { return false; }
@@ -590,6 +616,7 @@ static unsigned awdlCoexBaAskOK = 0, awdlCoexBaAskFailed = 0, awdlCoexDelbaFaile
 static unsigned awdlCoexBaEmptyWithReady = 0, awdlCoexBaEmptyNoReady = 0, awdlCoexBaRefillKicks = 0, awdlCoexBaRefillFrames = 0, awdlCoexBaRefillStillEmptyReady = 0;
 static unsigned awdlPeerBaRefillKicks = 0, awdlPeerBaRefillFrames = 0, awdlPeerTxAggFrames = 0, awdlCoexBaTxFrames = 0;
 static unsigned awdlAmsduTxLastLen = 0, awdlAmsduTxLastOffload = 0, awdlAmsduTxLastTb1 = 0, awdlAmsduTxLastSegs = 0, awdlAmsduTxLastSeg0 = 0, awdlAmsduTxLastSeg1 = 0, awdlAmsduTxLastQueue = 0;
+#include <AWDLLlwRecovery.hpp>
 static uint64_t awdlCoexLastCompletionUS = 0, awdlTxLastCompletionUS = 0, awdlTx80PeerUS = 0, awdlSyncBuildUS = 0, awdlAdv149PendingTplUS = 0, awdlCh6TxTplUS = 0;
 static uint32_t awdlTx80PeerGeneration = 0;
 static uint8_t awdlTx80Peer[6] = {};
@@ -608,6 +635,15 @@ static struct { unsigned step = 0; } awdlDataRate;
 static const unsigned kAwdlCoexRateMcs[5] = {0, 1, 2, 3, 4};
 enum { kCoexSlotDelba = 1, kCoexSlotBaAnswer = 2, kCoexSlotBaAsk = 3, kCoexBaTxAgreed = 2 };
 static ItlAWDL::PeerSlot awdlPeers[4], awdlPeer;
+static uint8_t awdlPeerIndex(const ItlAWDL::PeerSlot &p) { return uint8_t(&p-awdlPeers); }
+#include <AWDLNativeTxBaProof.hpp>
+static int awdlCoexBaGen=-1;
+static bool awdlNativeBaProofEnabled=false;
+static ItlAWDL::NativeBaTrial awdlNativeBaProof;
+static uint64_t awdlNativeBaProofLastReport=0;
+static unsigned g_proofPublications=0;
+static std::vector<unsigned> g_proofRelease;
+static void awdlPublishNativeBaTrial() { ++g_proofPublications; }
 static struct { int count = 0; void markNewestWideRate() {} } awdlBurst;
 struct DummyTrace { void note(uint64_t, uint32_t, uint32_t, uint16_t, uint16_t, uint8_t, unsigned, unsigned, uint32_t) {} } awdlBaTrace, awdlCoexBaTrace;
 static struct { uint64_t a; uint32_t b, c; int d, q; uint16_t e, f, g; } awdlCoexBaLastRefillSample;
@@ -616,11 +652,19 @@ static bool awdlMonitorRequestValidCoex(mbuf_t) { return true; }
 static bool awdlMonitorRequestValid(mbuf_t) { return true; }
 static struct { bool bulk = false; } awdlTx80Bulk;
 static bool awdlBaResponseInFlight = false;
-static bool awdlCoexQueueMatches(iwx_softc *, int) { return false; }
+static bool awdlCoexQueueMatches(iwx_softc *sc, int qid) { return awdlCoexQueue >= 0 && awdlCoexGeneration == sc->sc_generation && qid == awdlCoexQueue; }
 static bool awdlCoexOrphanMatches(iwx_softc *, int) { return false; }
 static bool awdlCh6TxQueueMatches(iwx_softc *, int) { return false; }
-static ItlAWDL::PeerSlot *awdlPeerForTxQueue(int) { return nullptr; }
-static ItlAWDL::PeerSlot *awdlPeerForTxQueueInGen(iwx_softc *, int) { return nullptr; }
+static ItlAWDL::PeerSlot *awdlPeerForTxQueue(int qid) {
+    if(qid < 0) return nullptr;
+    for (auto &p:awdlPeers) if(p.added && p.txQueue==qid) return &p;
+    return nullptr;
+}
+static ItlAWDL::PeerSlot *awdlPeerForTxQueueInGen(iwx_softc *sc, int qid) {
+    if (qid < 0 || sc->sc_generation!=awdlCoexBaGen) return nullptr;
+    for (auto &p:awdlPeers) if(p.added && p.txQueue==qid) return &p;
+    return nullptr;
+}
 static ItlAWDL::PeerSlot *awdlBaPeerForStation(uint8_t) { return nullptr; }
 static uint64_t awdlUptimeUS() { return 1000; }
 static void awdlAdvNote(int, uint64_t, uint64_t) {}
@@ -659,22 +703,19 @@ public:
     uint8_t iwx_ridx2rate(ieee80211_rateset *, int idx) { return uint8_t(iwx_rates[idx].rate); }
     int iwx_rate2idx(int) { return 0; }
     void iwx_tx_update_byte_tbl(iwx_softc *, iwx_tx_ring *, int, uint16_t, uint16_t) {}
-    void iwx_ampdu_txq_advance(iwx_softc *sc, iwx_tx_ring *ring, int idx) {
-        while (ring->tail != idx) {
-            if (ring->data[ring->tail].m) {
-                mbuf_freem(ring->data[ring->tail].m);
-                ring->data[ring->tail].m = nullptr;
-                ring->queued--;
-            }
-            ring->tail = (ring->tail + 1) % ring->ring_count;
-        }
+    void iwx_ampdu_txq_advance(iwx_softc *, iwx_tx_ring *, int);
+    void iwx_txd_done(iwx_softc *, iwx_tx_data *d) {
+        if(d->m && d->m->proofId) g_proofRelease.push_back(d->m->proofId);
+        mbuf_freem(d->m);
+        d->m=nullptr;
     }
     void iwx_clear_oactive(iwx_softc *, iwx_tx_ring *) {}
     void iwx_rx_tx_cmd_single(iwx_softc *, iwx_rx_packet *, iwx_tx_data *, bool, bool) {}
     void iwx_handle_m4_tx_done(iwx_softc *, iwx_tx_data *, int, bool) {}
     void awdlAfterCompletion(iwx_softc *) {}
     void awdlCoexDataPump(iwx_softc *, unsigned) {}
-    void awdlCoexScheduleStart(iwx_softc *) {}
+    int awdl_schedule_starts = 0;
+    void awdlCoexScheduleStart(iwx_softc *) { ++awdl_schedule_starts; }
     void awdlAirtimeSample(iwx_softc *) {}
     void iwx_nic_error(iwx_softc *) { ++nic_errors; }
     void iwx_reset_tx_ring(iwx_softc *, iwx_tx_ring *r) { r->queued = r->cur = r->tail = r->tid = 0; }
@@ -824,7 +865,10 @@ int main() {
         sc->sc_tx_timer[1] = 1;
         g_init_task_adds = 0;
         drv.nic_errors = 0;
+        const int q1Queued = sc->txq[1].queued;
+        sc->txq[1].queued = 1;                                  // a frame is waiting: a clock on an empty queue is no stall
         ItlIwx::iwx_watchdog(&sc->sc_ic.ic_if);
+        sc->txq[1].queued = q1Queued;
         assert(sc->sc_tx_timer[1] == 0);
         assert(drv.nic_errors == 1 && g_init_task_adds == 1);
         assert(sc->sc_ic.ic_if.netStat->outputErrors == 1);
@@ -892,9 +936,93 @@ int main() {
         sc->sc_tx_timer[5] = 1;
         ItlIwx::iwx_watchdog(&sc->sc_ic.ic_if);
         assert(g_restart_calls == 3 && !g_restart_agg && itlTxLastStall.kind == kItlTxStallOther);
+        assert(g_cca_stall_calls == 3 && !g_cca_stall_station);     // asked at each stall; a foreign queue is not the station's
         sc->sc_tid_data[0].qid = 5;
         baNotif(5, (q5.tail + q5.queued) % q5.ring_count);
         assert(q5.queued == 0 && g_live_mbufs == 0);
+        // ... the extension channel's doing (the BSS was capped a width down): site 16, no send aggregation fault.
+        sendQos();
+        sc->sc_tx_timer[5] = 1;
+        g_cca_stall = true;
+        ItlIwx::iwx_watchdog(&sc->sc_ic.ic_if);
+        g_cca_stall = false;
+        assert(g_cca_stall_calls == 4 && g_cca_stall_station);
+        assert(g_restart_calls == 4 && g_restart_site == 16 && !g_restart_agg);
+        assert(itlTxStalls == 4 && itlTxLastStall.kind == kItlTxStallAgg);      // still recorded as a stall
+        baNotif(5, (q5.tail + q5.queued) % q5.ring_count);
+        assert(q5.queued == 0 && g_live_mbufs == 0);
+        // ... a clock that runs out on a queue holding nothing (an AirDrop queue after its last frame: the 12-15
+        // 21:07 boot's restart on queue 2 with 0 queued): no stall, no restart, counted; other queues still tick.
+        const uint32_t idleBefore = itlTxIdleExpiries;
+        sc->sc_tx_timer[5] = 1;
+        sc->sc_tx_timer[1] = 7;
+        ItlIwx::iwx_watchdog(&sc->sc_ic.ic_if);
+        assert(g_restart_calls == 4 && itlTxStalls == 4 && g_cca_stall_calls == 4);
+        assert(itlTxIdleExpiries == idleBefore + 1 && itlTxIdleExpiryQueue == 5);
+        assert(sc->sc_tx_timer[5] == 0 && sc->sc_tx_timer[1] == 6 && sc->sc_ic.ic_if.if_timer == 1);
+        sc->sc_tx_timer[1] = 0;
+
+        // AirDrop queue (awdlCoexQueue) completions: partial reclaim refreshes the clock, draining stops it,
+        // and station progress counters are left untouched (12-15 21:07 boot queue 2 false-stall fix).
+        {
+            awdlCoexQueue = 5;
+            awdlCoexGeneration = sc->sc_generation;
+            q5.cur = q5.tail = 0;
+            q5.queued = 2;
+            q5.data[0].m = alloc_pkt(40, IEEE80211_FC0_TYPE_DATA, 0);
+            q5.data[1].m = alloc_pkt(40, IEEE80211_FC0_TYPE_DATA, 0);
+            sc->sc_tx_timer[5] = 3;
+            const uint32_t respBefore = itlTxResponses[5], freedBefore2 = itlTxFreed[5], baBefore2 = itlTxBaNotifs[5];
+            // Single-frame TX response reclaims slot 0 (1 frame left): timer refreshes to kItlTxTimeoutTicks.
+            iwx_rx_packet txp{};
+            txp.payload_len = sizeof(iwx_tx_resp) + sizeof(uint32_t);
+            auto *tr = reinterpret_cast<iwx_tx_resp *>(txp.data);
+            tr->frame_count = 1;
+            tr->tx_queue = 5;
+            tr->status.status = htole16(IWX_TX_STATUS_SUCCESS);
+            uint32_t ssn1 = htole32(1);
+            memcpy(&tr->status + 1, &ssn1, sizeof(ssn1));
+            drv.iwx_rx_tx_cmd(sc, &txp, &rx_d);
+            assert(q5.queued == 1 && sc->sc_tx_timer[5] == kItlTxTimeoutTicks);
+            assert(itlTxResponses[5] == respBefore && itlTxFreed[5] == freedBefore2);
+            // Second TX response drains the AirDrop queue: timer stops at 0.
+            uint32_t ssn2 = htole32(2);
+            memcpy(&tr->status + 1, &ssn2, sizeof(ssn2));
+            drv.iwx_rx_tx_cmd(sc, &txp, &rx_d);
+            assert(q5.queued == 0 && sc->sc_tx_timer[5] == 0 && g_live_mbufs == 0);
+            assert(itlTxResponses[5] == respBefore && itlTxFreed[5] == freedBefore2);
+            // Compressed BA completion on an AirDrop queue also refreshes on progress and stops on drain.
+            q5.cur = q5.tail = 0;
+            q5.queued = 2;
+            q5.data[0].m = alloc_pkt(40, IEEE80211_FC0_TYPE_DATA, 0);
+            q5.data[1].m = alloc_pkt(40, IEEE80211_FC0_TYPE_DATA, 0);
+            sc->sc_tx_timer[5] = 4;
+            baNotif(5, 1);
+            assert(q5.queued == 1 && sc->sc_tx_timer[5] == kItlTxTimeoutTicks && itlTxBaNotifs[5] == baBefore2);
+            baNotif(5, 2);
+            assert(q5.queued == 0 && sc->sc_tx_timer[5] == 0 && g_live_mbufs == 0 && itlTxBaNotifs[5] == baBefore2);
+            awdlCoexQueue = -1;
+            awdlCoexGeneration = -1;
+        }
+
+        // Watchdog fallback listener start: stale awdlCoexAdded from an old generation still triggers re-add.
+        {
+            sc->sc_ic.ic_opmode = IEEE80211_M_STA;
+            sc->sc_ic.ic_state = IEEE80211_S_RUN;
+            bss.in_ni.ni_port_valid = 1;
+            sc->sc_generation = 3;
+            awdlCoexAdded = true;
+            awdlCoexGeneration = 2;
+            drv.awdl_schedule_starts = 0;
+            ItlIwx::iwx_watchdog(&sc->sc_ic.ic_if);
+            assert(drv.awdl_schedule_starts == 1);
+            // Live in current generation does not re-schedule.
+            awdlCoexGeneration = 3;
+            ItlIwx::iwx_watchdog(&sc->sc_ic.ic_if);
+            assert(drv.awdl_schedule_starts == 1);
+            awdlCoexAdded = false;
+            awdlCoexGeneration = -1;
+        }
     }
 
     // 3. iwx_fw_rateidx_ofdm / cck and data rate_n_flags zeroing.
@@ -991,14 +1119,44 @@ int main() {
     {
 #define IWX_NOTIF_FITS(pkt, T) (iwx_rx_packet_payload_len(pkt) >= sizeof(T))
 #define SYNC_RESP_STRUCT(_var_, _pkt_, t) do { _var_ = (t)((_pkt_)->data); } while (0)
+#ifndef MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
+        static constexpr uint32_t IWX_DP_MON_NOTIF_TYPE_EXT_CCA = 0;
+        auto awdlUptimeUS = []() -> uint64_t { return 12345000ULL; };
+        // The width step-down's entry point (ItlCcaWidth.hpp, tests/cca_width.cpp): each EXT_CCA notification
+        // reaches it once, with the time it was counted at.
+        static unsigned ccaWidthNotifs;
+        static uint64_t ccaWidthLastUS;
+        ccaWidthNotifs = 0;
+        ccaWidthLastUS = 0;
+        auto itlCcaWidthOnNotif = [](iwx_softc *, uint64_t now) { ++ccaWidthNotifs; ccaWidthLastUS = now; };
         struct iwx_datapath_monitor_notif {
             uint32_t type;
             uint8_t link_id;
             uint8_t reserved[3];
         };
-        auto check_rx_code = [&](uint32_t code, size_t payload_len) -> int {
+        struct iwx_bt_coex_prof_old_notif {
+            uint32_t mbox_msg[4];
+            uint32_t msg_idx;
+            uint32_t bt_ci_compliance;
+            uint32_t primary_ch_lut;
+            uint32_t secondary_ch_lut;
+            uint32_t bt_activity_grading;
+            uint8_t ttc_status;
+            uint8_t rrc_status;
+            uint8_t wifi_loss_low_rssi;
+            uint8_t wifi_loss_mid_high_rssi;
+        } __attribute__((packed));
+        struct iwx_bt_coex_profile_notif {
+            uint8_t wifi_loss_low_rssi[3][2];
+            uint8_t wifi_loss_mid_high_rssi[3][2];
+        } __attribute__((packed));
+        auto check_rx_code = [&](uint32_t code, size_t payload_len, const void *payload_data = nullptr) -> int {
             iwx_rx_packet p{};
             p.payload_len = payload_len;
+            if (payload_data && payload_len <= sizeof(p.data))
+                memcpy(p.data, payload_data, payload_len);
             iwx_rx_packet *pkt = &p;
             int handled = 1;
             switch (code) {
@@ -1009,15 +1167,152 @@ int main() {
             }
             return handled;
         };
-        assert(check_rx_code(0x5f4, sizeof(iwx_datapath_monitor_notif)) == 1);
+        sc->sc_diag = {};
+        iwx_datapath_monitor_notif mon{};
+        mon.type = IWX_DP_MON_NOTIF_TYPE_EXT_CCA;
+        assert(check_rx_code(0x5f4, sizeof(mon), &mon) == 1);
+        assert(sc->sc_diag.ext_cca_count == 1 && sc->sc_diag.ext_cca_last_ms == 12345);
+        assert(ccaWidthNotifs == 1 && ccaWidthLastUS == 12345000ULL);
         assert(check_rx_code(0x5f4, 2) == 1); // short notif breaks cleanly as handled
+        assert(sc->sc_diag.ext_cca_count == 1 && ccaWidthNotifs == 1);
+        mon.type = 1;   // another monitor type: counted nowhere, the step-down not asked
+        assert(check_rx_code(0x5f4, sizeof(mon), &mon) == 1);
+        assert(sc->sc_diag.ext_cca_count == 1 && ccaWidthNotifs == 1);
+        iwx_bt_coex_prof_old_notif bt_old{};
+        bt_old.bt_ci_compliance = 3;
+        bt_old.primary_ch_lut = 1;
+        bt_old.secondary_ch_lut = 2;
+        bt_old.bt_activity_grading = 4;
+        bt_old.wifi_loss_low_rssi = 15;
+        bt_old.wifi_loss_mid_high_rssi = 25;
+        assert(check_rx_code(0xce, sizeof(bt_old), &bt_old) == 1);
+        assert(sc->sc_diag.bt_notif_count == 1 && sc->sc_diag.bt_activity_grading == 4 &&
+               sc->sc_diag.bt_ci_compliance == 3 && sc->sc_diag.bt_primary_lut == 1 &&
+               sc->sc_diag.bt_secondary_lut == 2 && sc->sc_diag.bt_wifi_loss_low == 15 &&
+               sc->sc_diag.bt_wifi_loss_hi == 25);
         assert(check_rx_code(0xce, 0) == 1);
+        assert(sc->sc_diag.bt_notif_count == 2);
+        iwx_bt_coex_profile_notif bt_new{};
+        bt_new.wifi_loss_low_rssi[1][0] = 10;
+        bt_new.wifi_loss_low_rssi[1][1] = 30;
+        bt_new.wifi_loss_mid_high_rssi[1][0] = 40;
+        bt_new.wifi_loss_mid_high_rssi[1][1] = 20;
+        assert(check_rx_code(IWX_WIDE_ID(0x9, 0xff), sizeof(bt_new), &bt_new) == 1);
+        assert(sc->sc_diag.bt_notif_count == 3 && sc->sc_diag.bt_wifi_loss_low == 30 &&
+               sc->sc_diag.bt_wifi_loss_hi == 40);
         assert(check_rx_code(IWX_WIDE_ID(0x9, 0xff), 0) == 1);
         assert(check_rx_code(0xdead, 0) == 0);
 #undef SYNC_RESP_STRUCT
 #undef IWX_NOTIF_FITS
     }
 
+
+    // ABI v5-shaped synthetic notifications through the production parser and ring release routine.
+    // There is intentionally no claim these bytes are a capture or identify an iPad.
+    {
+        using ItlAWDL::NativeBaOwner;
+        const int W=8, S=9;
+        sc->sc_generation=37;
+        sc->sc_ic.ic_state=IEEE80211_S_RUN;
+        awdlCoexBaGen=sc->sc_generation;
+        awdlCoexToken=99;
+        awdlCoexAdded=true;
+        auto &peer=awdlPeers[1];
+        peer.added=true; peer.epoch=43; peer.station=7; peer.txQueue=W; peer.txState=kCoexBaTxAgreed;
+        iwx_tfh_tfd dw[256]{}, ds[256]{};
+        auto &w=sc->txq[W];
+        auto &sta=sc->txq[S];
+        auto resetRing=[](iwx_tx_ring &r, iwx_tfh_tfd *d, int q, int start){
+            assert(!r.queued);
+            r.desc=d; r.ring_count=256; r.qid=q; r.tail=(start&255); r.cur=start;
+        };
+        auto add=[&](iwx_tx_ring &r, unsigned id){
+            auto *p=alloc_pkt(64);
+            p->proofId=id;
+            const unsigned index=unsigned(r.cur++)&255;
+            assert(!r.data[index].m);
+            r.data[index].m=p;
+            ++r.queued;
+        };
+        auto notify=[&](int queue, uint16_t boundary, unsigned station, unsigned tid, unsigned txed, unsigned done,
+                        unsigned count=1, bool shortPayload=false){
+            iwx_rx_packet pkt{};
+            constexpr size_t n=offsetof(iwx_compressed_ba_notif,tfd);
+            pkt.payload_len=n+(shortPayload?0:count*sizeof(iwx_compressed_ba_tfd));
+            auto *z=reinterpret_cast<iwx_compressed_ba_notif *>(pkt.data);
+            z->sta_id=uint8_t(station); z->flags=htole32(IWX_BA_RESP_TX_AGG);
+            z->tfd_cnt=htole16(count); z->txed=htole16(txed); z->done=htole16(done);
+            z->tfd[0].q_num=htole16(queue); z->tfd[0].tfd_index=htole16(boundary); z->tfd[0].tid=uint8_t(tid);
+            if(count==2){ z->tfd[1].q_num=S; z->tfd[1].tfd_index=htole16(sta.cur); z->tfd[1].tid=0; }
+            iwx_rx_data d{};
+            drv.iwx_rx_tx_ba_notif(sc,&pkt,&d);
+        };
+        resetRing(w,dw,W,254);
+        resetRing(sta,ds,S,10);
+        const NativeBaOwner id{37,99,43,W,7,0,1};
+        assert(awdlNativeBaProof.allocated(37,S));
+        assert(awdlNativeBaProof.allocated(37,W));
+        assert(awdlNativeBaProof.arm(id,true,true));
+        awdlNativeBaProofEnabled=true;
+        add(w,101);add(w,102);add(w,103);add(sta,201);add(sta,202);
+        notify(W,257,7,0,3,3,1,true); // payload ends before the one declared TFD
+        assert(w.queued==3 && sta.queued==2 && g_proofRelease.empty());
+        notify(32,257,7,0,3,3);      // entirely invalid qid
+        notify(W,260,7,0,3,3);      // impossible forward boundary
+        assert(w.queued==3 && sta.queued==2 && g_proofRelease.empty());
+        notify(W,254,7,0,3,3);      // emits a non-proof observation, same fixture clock as the next event
+        assert(g_proofPublications==1 && awdlNativeBaProof.evidence().noAdvance==1);
+        notify(W,257,7,0,3,3);      // two distinct slots at wrap + one more
+        assert((g_proofRelease==std::vector<unsigned>{101,102,103}));
+        assert(w.tail==1 && w.queued==0 && sta.queued==2);
+        assert(awdlNativeBaProof.evidence().proven==1 && awdlNativeBaProof.evidence().acked==3 && g_proofPublications==2);
+        notify(W,257,7,0,3,3);      // duplicate/no progress: no second completion
+        assert(g_proofRelease.size()==3 && awdlNativeBaProof.evidence().noAdvance==2);
+        notify(S,12,IWX_STATION_ID,0,2,2);   // ordinary positive control leaves AWDL evidence alone
+        assert(g_proofRelease.size()==5 && sta.queued==0 && awdlNativeBaProof.evidence().proven==1);
+        add(w,104);add(w,105);notify(W,259,8,0,2,2); // same qid, wrong wire station
+        add(w,106);add(w,107);notify(W,261,7,6,2,2); // same qid, wrong wire TID
+        assert(awdlNativeBaProof.evidence().wrong==2 && awdlNativeBaProof.evidence().proven==1);
+        add(w,108);add(w,109);add(sta,203);add(sta,204);
+        notify(W,263,7,0,4,4,2);   // whole-notice totals cannot be assigned to one peer TID
+        assert(awdlNativeBaProof.evidence().multi==1 && awdlNativeBaProof.evidence().acked==3);
+        add(w,110);notify(W,264,7,0,1,1); // single-frame reports do not prove an aggregate
+        assert(awdlNativeBaProof.evidence().notAggregate==1);
+        ++peer.epoch;
+        add(w,111);add(w,112);notify(W,266,7,0,2,2); // host owner changed, old evidence not reusable
+        assert(awdlNativeBaProof.evidence().stale==1 && awdlNativeBaProof.evidence().proven==1);
+        --peer.epoch;
+        assert(awdlNativeBaProof.retirePeer(37,99,43,1));
+        assert(!awdlNativeBaProof.watching(W) && !awdlNativeBaProof.allocated(37,W));
+        assert(!awdlNativeBaProof.arm(id,false,true));
+        const size_t old=g_proofRelease.size();
+        notify(W,266,7,0,2,2);
+        assert(g_proofRelease.size()==old && awdlNativeBaProof.evidence().proven==1);
+        assert(g_proofPublications>0 && g_live_mbufs==0);
+        // Production reclaim remains unchanged. Rejected proof isn't a claim
+        // that the legacy completion path vetoes that synthetic notification.
+        awdlNativeBaProofEnabled=false;
+        assert(awdlNativeBaProof.allocated(38,W)); // physical firmware reset opens a new proof epoch
+        assert(!awdlNativeBaProof.arm(id,true,true)); // not the old generation
+        // Drive the actual TX function: an API77 fresh-queue witness survives an
+        // unsuccessful attempt, but no successful post can leave it set.
+        iwx_device_cmd cmdW[256]{};
+        resetRing(w,dw,W,0);
+        w.cmd=cmdW;
+        peer.txV3NoDoorbell=true;
+        awdlCoexData=true; awdlCoexBaSendingAgg=false;
+        awdlCoexGeneration=sc->sc_generation;
+        assert(drv.iwx_tx(sc,alloc_pkt(64,0x88,0),&bss.in_ni,0,W)==EACCES);
+        assert(peer.txV3NoDoorbell && w.queued==0);
+        awdlCoexBaSendingAgg=true;
+        assert(drv.iwx_tx(sc,alloc_pkt(64,0x88,0),&bss.in_ni,0,W)==0);
+        assert(!peer.txV3NoDoorbell && w.queued==1);
+        notify(W,1,7,0,1,1);
+        assert(!peer.txV3NoDoorbell && w.queued==0 && g_live_mbufs==0);
+        awdlCoexBaSendingAgg=awdlCoexData=false;
+        awdlPeers[1]={}; awdlCoexAdded=false;
+        puts("BA proof: verified actual parser/reclaim on v5 synthetic payload, wrap/FIFO, native peer and station controls, stale/malformed/retired rejected as evidence");
+    }
     puts("U1-M2 TX/RX/BA/DMA/per-queue watchdog: passed (ASan/UBSan)");
     return 0;
 }
@@ -1028,7 +1323,7 @@ with tempfile.TemporaryDirectory(prefix="iwx-u1-m2-") as tmpdir:
     exe = Path(tmpdir) / "test"
     cpp.write_text(program)
     subprocess.run([
-        "xcrun", "clang++", "-std=c++14",
+        "xcrun", "clang++", "-std=c++14", "-I", str(root / "include"),
         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
         str(cpp), "-o", str(exe)
     ], check=True)

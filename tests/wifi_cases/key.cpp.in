@@ -1,0 +1,33 @@
+int main() {
+    ItlIwx drv;
+    iwx_node bss;
+    auto *sc = &drv.com;
+    auto *ic = &sc->sc_ic;
+    for (int kid = 0; kid < 4; ++kid) {
+        for (int reverse = 0; reverse < 2; ++reverse) {
+            for (int mode = 0; mode < 3; ++mode) {
+                reset_driver(drv, bss);
+                auto ptk = make_ccmp_key(0, false, 0x42);
+                auto gtk = make_ccmp_key(kid, true, 0x43);
+                sc->sc_in_rx_intr = 1;
+                bool queued = ItlIwx::iwx_set_key(ic, &bss.in_ni, reverse ? &gtk : &ptk) == EBUSY;
+                queued &= ItlIwx::iwx_set_key(ic, &bss.in_ni, reverse ? &ptk : &gtk) == EBUSY;
+                sc->sc_in_rx_intr = 0;
+                bool interrupted = false;
+                g_mid_cmd_hook = [&](iwx_softc *s) {
+                    interrupted = true;
+                    if (mode == 0) ++s->sc_generation;
+                    else {
+                        ItlIwx::iwx_newstate(&s->sc_ic, IEEE80211_S_SCAN, -1);
+                        if (mode == 2) ItlIwx::iwx_newstate(&s->sc_ic, IEEE80211_S_AUTH, -1);
+                    }
+                };
+                ItlIwx::iwx_setkey_task(sc);
+                bool ok = queued && interrupted && !sc->sc_diag.key_confirmed &&
+                    !sc->sc_diag.key_failed && !sc->sc_fw_key_table && !g_link_up_calls &&
+                    !bss.in_ni.ni_port_valid && TAILQ_EMPTY(&sc->sc_setkey_q);
+                printf("CASE cancel-%d/gtk%d/reverse%d %d\n", mode, kid, reverse, ok);
+            }
+        }
+    }
+}

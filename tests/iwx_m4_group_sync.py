@@ -1007,6 +1007,12 @@ struct iwx_diag_stats {
     uint32_t key_timeout = 0;
     uint32_t m4_acked_count = 0;
     uint32_t rekey_count = 0;
+    uint64_t tx_bt_kills = 0;
+    uint64_t tx_bt_killed_frames = 0;
+    uint64_t tx_rts_fails = 0;
+    uint64_t tx_frame_retries = 0;
+    uint32_t tx_media_us_max = 0;
+    uint16_t tx_media_us_last = 0;
 };
 
 struct QFullMask {
@@ -1291,6 +1297,7 @@ static unsigned awdlCoexBaTxQueuedCap() { return 64; }
 static void awdlCoexDataPump(struct iwx_softc *, int) {}
 static void awdlAirtimeSample(struct iwx_softc *) {}
 static void itlFwNoteRestart(unsigned, bool = false) {}
+static bool itlCcaWidthOnStall(struct iwx_softc *, uint64_t, bool) { return false; }
 static int awdlCoexStartCalls = 0;
 static unsigned awdlSchedSecondTxRefused = 0, awdlSchedSecondSyncSent = 0, awdlSchedSecondTxSent = 0;
 static unsigned awdlTx80Completed = 0, awdlTx80Reported = 0, awdlTx80Acked = 0, awdlTx80ConsecutiveMisses = 0;
@@ -1315,6 +1322,7 @@ static unsigned awdlSyncLatBusyN = 0, awdlSyncLatBusySumUS = 0, awdlSyncLatBusyM
 static unsigned awdlSyncLatAggBusyN = 0, awdlSyncLatAggBusySumUS = 0;
 static int awdlSyncSubmitRing = 0, awdlSyncSubmitAgg = 0;
 static uint64_t awdlSubmitUS = 0, awdlLastDoneUS = 0, awdlFlightSumUS = 0, awdlTxLastCompletionUS = 0;
+#include <AWDLLlwRecovery.hpp>
 static uint64_t awdlCoexLastCompletionUS = 0, awdlCoexStuckStreak = 0, awdlSyncBuildUS = 0;
 static uint64_t awdlAdv149PendingTplUS = 0, awdlCh6TxTplUS = 0, awdlTx80PeerUS = 0;
 static uint32_t awdlCoexToken = 0, awdlAmsduTxLastLen = 0, awdlAmsduTxLastOffload = 0, awdlAmsduTxLastTb1 = 0;
@@ -1336,7 +1344,7 @@ static int htMcsForStep(unsigned) { return -1; }
 enum class AckProbe { None, PeerForeign };
 enum class ParseResult { Valid, Invalid };
 struct ActionFrame {};
-struct PeerSlot {
+struct PeerSlot { bool txV3NoDoorbell = false;
     bool added = false;
     uint32_t epoch = 0;
     int txQueue = -1;
@@ -2814,7 +2822,7 @@ with tempfile.TemporaryDirectory(prefix="iwx-m4-group-sync-") as d:
     for wcl in (1, 0):
         exe = Path(d) / ("wcl" if wcl else "non-wcl")
         cmd = [
-            "xcrun", "clang++", "-std=c++14",
+            "xcrun", "clang++", "-std=c++14", "-I", str(root / "include"),
             "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unused-function",
             "-DIWX_TEST_M4_PORT_SYNC=1",
             "-fsanitize=address,undefined",

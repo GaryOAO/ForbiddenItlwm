@@ -621,6 +621,7 @@ static uint64_t awdlUptimeUS() { return g_uptime_us; }
 static uint32_t itlFwFaultRestarts, itlFwRestartSites[16], itlFwLastRestartSite;
 static uint64_t itlFwLastRestartUS;
 static ItlAWDL::FwDegradePolicy itlFwDegrade;
+static bool itlFwReloadPending = false;   // the debug hot-reload flag (kern.itlwm_iwx_api68)
 static uint64_t itlTxAggLastStartUS, itlTxqQuarantineSinceUS;
 static void (*g_on_stop)() = nullptr;   // runs inside iwx_stop (the teardown of a faulted firmware)
 static int g_driver_stopped = 0;
@@ -630,7 +631,7 @@ enum class ParseResult { Valid, Invalid };
 struct ActionFrame {};
 static constexpr unsigned kAmsduMaxSubframes = 4;
 static constexpr unsigned kMaxPeerSlots = 4;
-struct PeerSlot { uint8_t station = 0; uint32_t epoch = 0; bool txAmsduAgreed = false; int txState = 0; bool added = false; };
+struct PeerSlot { bool txV3NoDoorbell = false; uint8_t station = 0; uint32_t epoch = 0; bool txAmsduAgreed = false; int txState = 0; bool added = false; };
 static bool isPeerStation(unsigned) { return false; }
 static bool sameAddress(const uint8_t *, const uint8_t *) { return false; }
 static ParseResult parseAction(const uint8_t *, size_t, ActionFrame *) { return ParseResult::Invalid; }
@@ -700,6 +701,7 @@ public:
     WorkLoop *getMainWorkLoop() { return &wl; }
     CommandGate *getMainCommandGate() { return &gate; }
     uint32_t getTxQueueSize() { return 65536; }
+    void itlFwReloadApply() {}   // the deliberate firmware reload's cleanup (kern.itlwm_iwx_api68)
 
     void iwx_tx_ring_init(iwx_softc *, iwx_tx_ring *r, uint32_t sz) { r->ring_count = int(sz); }
     int iwx_dma_contig_alloc(DmaTag *, iwx_dma_info *d, size_t sz, size_t) {

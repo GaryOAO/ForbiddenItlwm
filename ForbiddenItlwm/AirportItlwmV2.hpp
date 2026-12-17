@@ -103,6 +103,7 @@ public:
     IOReturn buildAWDLTransmitFor(mbuf_t*, const uint8_t *destination, size_t maxLength);
     bool serviceAWDLTransmit();
     unsigned queuedAWDLTransmit();
+    bool copyAWDLLlwWaitCounts(ItlAWDL::PumpWaitCounts &);
     unsigned heldShortAWDLTransmit();
     virtual bool init(OSDictionary *properties) override;
     virtual void free() override;

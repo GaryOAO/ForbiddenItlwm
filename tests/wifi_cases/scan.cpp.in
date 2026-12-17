@@ -1,0 +1,107 @@
+// The host queue coalesces state changes in ns_nstate/ns_arg as iwx_newstate does.
+// Each scenario starts with a fresh device. The legacy case tests the WCL
+// capability contract only, without pretending to execute iwm/iwn firmware.
+bool exercise(int scenario, int directed) {
+    ItlIwx drv;
+    iwx_node bss;
+    init_driver(drv, bss);
+    auto *sc = &drv.com;
+    auto *ic = &sc->sc_ic;
+    ic->ic_state = IEEE80211_S_SCAN;
+    ic->ic_event_handler = on_wcl_event;
+    IOService svc;
+    TimerMock scanTimer, joinTimer;
+    HalServiceMock hal{ic};
+    AirportItlwmSkywalkInterface wcl{};
+    wcl.fHalService = &hal;
+    wcl.instance = &svc;
+    wcl.scanSource = &scanTimer;
+    wcl.joinTimer = &joinTimer;
+    g_wcl = &wcl;
+    auto first = make_scan_req((directed & 1) ? "Old" : nullptr, {6});
+    auto next = make_scan_req((directed & 2) ? "New" : nullptr, {149});
+    auto task = [&] { ItlIwx::iwx_newstate_task(sc); };
+    auto done = [&](uint32_t uid) { drv.deliverScanNotif(sc, IWX_SCAN_COMPLETE_UMAC, uid); };
+    if (scenario == 9) {
+        // An autonomous firmware scan owns UID 99 before WCL asks for ch149.
+        sc->sc_flags |= IWX_FLAG_SCANNING;
+        sc->sc_scan_uid = 99;
+        auto req = make_scan_req(nullptr, {149}, directed ? 2 : 1);
+        if (wcl.startWCLScan(&req)) return false;
+        task();
+        done(99);
+        if (wcl.scanCompleted || !wcl.scanPending) return false;
+        if (!g_scan_calls) task(); // a deferred handover is also valid
+        if (g_scan_calls != 1 || !sc->sc_scan_uid || sc->sc_scan_uid == 99) return false;
+        done(sc->sc_scan_uid);
+        return wcl.scanCompleted && !g_init_task_calls;
+    }
+    if (scenario == 0) {
+        sc->sc_flags |= IWX_FLAG_SCANNING;
+        if (wcl.leaveWCLNetwork() != kIOReturnSuccess) return false;
+        task();
+        if (sc->sc_flags & IWX_FLAG_SCANNING) return false;
+        if (wcl.startWCLScan(&next) != kIOReturnSuccess) return false;
+        task();
+        if (!sc->sc_scan_uid || g_scan_calls != 1) return false;
+        done(sc->sc_scan_uid);
+        return wcl.scanCompleted && g_endscan_calls == 1;
+    }
+    if (scenario == 1) {
+        ic->ic_caps &= ~IEEE80211_C_SCAN_PREEMPT;
+        if (wcl.startWCLScan(&first) || wcl.startWCLScan(&next)) return false;
+        if (ic->ic_wcl_scan_preempt) return false;
+        wcl.handleScanDoneEvent();
+        if (wcl.scanCompleted || !wcl.scanPending) return false;
+        wcl.handleScanDoneEvent();
+        return wcl.scanCompleted;
+    }
+    if (scenario == 2 || scenario == 3) {
+        injectedError = scenario == 2 ? EBUSY : EIO;
+        if (wcl.startWCLScan(&next)) return false;
+        task();
+        return g_scan_calls == 1 && g_init_task_calls == (scenario == 3 ? 1 : 0);
+    }
+    if (wcl.startWCLScan(&first)) return false;
+    task();
+    const uint32_t old = sc->sc_scan_uid;
+    if (!old || !(sc->sc_flags & IWX_FLAG_SCANNING)) return false;
+    if (scenario >= 4 && scenario <= 6) {
+        wcl.finishWCLScan(kIOReturnTimeout);
+        if (wcl.scanPending || wcl.posted.empty() ||
+            wcl.posted.back().second != kIOReturnTimeout) return false;
+        if (scenario == 5) task(); // abort drains before the next request
+        if (scenario == 6) done(old); // old completion wins the race
+    }
+    if (wcl.startWCLScan(&next)) return false;
+    if (scenario == 8) g_inject_endscan_in_abort = true;
+    task();
+    const uint32_t current = sc->sc_scan_uid;
+    if (!current || old == current || g_scan_calls != 2 || g_init_task_calls ||
+        (scenario != 6 && g_scan_abort_cmd_calls != 1)) return false;
+    const int completed = g_endscan_calls;
+    drv.deliverScanNotif(sc, IWX_SCAN_ITERATION_COMPLETE_UMAC, old);
+    done(old);
+    done(old);
+    if (sc->sc_scan_uid != current || wcl.scanCompleted || !wcl.scanPending ||
+        !(sc->sc_flags & IWX_FLAG_SCANNING) || completed != g_endscan_calls) return false;
+    done(current);
+    done(current);
+    return wcl.scanCompleted && g_endscan_calls == completed + 1 &&
+           sc->sc_scan_uid == 0 && !(sc->sc_flags & IWX_FLAG_SCANNING);
+}
+
+int main() {
+    const char *names[] = {"idle-after-leave", "legacy-replace", "busy", "io-error",
+                           "timeout-retry-before-abort", "timeout-retry-after-abort",
+                           "timeout-old-done", "replace-late-duplicate", "done-in-abort", "autonomous"};
+    for (int i = 0; i < 10; ++i) {
+        for (int mask = 0; mask < 4; ++mask) {
+            if ((i == 9 || i == 0 || i == 2 || i == 3) && (mask & 1)) continue;
+            injectedError = 0;
+            bool ok = exercise(i, mask);
+            printf("CASE %s/%c%c %d\n", names[i], mask & 1 ? 'D' : 'B',
+                   i == 9 ? (mask ? 'P' : 'A') : (mask & 2 ? 'D' : 'B'), ok);
+        }
+    }
+}

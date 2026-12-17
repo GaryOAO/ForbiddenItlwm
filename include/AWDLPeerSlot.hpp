@@ -47,6 +47,8 @@ struct PeerSlot {
     // Send Block Ack: agreement state, aggregate queue and its sequence.
     int txState = 0;             // kCoexBaTxOff
     int txQueue = -1;
+    bool txV3NoDoorbell = false; // only from a fresh v3 allocation; cleared before first firmware post
+    bool txNativeBa = false;     // station was added with tid_disable_tx = 0 for API 77+ TLC-offload TX BA
     uint16_t txSeq = 0, txWindow = 0;
     // -itlawdlamsdutx: the peer accepted A-MSDUs in our send agreement (its ADDBA answer's bit 0), and the firmware
     // rate control's A-MSDU limits for this station (TLC updates, AMSDU bit). Both reset with the station.

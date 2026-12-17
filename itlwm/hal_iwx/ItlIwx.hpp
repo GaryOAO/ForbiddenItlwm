@@ -109,6 +109,7 @@
 #define _ITLWMX_H
 #include <compat.h>
 #include <linux/kernel.h>
+#include <AWDLLLWPumpMeter.hpp>
 
 #include <sys/param.h>
 #include <sys/conf.h>
@@ -208,6 +209,11 @@ public:
     void setAWDLInterfaceActive(bool active) override;
     void setBluetoothCoexActive(bool active, uint32_t profileMask) override;
     void setDhcpGraceActive(bool active) override;
+    // Debug hot-reload hooks behind the kern.itlwm_iwx_api68 / kern.itlwm_ps sysctls (no reboot per A/B step).
+    void itlSysctlReloadFirmware();
+    void itlSysctlReloadFirmwareGated();
+    void itlSysctlSetBwcap(int widthMHz);
+    void itlFwReloadApply();
     
     void releaseAll();
     void joinSSID(const char *ssid, const char *pwd);
@@ -341,6 +347,34 @@ public:
         uint32_t fw_halts;
         uint8_t tx_agg_off;
         uint8_t fw_restart_halted;
+        uint8_t cca_cap;              // the channel width cap now (0 none, 20 or 40 MHz), and whether set by hand
+        uint8_t cca_manual;
+        uint8_t cca_recent;           // EXT_CCA notifications inside the window
+        uint16_t sta_width_mhz;       // the station link's width now (0 = not associated)
+        uint32_t cca_hold_left_s;
+        uint32_t cca_step_downs;
+        uint32_t cca_stalls;
+        uint32_t cca_expiries;
+        uint8_t sc_integrated;
+        uint8_t sc_ltr_enabled;
+        uint64_t tx_bt_kills;
+        uint64_t tx_bt_killed_frames;
+        uint64_t tx_rts_fails;
+        uint64_t tx_frame_retries;
+        uint32_t tx_media_us_max;
+        uint16_t tx_media_us_last;
+        uint32_t ext_cca_count;
+        uint64_t ext_cca_last_ms;
+        uint32_t bt_notif_count;
+        uint32_t bt_activity_grading;
+        uint32_t bt_ci_compliance;
+        uint8_t bt_primary_lut;
+        uint8_t bt_secondary_lut;
+        uint8_t bt_wifi_loss_low;
+        uint8_t bt_wifi_loss_hi;
+        uint32_t ltr_csr_writes;
+        uint32_t soc_conf_flags;
+        uint32_t soc_conf_latency;
         char tx_progress[640];        // the send path's progress, ItlwmStaTxProgress (getStaDiagSnapshot)
     };
     void    getStaDiagSnapshot(StaDiagSnapshot &out) const;
@@ -577,6 +611,7 @@ public:
     void   awdlSchedCh6Remove(struct iwx_softc *);
     static void    awdlSchedFollowTimeout(void *);
     static void    awdlSchedFollowTask(void *);
+    ItlAWDL::LLWPumpMeter awdlLlwPumpMeter;   // Only accessed under the main workloop gate.
     void   awdlCoexDataPump(struct iwx_softc *, unsigned budget = ~0U);
     void   awdlAirtimeSample(struct iwx_softc *);
     void   awdlCoexBaHandle(struct iwx_softc *);
@@ -687,6 +722,8 @@ public:
     struct iwx_softc com;
     bool heSysctlHeld = false;
     bool api68SysctlHeld = false;
+    bool psSysctlHeld = false;
+    bool bwcapSysctlHeld = false;
 };
 
 #endif

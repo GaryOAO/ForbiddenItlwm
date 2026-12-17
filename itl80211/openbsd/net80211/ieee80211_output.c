@@ -1742,9 +1742,13 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 	mbuf_t m;
 	u_int8_t *frm;
 	u_int16_t capinfo;
-	/* VHT is only defined for 5 GHz; do not advertise it on 2.4 GHz. */
+	/*
+	 * VHT is only defined for 5 GHz; do not advertise it on 2.4 GHz. Under a width cap for this BSS
+	 * (ic_bwcap_width) we ask for an HT association: a VHT station can't decline 80 MHz in its capabilities.
+	 */
+	int bwcap = ieee80211_bwcap(ic, ni);
 	int vht_on = (ic->ic_flags & IEEE80211_F_VHTON) &&
-	    !IEEE80211_IS_CHAN_2GHZ(ni->ni_chan);
+	    !IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) && !bwcap;
 
 	m = ieee80211_getmgmt(MBUF_DONTWAIT, MT_DATA,
 	    2 + 2 +
@@ -1824,7 +1828,15 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 		frm = ieee80211_add_wpa(frm, ic, ni);
 	}
 	if (ic->ic_flags & IEEE80211_F_HTON) {
+		uint8_t *htcaps = frm;
 		frm = ieee80211_add_htcaps(frm, ic);
+		if (bwcap == 20) {
+			/* 20 MHz only: no 40 MHz channel width, no 40 MHz short GI (HT Capability Info, after ID and length). */
+			uint16_t info = (uint16_t)(htcaps[2] | (htcaps[3] << 8));
+			info &= ~(IEEE80211_HTCAP_CBW20_40 | IEEE80211_HTCAP_SGI40);
+			htcaps[2] = info & 0xff;
+			htcaps[3] = info >> 8;
+		}
 		frm = ieee80211_add_wme_info(frm, ic);
 	}
     

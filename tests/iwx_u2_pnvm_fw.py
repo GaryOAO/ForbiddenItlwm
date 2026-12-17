@@ -32,7 +32,9 @@ for sku in [
     assert (root / "itlwm/firmware" / sku68).is_file(), f"missing fallback blob {sku68}"
 
 assert "itlwm_iwx_api68" in iwx_src
-assert "SYSCTL_INT(_kern, OID_AUTO, itlwm_iwx_api68" in iwx_src
+assert "SYSCTL_PROC(_kern, OID_AUTO, itlwm_iwx_api68" in iwx_src
+assert "itlwmIwxApi68SysctlHandler" in iwx_src
+assert "SYSCTL_PROC(_kern, OID_AUTO, itlwm_ps" in iwx_src
 
 
 def extract_fn(text: str, signature: str) -> str:

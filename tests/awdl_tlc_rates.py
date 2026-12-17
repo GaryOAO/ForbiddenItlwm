@@ -34,6 +34,13 @@ enum { IWX_TLC_NSS_1 = 0, IWX_TLC_NSS_2 = 1, IWX_TLC_NSS_MAX = 2 };
 enum { IWX_TLC_MCS_PER_BW_80 = 0, IWX_TLC_MCS_PER_BW_160 = 1, IWX_TLC_MCS_PER_BW_NUM_V4 = 3 };
 enum { IWX_TLC_MNG_MODE_NON_HT = 0, IWX_TLC_MNG_MODE_HT = 1, IWX_TLC_MNG_MODE_VHT = 2, IWX_TLC_MNG_MODE_HE = 3 };
 enum { IWX_TLC_MNG_CH_WIDTH_20MHZ = 0, IWX_TLC_MNG_CH_WIDTH_80MHZ = 2, IWX_TLC_MNG_CH_WIDTH_160MHZ = 3 };
+enum {
+    IWX_TLC_MNG_CFG_FLAGS_STBC_MSK = 1 << 0,
+    IWX_TLC_MNG_CFG_FLAGS_LDPC_MSK = 1 << 1,
+    IWX_TLC_MNG_CFG_FLAGS_HE_STBC_160MHZ_MSK = 1 << 2,
+    IWX_TLC_MNG_CFG_FLAGS_HE_DCM_NSS_1_MSK = 1 << 3,
+    IWX_TLC_MNG_CFG_FLAGS_HE_DCM_NSS_2_MSK = 1 << 4,
+};
 struct iwx_tlc_config_cmd_v4 {
     uint8_t sta_id, max_ch_width, mode, chains, sgi_ch_width_supp;
     uint16_t flags, non_ht_rates;
@@ -53,7 +60,8 @@ static bool awdlAmsduTx;
 static constexpr uint16_t kAwdlAmsduTxMaxMpdu = 3895;
 static uint8_t iwx_rs_fw_set_active_chains(uint8_t ant) { return ant; }
 static uint8_t iwx_fw_valid_tx_ant(iwx_softc *) { return 3; }
-static uint16_t iwx_rs_fw_get_config_flags(iwx_softc *) { return 0; }
+static uint16_t test_config_flags = 0;
+static uint16_t iwx_rs_fw_get_config_flags(iwx_softc *) { return test_config_flags; }
 static void awdl_branch(iwx_softc *sc, iwx_tlc_config_cmd_v4 &cfg_cmd)
 ''' + branch + r'''
 static void fill_from_he160(iwx_tlc_config_cmd_v4 &cfg) {
@@ -91,6 +99,13 @@ int main() {
         awdl_branch(&sc, cfg);
         assert(cfg.max_mpdu_len == 3895);
         awdlAmsduTx = false;
+        // HE-only router flags (e.g. HE_DCM, HE_STBC_160) must be stripped while VHT/HT STBC+LDPC remain.
+        test_config_flags = IWX_TLC_MNG_CFG_FLAGS_STBC_MSK | IWX_TLC_MNG_CFG_FLAGS_LDPC_MSK |
+            IWX_TLC_MNG_CFG_FLAGS_HE_STBC_160MHZ_MSK | IWX_TLC_MNG_CFG_FLAGS_HE_DCM_NSS_1_MSK |
+            IWX_TLC_MNG_CFG_FLAGS_HE_DCM_NSS_2_MSK;
+        awdl_branch(&sc, cfg);
+        assert(cfg.flags == (IWX_TLC_MNG_CFG_FLAGS_STBC_MSK | IWX_TLC_MNG_CFG_FLAGS_LDPC_MSK));
+        test_config_flags = 0;
         // A one-stream card (#97, AX101): no two-stream rates at all, the one-stream ones as before.
         iwx_softc one;
         one.sc_ic.ic_sup_mcs[1] = 0;

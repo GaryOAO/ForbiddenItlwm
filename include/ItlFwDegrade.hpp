@@ -14,10 +14,13 @@
 // Meanwhile each TID's frames go to the default queue, unaggregated; nothing else changes.
 //
 // A station send-aggregation queue that stopped making progress (the TX watchdog found no completion freeing its frames
-// for its whole timeout: noteFault with txAggStall) is the send queues' own fault whenever their agreement started, and
-// turns them off until the next boot at once: such a queue can only be freed by restarting the firmware, and on the
-// firmware where it happened (2026-12-15, -77) it happened again after every restart. Whether the default queue then
-// keeps going (ItlwmStaTxProgress) tells a send-aggregation fault from the whole send path stalling.
+// for its whole timeout: noteFault with txAggStall) is the send queues' own fault whenever their agreement started:
+// such a queue can only be freed by restarting the firmware. Each one pauses new send queues by a step of the same
+// ladder at once, without waiting for three: 10 minutes, then 30, then off until the next boot. It was off at the
+// first one until 2026-12-15, when the stalls that looked like send aggregation's own turned out to be the radio
+// environment (the extension channel busy, ItlCcaWidth.hpp): one such moment cost aggregation for the rest of the boot,
+// about 19 Mbit/s up instead of several hundred. Whether the default queue then keeps going (ItlwmStaTxProgress) tells
+// a send-aggregation fault from the whole send path stalling.
 //
 // Then the restarts themselves, for any fault: kHaltFaults faults within kHaltWindowUS stop them, as Windows and Linux
 // stop a device that keeps failing. The card stays stopped (no DMA) until the interface is brought up again (Wi-Fi
@@ -94,9 +97,15 @@ struct FwDegradePolicy {
         unsigned changed = kDegradeFault | onFault(when, stall || isTxAggFault(when, lastTxAggStartUS));
         if (stall) {
             ++txAggStalls;
-            if (!txAggOff) {
-                txAggOff = true;
-                changed = (changed & ~kDegradeTxAggPaused) | kDegradeTxAggOff;
+            // One step of the ladder per stall, unless this fault already took one as the third in the window.
+            if (!txAggOff && !(changed & (kDegradeTxAggPaused | kDegradeTxAggOff))) {
+                if (txAgg.pauses >= kSchedPauses) {
+                    txAggOff = true;
+                    changed |= kDegradeTxAggOff;
+                } else {
+                    txAggResumeUS = when + kSchedPauseUS[txAgg.pauses++];
+                    changed |= kDegradeTxAggPaused;
+                }
             }
         }
         return changed;

@@ -184,6 +184,12 @@ static bool awdlCoexAdded = false, awdlCoexTxStaAdded = false, awdlCoexTxHalted 
 static bool awdlCoexInFlight = false, awdlCoexMovePending = false, awdlCoexBaRefillEnabled = false;
 static bool awdlCoexBaPeerPauseEnabled = false, awdlCoexGate = false, awdlAwSync = false, awdlCoexAwSyncAssume = false;
 static bool awdlCoexScheduleCalibrated = false, awdlSchedSp = false, awdlSchedSpOff = false;
+// include/AWDLSchedRestart.hpp, SchedCmdOff: the generation a scheduler command was refused in.
+namespace ItlAWDL { struct SchedCmdOff { int gen = -1; uint32_t count = 0, resumes = 0;
+    void refused(int g) { if (g < 0) return; if (gen != g) ++count; gen = g; }
+    bool pending() const { return gen >= 0; }
+    bool over(int g) { if (gen < 0 || g == gen) return false; gen = -1; return true; } }; }
+static ItlAWDL::SchedCmdOff awdlSchedCmdOff;
 static bool awdlSchedHandover = false, awdlSchedCh6Tx = false, awdlUmi = false, awdlSyncFirst = false;
 static bool awdlSlotDiag = false, awdlFrameDump = false, awdlRxLoss = false, awdlCoexBaTraceEnabled = false;
 static bool awdlCoexRtGate = false, itlAWDLLlwActive = false;
@@ -486,6 +492,24 @@ int main() {
         awdlSchedSpPlannedEndUS = 0;
         sc->sc_bt_coex_active = false;
         bss.in_ni.ni_chan = &ch;
+    }
+
+    // 2b. After a firmware restart, awdlCoexAdded is still true with the old awdlCoexGeneration.
+    // Both awdlCoexScheduleStart and awdlCoexTxTask must treat it as not added in the new generation
+    // so the listener is re-added instead of staying dead for the rest of the boot.
+    {
+        const int oldGen = sc->sc_generation;
+        awdlCoexAdded = true;
+        awdlCoexGeneration = oldGen;
+        sc->sc_generation = oldGen + 1;
+        awdlCoexStationReadyGen = sc->sc_generation;
+        const int addsBefore = drv.listener_adds;
+        g_added_tasks.clear();
+        drv.awdlCoexScheduleStart(sc);
+        assert(g_added_tasks.size() == 1 && g_added_tasks[0] == &sc->awdl_start_task);
+        ItlIwx::awdlCoexTxTask(sc);
+        assert(drv.listener_adds == addsBefore + 1);
+        assert(awdlCoexAdded && awdlCoexGeneration == sc->sc_generation);
     }
 
     // 3. Deactivating AWDL removes listener cleanly, clears gate (P2-2), cancels timer, stops re-arming

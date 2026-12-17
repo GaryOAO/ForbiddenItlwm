@@ -58,6 +58,11 @@ v2_llw_fns = "\n\n".join([
     extract_fn(v2_src, "void ItlAWDLInterface::destroyCompanionLLW()"),
 ])
 
+v2_llw_tx_fns = "\n\n".join([
+    extract_fn(v2_src, "UInt32 ItlLLWInterface::acceptTransmit("),
+    extract_fn(v2_src, "bool ItlLLWInterface::serviceTransmit()"),
+])
+
 v2_umi_fns = "\n\n".join([
     extract_fn(v2_src, "static IOSimpleLock *ensureControllerRegistryLock()"),
     extract_fn(v2_src, "static void registerActiveController("),
@@ -371,11 +376,17 @@ static uint8_t iwx_nvm_channels_uhb[1] = {36};
 static size_t g_mock_resp_payload_len = 0;
 static size_t iwx_rx_packet_payload_len(const iwx_rx_packet *) { return g_mock_resp_payload_len; }
 
-static int g_api68_held = 0, g_he_held = 0;
+static int g_api68_held = 0, g_he_held = 0, g_ps_held = 0, g_bwcap_held = 0;
 static int &api68SysctlHeld = g_api68_held;
 static int &heSysctlHeld = g_he_held;
+static int &psSysctlHeld = g_ps_held;
+static int &bwcapSysctlHeld = g_bwcap_held;
 static void itlwmIwxApi68SysctlUnregister(int *) {}
 static void itlwmHeSysctlUnregister(int *) {}
+static void itlwmPsSysctlUnregister(int *) {}
+static void itlwmBwcapSysctlUnregister(int *) {}
+static void *itlIwxSysctlInstance = nullptr;   // debug hot-reload hooks (kern.itlwm_iwx_api68 / kern.itlwm_ps)
+static bool itlFwReloadPending = false;
 static void pci_setBusMasterEnable(bool) {}
 
 enum class PhyShareMode { None, ExactMatch, RtgShare };
@@ -409,7 +420,8 @@ static bool awdlSchedSecondDraining = false;
 static ieee80211_channel *awdlSchedSecondTuned = nullptr;
 static bool awdlSched80 = false, awdlSched160 = false, awdlSchedSp = false, awdlSchedSpOff = false;
 static bool awdlCoexOverlap80 = false, awdlSimSta160 = false;
-static bool awdlSchedOverlapReady(int) { return false; }
+static bool g_sched_overlap_ready = false;
+static bool awdlSchedOverlapReady(int) { return g_sched_overlap_ready; }
 static struct AwdlCoexWidthNote {
     uint8_t want = 0, wantWidth = 0, overlap = 0, blockUsable = 0;
     bool schedReady = false, sched80 = false, vht80 = false, failed80 = false;
@@ -501,8 +513,29 @@ static void awdlUmiInFlightDone(bool acked) { g_umi_done_calls.push_back(acked);
 static bool awdlCoexLlwTrafficActive(uint64_t) { return awdlCoexLlwActive; }
 static void awdlCoexPublish() {}
 static void awdlSchedSpPublish() {}
-static void awdlCoexStationBinding(iwx_softc *, iwx_node *, bool, bool, iwx_binding_cmd *b) { memset(b, 0, sizeof(*b)); }
-static void awdlCoexOwnBinding(iwx_softc *, int, bool, iwx_binding_cmd *b) { memset(b, 0, sizeof(*b)); }
+static constexpr uint32_t IWX_FW_CTXT_INVALID = 0xffffffffU;
+static constexpr uint32_t kAwdlSchedHandleMacId = 2;
+static void awdlCoexStationBinding(iwx_softc *, iwx_node *in, bool listener, bool handle, iwx_binding_cmd *b) {
+    memset(b, 0, sizeof(*b));
+    b->id_and_color = in && in->in_phyctxt ? in->in_phyctxt->id : 0;
+    b->action = IWX_FW_CTXT_ACTION_MODIFY;
+    for (int i = 0; i < 4; ++i) b->macs[i] = IWX_FW_CTXT_INVALID;
+    b->macs[0] = 0;
+    if (listener) {
+        b->macs[1] = kAwdlCoexMacId;
+        if (handle) b->macs[2] = kAwdlSchedHandleMacId;
+    }
+}
+static void awdlCoexOwnBinding(iwx_softc *sc, int action, bool handle, iwx_binding_cmd *b) {
+    memset(b, 0, sizeof(*b));
+    b->id_and_color = sc ? sc->sc_phyctxt[kAwdlCoexPhyId].id : 1;
+    b->action = uint32_t(action);
+    for (int i = 0; i < 4; ++i) b->macs[i] = IWX_FW_CTXT_INVALID;
+    if (action != IWX_FW_CTXT_ACTION_REMOVE) {
+        b->macs[0] = kAwdlCoexMacId;
+        if (handle) b->macs[1] = kAwdlSchedHandleMacId;
+    }
+}
 static bool awdlCoexCanSharePhy(iwx_softc *, iwx_node *in, ieee80211_channel *want, uint8_t) {
     return in && in->in_phyctxt && in->in_phyctxt->channel == want;
 }
@@ -534,11 +567,15 @@ public:
     int sf_config_err = 0;
     std::vector<int> sf_calls;
     int phy_cmd_err = 0;
-    int bind_err_seq[4] = {0, 0, 0, 0};
-    uint32_t bind_status_seq[4] = {0, 0, 0, 0};
+    int bind_err_seq[8] = {};
+    uint32_t bind_status_seq[8] = {};
+    std::vector<iwx_binding_cmd> bind_cmds;
     int bind_call_idx = 0;
     int teardown_err = 0;
     int teardown_calls = 0;
+    int mac_err_seq[8] = {};
+    int mac_call_idx = 0;
+    std::vector<std::string> op_log;
     int mcc_cmd_err = 0;
     uint8_t mcc_resp_buf[64] = {};
     iwx_rx_packet mcc_pkt{};
@@ -581,18 +618,34 @@ public:
     void awdlSchedCh6Remove(iwx_softc *) {}
     int awdlCoexTxTeardown(iwx_softc *) {
         ++teardown_calls;
+        op_log.push_back("tx-teardown");
+        awdlCoexTxStaAdded = false;
         awdlCoexTxHalted = false;
         return teardown_err;
     }
-    int awdlCoexMacSend(iwx_softc *, int) { return 0; }
+    int awdlCoexMacSend(iwx_softc *, int action) {
+        op_log.push_back(action == IWX_FW_CTXT_ACTION_REMOVE ? "mac-remove" :
+                         action == IWX_FW_CTXT_ACTION_ADD ? "mac-add" : "mac-modify");
+        int idx = mac_call_idx < 8 ? mac_call_idx++ : 7;
+        return mac_err_seq[idx];
+    }
     int iwx_sf_config(iwx_softc *sc, int st) {
         sf_calls.push_back(st);
         if (!sf_config_err) sc->sc_sf_state = st;
         return sf_config_err;
     }
-    int iwx_phy_ctxt_cmd(iwx_softc *, iwx_phy_ctxt *, int, int, int, int) { return phy_cmd_err; }
-    int iwx_send_cmd_pdu_status(iwx_softc *, uint32_t, uint16_t, const void *, uint32_t *status) {
-        int idx = bind_call_idx < 4 ? bind_call_idx++ : 3;
+    int iwx_phy_ctxt_cmd(iwx_softc *, iwx_phy_ctxt *, int, int, int, int) {
+        op_log.push_back("phy-modify");
+        return phy_cmd_err;
+    }
+    int iwx_send_cmd_pdu_status(iwx_softc *, uint32_t cmd, uint16_t len, const void *data, uint32_t *status) {
+        if (cmd == IWX_BINDING_CONTEXT_CMD && data && len >= sizeof(iwx_binding_cmd)) {
+            iwx_binding_cmd b{};
+            memcpy(&b, data, sizeof(b));
+            bind_cmds.push_back(b);
+            op_log.push_back("bind-" + std::to_string(b.id_and_color & 0xff) + "-" + std::to_string(b.action));
+        }
+        int idx = bind_call_idx < 8 ? bind_call_idx++ : 7;
         if (status) *status = bind_status_seq[idx];
         return bind_err_seq[idx];
     }
@@ -631,7 +684,10 @@ static void resetGlobals() {
     awdlCoexPhyShareMode = PhyShareMode::None;
     awdlCoexMovePending = false;
     awdlCoexInFlight = false;
+    awdlCoexTxStaAdded = false;
     awdlCoexTxHalted = false;
+    awdlSchedHandleAdded = false;
+    awdlSchedHandleGen = -1;
     awdlStopping = false;
     awdlCoexGeneration = 1;
     awdlCoexAddingGen = -1;
@@ -748,8 +804,190 @@ static void runIwxStageBTests() {
         assert(awdlCoexBrokenGeneration == -1);
         assert(awdlCoexDrainRebuilds == 1);
         assert(awdlCoexTxSetupTried == 0);
-        assert(awdlCoexTxHalted); // watchdog setup retries (SetupTried==0) and lifts the halt
+        // rebuildIfDrained must lift the temporary move halt so awdlCoexTxTask can call awdlCoexTxSetup
+        assert(!awdlCoexTxHalted);
         assert(strcmp(awdlCoexMultiState, "move-drain-rebuild") == 0);
+    }
+
+    // 2b. awdlCoexRetarget: when no TX queue exists (awdlCoexQueue == -1) and nothing is in flight,
+    // drained must be true immediately (no fake 2 s move-drain-timeout and no halt).
+    {
+        resetGlobals();
+        ItlIwx drv;
+        iwx_softc *sc = &drv.com;
+        iwx_node bss{};
+        iwx_phy_ctxt staPhy{};
+        for (int ch : {36, 40, 44, 48, 149, 153, 157, 161}) {
+            sc->sc_ic.ic_channels[ch].ic_freq = 5000 + ch * 5;
+            sc->sc_ic.ic_channels[ch].ic_flags = IEEE80211_CHAN_VHT80;
+            setbit(sc->sc_ic.ic_chan_active, ch);
+        }
+        staPhy.channel = &sc->sc_ic.ic_channels[36];
+        bss.in_phyctxt = &staPhy;
+        sc->sc_ic.ic_bss = &bss.in_ni;
+        sc->sc_phyctxt[kAwdlCoexPhyId].channel = &sc->sc_ic.ic_channels[149];
+        awdlCoexOwnChan = &sc->sc_ic.ic_channels[149];
+        awdlCoexQueue = -1;
+        awdlCoexInFlight = false;
+        for (int i = 0; i < 16; ++i) itlAWDLPlanChannels[i] = 36;
+        awdlCoexRtgHold.update(true, g_now_us - 500000ULL);
+        drv.awdlCoexRetarget(sc);
+        assert(awdlCoexMoveDrainTimeouts == 0);
+        assert(drv.teardown_calls == 0);
+        assert(!awdlCoexTxHalted);
+        assert(awdlCoexPhyShareMode == PhyShareMode::RtgShare);
+    }
+
+    // 2c. awdlCoexRtgTransition with awdlSchedHandleAdded (MAC 2) and active STA 4:
+    //     - STA 4 + queue MUST be torn down before unbinding MAC 1 (matches iwlmvm iwl_mvm_rm_snif_sta)
+    //     - every BINDING_CONTEXT_CMD adds/removes at most one MAC (avoids AX210 fw 77 UMAC 0x2000300f)
+    //     - MAC 1 is REMOVE'd while unbound and freshly ADD'd before re-binding
+    //     - temporary TX halt is lifted on completion so awdlCoexTxTask rebuilds STA 4 + queue immediately
+    {
+        resetGlobals();
+        ItlIwx drv;
+        iwx_softc *sc = &drv.com;
+        iwx_node bss{};
+        iwx_phy_ctxt staPhy{};
+        staPhy.id = 0;
+        sc->sc_phyctxt[kAwdlCoexPhyId].id = 1;
+        for (int ch : {36, 40, 44, 48, 149, 153, 157, 161}) {
+            sc->sc_ic.ic_channels[ch].ic_freq = 5000 + ch * 5;
+            sc->sc_ic.ic_channels[ch].ic_flags = IEEE80211_CHAN_VHT80;
+            setbit(sc->sc_ic.ic_chan_active, ch);
+        }
+        staPhy.channel = &sc->sc_ic.ic_channels[36];
+        bss.in_phyctxt = &staPhy;
+        sc->sc_ic.ic_bss = &bss.in_ni;
+        sc->sc_phyctxt[kAwdlCoexPhyId].channel = &sc->sc_ic.ic_channels[149];
+        awdlCoexOwnChan = &sc->sc_ic.ic_channels[149];
+        awdlSchedHandleAdded = true;
+        awdlSchedHandleGen = sc->sc_generation;
+        awdlCoexTxStaAdded = true;
+        awdlCoexTxSetupTried = 2;
+
+        // Share (PHY 1 [1, 2] on ch 149 -> Binding 0 [0, 1, 2] on ch 36):
+        // tx-teardown -> bind-1-2 -> bind-1-3 -> mac-remove -> mac-add -> bind-0-2(MAC1) -> bind-0-2(MAC2)
+        assert(drv.awdlCoexRtgTransition(sc, true, false, 36, IWX_PHY_VHT_CHANNEL_MODE20, awdlCoexToken));
+        assert(drv.teardown_calls == 1);
+        assert(!awdlCoexTxStaAdded && !awdlCoexTxHalted && awdlCoexTxSetupTried == 0);
+        // awdlCoexRtgReturnChan must preserve the pre-share channel (149), NOT the newly-shared station channel (36)!
+        assert(awdlCoexRtgReturnChan == &sc->sc_ic.ic_channels[149]);
+        const std::vector<std::string> expectShare = {
+            "tx-teardown", "bind-1-2", "bind-1-3", "mac-remove", "mac-add", "bind-0-2", "bind-0-2"
+        };
+        assert(drv.op_log == expectShare);
+        assert(drv.bind_cmds.size() == 4);
+        assert((drv.bind_cmds[0].id_and_color & 0xff) == 1 && drv.bind_cmds[0].action == IWX_FW_CTXT_ACTION_MODIFY &&
+               (drv.bind_cmds[0].macs[0] & 0xff) == kAwdlCoexMacId && drv.bind_cmds[0].macs[1] == IWX_FW_CTXT_INVALID);
+        assert((drv.bind_cmds[1].id_and_color & 0xff) == 1 && drv.bind_cmds[1].action == IWX_FW_CTXT_ACTION_REMOVE);
+        assert((drv.bind_cmds[2].id_and_color & 0xff) == 0 && drv.bind_cmds[2].action == IWX_FW_CTXT_ACTION_MODIFY &&
+               (drv.bind_cmds[2].macs[1] & 0xff) == kAwdlCoexMacId && drv.bind_cmds[2].macs[2] == IWX_FW_CTXT_INVALID);
+        assert((drv.bind_cmds[3].id_and_color & 0xff) == 0 && drv.bind_cmds[3].action == IWX_FW_CTXT_ACTION_MODIFY &&
+               (drv.bind_cmds[3].macs[1] & 0xff) == kAwdlCoexMacId && (drv.bind_cmds[3].macs[2] & 0xff) == kAwdlSchedHandleMacId);
+
+        // Unshare (Binding 0 [0, 1, 2] -> PHY 1 [1, 2] back to ch 149):
+        // tx-teardown -> bind-0-2(rm MAC2) -> bind-0-2(rm MAC1) -> mac-remove -> phy-modify -> mac-add -> bind-1-1 -> bind-1-2
+        drv.bind_cmds.clear();
+        drv.op_log.clear();
+        drv.bind_call_idx = 0;
+        drv.mac_call_idx = 0;
+        awdlCoexTxStaAdded = true;
+        awdlCoexTxSetupTried = 2;
+        assert(drv.awdlCoexRtgTransition(sc, false, false, 149, IWX_PHY_VHT_CHANNEL_MODE20, awdlCoexToken));
+        assert(drv.teardown_calls == 2);
+        assert(!awdlCoexTxStaAdded && !awdlCoexTxHalted && awdlCoexTxSetupTried == 0);
+        const std::vector<std::string> expectUnshare = {
+            "tx-teardown", "bind-0-2", "bind-0-2", "mac-remove", "phy-modify", "mac-add", "bind-1-1", "bind-1-2"
+        };
+        assert(drv.op_log == expectUnshare);
+        assert(drv.bind_cmds.size() == 4);
+        assert((drv.bind_cmds[0].id_and_color & 0xff) == 0 && drv.bind_cmds[0].action == IWX_FW_CTXT_ACTION_MODIFY &&
+               (drv.bind_cmds[0].macs[1] & 0xff) == kAwdlCoexMacId && drv.bind_cmds[0].macs[2] == IWX_FW_CTXT_INVALID);
+        assert((drv.bind_cmds[1].id_and_color & 0xff) == 0 && drv.bind_cmds[1].action == IWX_FW_CTXT_ACTION_MODIFY &&
+               drv.bind_cmds[1].macs[1] == IWX_FW_CTXT_INVALID && drv.bind_cmds[1].macs[2] == IWX_FW_CTXT_INVALID);
+        assert((drv.bind_cmds[2].id_and_color & 0xff) == 1 && drv.bind_cmds[2].action == IWX_FW_CTXT_ACTION_ADD &&
+               (drv.bind_cmds[2].macs[0] & 0xff) == kAwdlCoexMacId && drv.bind_cmds[2].macs[1] == IWX_FW_CTXT_INVALID);
+        assert((drv.bind_cmds[3].id_and_color & 0xff) == 1 && drv.bind_cmds[3].action == IWX_FW_CTXT_ACTION_MODIFY &&
+               (drv.bind_cmds[3].macs[0] & 0xff) == kAwdlCoexMacId && (drv.bind_cmds[3].macs[1] & 0xff) == kAwdlSchedHandleMacId);
+    }
+
+    // 2d. awdlCoexRtgTransition error & rollback paths after TX teardown + MAC recreate:
+    //     - teardown failure quarantines without touching bindings and restores SF
+    //     - bind refusal rolls back MAC 1 (prevOwnChan) + old binding, restores SF, and lifts TX halt
+    //     - MAC remove/add failure quarantines and restores SF
+    {
+        // (i) TX teardown failure on share -> quarantine, zero bind cmds, SF restored
+        resetGlobals();
+        ItlIwx drv;
+        iwx_softc *sc = &drv.com;
+        iwx_node bss{};
+        iwx_phy_ctxt staPhy{};
+        sc->sc_ic.ic_channels[149].ic_freq = 5745;
+        setbit(sc->sc_ic.ic_chan_active, 149);
+        staPhy.channel = &sc->sc_ic.ic_channels[149];
+        bss.in_phyctxt = &staPhy;
+        sc->sc_ic.ic_bss = &bss.in_ni;
+        sc->sc_phyctxt[kAwdlCoexPhyId].channel = &sc->sc_ic.ic_channels[149];
+        awdlCoexOwnChan = &sc->sc_ic.ic_channels[149];
+        awdlCoexTxStaAdded = true;
+        drv.teardown_err = EIO;
+        assert(!drv.awdlCoexRtgTransition(sc, true, false, 149, IWX_PHY_VHT_CHANNEL_MODE20, awdlCoexToken));
+        assert(drv.bind_cmds.empty());
+        assert(awdlCoexBrokenGeneration == sc->sc_generation && awdlCoexTxHalted);
+        assert(sc->sc_sf_state == IWX_SF_FULL_ON);
+        assert(strcmp(awdlCoexRtgLast, "rtg-share-tx-teardown-failed") == 0);
+
+        // (ii) Bind 0 refused after teardown + MAC recreate -> rolls back MAC 1 & Binding 1, lifts TX halt
+        resetGlobals();
+        ItlIwx drv2;
+        iwx_softc *sc2 = &drv2.com;
+        sc2->sc_ic.ic_channels[36].ic_freq = 5180;
+        sc2->sc_ic.ic_channels[149].ic_freq = 5745;
+        setbit(sc2->sc_ic.ic_chan_active, 36);
+        setbit(sc2->sc_ic.ic_chan_active, 149);
+        staPhy.channel = &sc2->sc_ic.ic_channels[36];
+        bss.in_phyctxt = &staPhy;
+        sc2->sc_ic.ic_bss = &bss.in_ni;
+        sc2->sc_phyctxt[kAwdlCoexPhyId].id = 1;
+        sc2->sc_phyctxt[kAwdlCoexPhyId].channel = &sc2->sc_ic.ic_channels[149];
+        awdlCoexOwnChan = &sc2->sc_ic.ic_channels[149];
+        awdlCoexTxStaAdded = true;
+        // call 0 = Own REMOVE, call 1 = Station MODIFY (refused!), call 2 = Own ADD (restore)
+        drv2.bind_status_seq[1] = 1;
+        assert(!drv2.awdlCoexRtgTransition(sc2, true, false, 36, IWX_PHY_VHT_CHANNEL_MODE20, awdlCoexToken));
+        assert(awdlCoexBrokenGeneration == -1);
+        assert(!awdlCoexTxHalted && awdlCoexTxSetupTried == 0);
+        assert(awdlCoexOwnChan == &sc2->sc_ic.ic_channels[149]);
+        assert(sc2->sc_sf_state == IWX_SF_FULL_ON);
+        assert(strcmp(awdlCoexRtgLast, "rtg-share-bind-refused") == 0);
+        const std::vector<std::string> expectRollback = {
+            "tx-teardown", "bind-1-3", "mac-remove", "mac-add", "bind-0-2",
+            "mac-remove", "mac-add", "bind-1-1"
+        };
+        assert(drv2.op_log == expectRollback);
+
+        // (iii) MAC ADD failure on share -> quarantine, restores awdlCoexOwnChan and SF
+        resetGlobals();
+        ItlIwx drv3;
+        iwx_softc *sc3 = &drv3.com;
+        sc3->sc_ic.ic_channels[36].ic_freq = 5180;
+        sc3->sc_ic.ic_channels[149].ic_freq = 5745;
+        setbit(sc3->sc_ic.ic_chan_active, 36);
+        setbit(sc3->sc_ic.ic_chan_active, 149);
+        staPhy.channel = &sc3->sc_ic.ic_channels[36];
+        bss.in_phyctxt = &staPhy;
+        sc3->sc_ic.ic_bss = &bss.in_ni;
+        sc3->sc_phyctxt[kAwdlCoexPhyId].id = 1;
+        sc3->sc_phyctxt[kAwdlCoexPhyId].channel = &sc3->sc_ic.ic_channels[149];
+        awdlCoexOwnChan = &sc3->sc_ic.ic_channels[149];
+        awdlCoexTxStaAdded = true;
+        drv3.mac_err_seq[1] = EIO; // 0 = REMOVE ok, 1 = ADD fails
+        assert(!drv3.awdlCoexRtgTransition(sc3, true, false, 36, IWX_PHY_VHT_CHANNEL_MODE20, awdlCoexToken));
+        assert(awdlCoexBrokenGeneration == sc3->sc_generation && awdlCoexTxHalted);
+        assert(awdlCoexOwnChan == &sc3->sc_ic.ic_channels[149]);
+        assert(sc3->sc_sf_state == IWX_SF_FULL_ON);
+        assert(strcmp(awdlCoexRtgLast, "rtg-share-mac-add-failed") == 0);
     }
 
     // 3. awdlCoexRtgTransition & awdlCoexRetarget (ExactMatch) restore IWX_SF_FULL_ON on post-unbind unshare aborts
@@ -970,6 +1208,48 @@ static void runIwxStageBTests() {
         assert(awdlCoexChannel == 149);
         assert(awdlCoexOwnChan == &sc2->sc_ic.ic_channels[149]);
         assert(!awdlCoexPhyShared);
+
+        // 7c: Station at 149/40 or 149/20 (same primary, sub-80) with awdlSched80 + schedOn:
+        // awdlCoexWidthFor MUST keep 149 at 20 MHz (not 80 MHz) so awdlCoexCanSharePhy shares
+        // the station PHY permanently instead of creating a conflicting 149/80 PHY and flapping RTG.
+        // Different-primary same-block (157/40 -> 149) STILL widens to 80 MHz when schedOn is true.
+        resetGlobals();
+        ItlIwx drv3;
+        iwx_softc *sc3 = &drv3.com;
+        iwx_node bss3{};
+        iwx_phy_ctxt staPhy3{};
+        for (int ch : {6, 149, 153, 157, 161}) {
+            sc3->sc_ic.ic_channels[ch].ic_freq = (ch <= 14 ? 2437 : 5000 + ch * 5);
+            if (ch > 14)
+                sc3->sc_ic.ic_channels[ch].ic_flags = IEEE80211_CHAN_VHT80;
+            setbit(sc3->sc_ic.ic_chan_active, ch);
+        }
+        awdlSched80 = true;
+        awdlSchedSp = true;
+        awdlSchedSpOff = false;
+        g_sched_overlap_ready = true;
+        staPhy3.channel = &sc3->sc_ic.ic_channels[149];
+        bss3.in_phyctxt = &staPhy3;
+        bss3.in_ni.ni_chan = &sc3->sc_ic.ic_channels[149];
+        bss3.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_40;
+        sc3->sc_ic.ic_bss = &bss3.in_ni;
+        w = 0; overlap = 0;
+        assert(awdlCoexWidthFor(sc3, 149, true, &w, &overlap));
+        assert(overlap == 1 && w == IWX_PHY_VHT_CHANNEL_MODE20);
+
+        bss3.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_20;
+        w = 0; overlap = 0;
+        assert(awdlCoexWidthFor(sc3, 149, true, &w, &overlap));
+        assert(overlap == 1 && w == IWX_PHY_VHT_CHANNEL_MODE20);
+
+        // Station at 157/40 (different primary in 149-161 block) still widens 149 to 80 MHz
+        staPhy3.channel = &sc3->sc_ic.ic_channels[157];
+        bss3.in_ni.ni_chan = &sc3->sc_ic.ic_channels[157];
+        bss3.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_40;
+        w = 0; overlap = 0;
+        assert(awdlCoexWidthFor(sc3, 149, true, &w, &overlap));
+        assert(overlap == 1 && w == IWX_PHY_VHT_CHANNEL_MODE80);
+        g_sched_overlap_ready = false;
     }
 }
 
@@ -1309,13 +1589,20 @@ public:
     unsigned transmitQueued = 3, transmitHead = 1;
     unsigned parkedQueued = 2, parkedHead = 1, parkedUsed = 1, parkedPeerCount = 1;
     void *txPool = nullptr, *rxPool = nullptr;
-    int drain_calls = 0, set_prop_calls = 0;
+    int drain_calls = 0, set_prop_calls = 0, retire_calls = 0;
+    uint32_t llwRetireParkedInvalid = 0;
+    void retireLlwCopies(){ assert(queueWorkLoop && queueWorkLoop->in_gate && llwTearingDown && !companionLLW); ++retire_calls; }
+    void publishLlwRetired(){ assert(queueWorkLoop && queueWorkLoop->in_gate); }
+    void setProperty(const char *,uint32_t,unsigned){}
     void deregisterEthernetInterface(int) {}
     void drainTransmitDone() {
         assert(queueWorkLoop && queueWorkLoop->in_gate);
         ++drain_calls;
     }
-    void setProperty(const char *, bool) { ++set_prop_calls; }
+    void setProperty(const char *, bool active) {
+        assert(!active && queueWorkLoop && queueWorkLoop->in_gate && llwTearingDown && !companionLLW);
+        ++set_prop_calls;
+    }
     ItlLLWInterface *detachCompanionLocked();
     void destroyCompanionLLW();
     void releaseNetworkResources();
@@ -1376,7 +1663,7 @@ static void runLlwTeardownTests() {
         assert(llw.stopping && !llw.dataTransmitEnabled);
         assert(llw.infra_stop_calls == 1 && llw.detach_calls == 1);
         assert(llw.refcount == 0);
-        assert(awdl.set_prop_calls == 1);
+        assert(awdl.set_prop_calls == 1 && awdl.retire_calls == 1);
     }
 
     // Case C: releaseNetworkResources detaches companion, disables packetQueues[0], and drains TX inside runAction
@@ -1407,6 +1694,121 @@ static void runLlwTeardownTests() {
     }
 }
 } // namespace LlwTeardownStageB
+
+// ================= 7b2. ItlLLWInterface acceptTransmit kick & serviceTransmit full drain =================
+namespace LlwTxDrainStageB {
+using UInt32 = uint32_t;
+struct IOSkywalkPacket { uint8_t frame[64]; uint32_t len; };
+struct ItlSkywalkPacketView;
+static const uint8_t *itlPacketFrame(ItlSkywalkPacketView *p, UInt32 *lenOut) {
+    auto *pkt = reinterpret_cast<IOSkywalkPacket *>(p);
+    if (!pkt) return nullptr;
+    *lenOut = pkt->len;
+    return pkt->frame;
+}
+static int g_kick_calls = 0;
+static void itlAWDLKickDataTx() { ++g_kick_calls; }
+static int g_complete_calls = 0;
+static int g_fail_after_call = -1;
+static unsigned g_tx_queue_capacity = 1024;
+static std::vector<unsigned> g_complete_counts;
+static IOReturn itlTxComplete(void *, void *const *, unsigned count, unsigned) {
+    assert(count > 0 && count < g_tx_queue_capacity);
+    if (g_fail_after_call >= 0 && g_complete_calls >= g_fail_after_call)
+        return -1;
+    ++g_complete_calls;
+    g_complete_counts.push_back(count);
+    return 0; // kIOReturnSuccess
+}
+static constexpr IOReturn kIOReturnSuccess = 0;
+static inline unsigned min(unsigned a, unsigned b) { return a < b ? a : b; }
+struct ParentAWDL {
+    unsigned enqueued = 0;
+    bool enqueueLowLatencyTransmit(const void *source, const uint8_t *, size_t len) {
+        assert(source);
+        if (len < 14) return false;
+        ++enqueued;
+        return true;
+    }
+};
+class ItlLLWInterface {
+public:
+    static constexpr unsigned transmitDoneCapacity = 2048;
+    ParentAWDL *parentAWDL = nullptr;
+    void *packetQueues[4] = {};
+    UInt32 addedQueues = 0;
+    bool dataTransmitEnabled = true;
+    volatile bool stopping = false;
+    IOSkywalkPacket *transmitDone[transmitDoneCapacity] = {};
+    unsigned transmitDoneCount = 0;
+    uint32_t txQueueCapacity = 1024;
+    uint32_t txCompleteBatch = 256;
+    uint32_t txOffered = 0, txAccepted = 0, txDropped = 0;
+    uint32_t txNotTaken = 0, txCompletionErrors = 0;
+    bool returningTx = false;
+    void setProperty(const char *, uint32_t, unsigned) {}
+    UInt32 acceptTransmit(IOSkywalkPacket *const *packets, UInt32 count);
+    bool serviceTransmit();
+};
+""" + "\n" + v2_llw_tx_fns + r"""
+static void runLlwTxDrainTests() {
+    ParentAWDL parent;
+    ItlLLWInterface llw;
+    llw.parentAWDL = &parent;
+    int dummyQ0 = 1, dummyQ1 = 2;
+    llw.packetQueues[0] = &dummyQ0;
+    llw.packetQueues[1] = &dummyQ1;
+    llw.addedQueues = 2;
+
+    // 1. 300 packets (> old 256 cap) accepted across 5 batches; kick fires once per batch;
+    //    default txCompleteBatch=256 (< 1024 completion queue capacity) drains 300 in 2 calls (256 + 44).
+    std::vector<IOSkywalkPacket> storage(300);
+    std::vector<IOSkywalkPacket *> ptrs(300);
+    for (size_t i = 0; i < storage.size(); ++i) {
+        memset(storage[i].frame, 0x42, sizeof(storage[i].frame));
+        storage[i].len = 60;
+        ptrs[i] = &storage[i];
+    }
+    g_kick_calls = 0;
+    g_complete_calls = 0;
+    g_fail_after_call = -1;
+    g_complete_counts.clear();
+
+    for (unsigned off = 0; off < 300; off += 60) {
+        UInt32 acc = llw.acceptTransmit(ptrs.data() + off, 60);
+        assert(acc == 60);
+    }
+    assert(g_kick_calls == 5);
+    assert(llw.transmitDoneCount == 300 && llw.txAccepted == 300 && llw.txDropped == 0);
+
+    bool more = llw.serviceTransmit();
+    assert(!more && llw.transmitDoneCount == 0);
+    assert(g_complete_calls == 2 && g_complete_counts[0] == 256 && g_complete_counts[1] == 44);
+    for (unsigned c : g_complete_counts)
+        assert(c < llw.txQueueCapacity);
+
+    // 2. Small queue override (capacity 64 -> txCompleteBatch 32) and backpressure mid-drain
+    llw.txQueueCapacity = 64;
+    llw.txCompleteBatch = 32;
+    g_tx_queue_capacity = 64;
+    g_kick_calls = 0;
+    g_complete_calls = 0;
+    g_fail_after_call = 1; // succeed first 32, fail on second 32
+    g_complete_counts.clear();
+    assert(llw.acceptTransmit(ptrs.data(), 60) == 60);
+    assert(g_kick_calls == 1);
+    assert(llw.serviceTransmit() == true);
+    assert(llw.transmitDoneCount == 28 && llw.transmitDone[0] == ptrs[32]);
+    g_fail_after_call = -1;
+    assert(llw.serviceTransmit() == false && llw.transmitDoneCount == 0);
+    assert(g_complete_counts.back() == 28 && g_complete_counts.back() < llw.txQueueCapacity);
+
+    // 3. Stopping interface accepts 0 and does NOT kick
+    g_kick_calls = 0;
+    llw.stopping = true;
+    assert(llw.acceptTransmit(ptrs.data(), 10) == 0 && g_kick_calls == 0);
+}
+} // namespace LlwTxDrainStageB
 
 // ================= 7c. Per-controller routeAwdlUmiTxResult / itlAWDLUmiTxResult (P2-7) =================
 namespace UmiRouteStageB {
@@ -1489,6 +1891,7 @@ int main() {
     HalStageB::runIwxStageBTests();
     DmaStageB::runDmaTests();
     LlwTeardownStageB::runLlwTeardownTests();
+    LlwTxDrainStageB::runLlwTxDrainTests();
     UmiRouteStageB::runUmiRouteTests();
     std::puts("iwx_stage_b_rtg_llw: passed (ASan/UBSan)");
     return 0;

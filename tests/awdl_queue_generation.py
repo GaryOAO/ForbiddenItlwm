@@ -57,6 +57,7 @@ program = r"""
 #define IWX_TXDATA_FLAG_CMD_PENDING 0x1
 #define IWX_INVALID_QUEUE -1
 #define kCoexBaTxOff 0
+#define nitems(a) (sizeof(a) / sizeof((a)[0]))
 
 struct Packet { unsigned frees = 0; };
 using mbuf_t = Packet *;
@@ -98,6 +99,7 @@ struct iwx_softc {
     int sc_generation = 1;
     int sc_flags = 0;
     int sc_tx_timer[8] = {};
+    iwx_tx_ring txq[8] = {};
     QFull qfullmsk;
     void *sc_cmd_resp_pkt[4] = {};
     size_t sc_cmd_resp_len[4] = {};
@@ -314,6 +316,18 @@ int main()
     assert(!awdlSchedCh6Added && !awdlSchedHandleAdded && !awdlSchedSpActive && !awdlSchedSpAwaitStart);
     assert(awdlPeers[0].txQueue == -1 && !awdlPeers[0].added && awdlPeers[0].txState == kCoexBaTxOff);
     assert(peerHoldFreed[0] == 1);
+
+    // 5. iwx_reset_tx_ring on a ring whose qid is already IWX_INVALID_QUEUE still clears its watchdog clock.
+    {
+        iwx_softc sc;
+        sc.sc_tx_timer[2] = 15;
+        sc.txq[2].qid = IWX_INVALID_QUEUE;
+        sc.txq[2].desc = nullptr;
+        sc.txq[2].ring_count = 0;
+        g_cleared_qid = -1;
+        driver.iwx_reset_tx_ring(&sc, &sc.txq[2]);
+        assert(g_cleared_qid == 2 && sc.sc_tx_timer[2] == 0);
+    }
 
     std::puts("AWDL queue generation guards and iwx_stop reset: passed (host mocks only)");
     return 0;

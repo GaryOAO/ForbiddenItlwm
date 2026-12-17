@@ -161,19 +161,42 @@ int main() {
     }
 
     {
-        // A send-aggregation queue that stopped making progress (the watchdog, codex P0-2): send aggregation off at
-        // once, until reboot, however long ago its agreement started; counted as a fault like any other.
+        // A send-aggregation queue that stopped making progress (the watchdog, codex P0-2): new send queues paused at
+        // once, however long ago its agreement started, a step of the ladder per stall (10 min, 30 min, then off until
+        // reboot); counted as a fault like any other. Until 2026-12-15 the first one turned them off for the boot.
         FwDegradePolicy p;
-        const unsigned changed = [&] { p.noteFault(4, 30 * MIN, true); return p.takeFault(0); }();
-        assert((changed & kDegradeFault) && (changed & kDegradeTxAggOff) && !(changed & kDegradeTxAggPaused));
-        assert(p.txAggOff && p.txAggStalls == 1 && p.faults == 1 && !p.pendingTxAggStall && !p.halted);
-        // A second one: counted, nothing more to change.
-        p.noteFault(4, 40 * MIN, true);
-        assert(!(p.takeFault(0) & kDegradeTxAggOff) && p.txAggStalls == 2 && p.txAggOff);
+        unsigned changed = [&] { p.noteFault(4, 30 * MIN, true); return p.takeFault(0); }();
+        assert((changed & kDegradeFault) && (changed & kDegradeTxAggPaused) && !(changed & kDegradeTxAggOff));
+        assert(!p.txAggOff && p.txAggStalls == 1 && p.faults == 1 && !p.pendingTxAggStall && !p.halted);
+        assert(p.txAggPaused(30 * MIN) && p.txAggPaused(40 * MIN - 1) && !p.txAggPaused(40 * MIN));
+        assert(p.txAggResumeUS == 30 * MIN + kSchedPauseUS[0]);
+        // A second one, hours later all the same: the longer pause.
+        p.noteFault(4, 300 * MIN, true);
+        changed = p.takeFault(0);
+        assert((changed & kDegradeTxAggPaused) && !(changed & kDegradeTxAggOff) && p.txAggStalls == 2 && !p.txAggOff);
+        assert(p.txAggResumeUS == 300 * MIN + kSchedPauseUS[1] && p.txAggPaused(329 * MIN) && !p.txAggPaused(330 * MIN));
+        // The third: off until reboot.
+        p.noteFault(4, 400 * MIN, true);
+        changed = p.takeFault(0);
+        assert((changed & kDegradeTxAggOff) && !(changed & kDegradeTxAggPaused) && p.txAggOff && p.txAggStalls == 3);
+        // A fourth: counted, nothing more to change.
+        p.noteFault(4, 410 * MIN, true);
+        assert(!(p.takeFault(0) & (kDegradeTxAggOff | kDegradeTxAggPaused)) && p.txAggStalls == 4 && p.txAggOff);
         // Wi-Fi turned on again doesn't bring it back (until reboot).
         p.onInterfaceUp();
         assert(p.txAggOff);
-        cases += 3;
+        cases += 8;
+    }
+    {
+        // A stall that is also the third send-agreement fault in the window: the window's own pause, one step, not two.
+        FwDegradePolicy p;
+        p.noteFault(7, 10 * MIN); p.takeFault(10 * MIN - SEC);
+        p.noteFault(7, 11 * MIN); p.takeFault(11 * MIN - SEC);
+        assert(!p.txAggPaused(11 * MIN) && p.txAggFaults == 2);
+        p.noteFault(4, 12 * MIN, true);
+        const unsigned changed = p.takeFault(0);
+        assert((changed & kDegradeTxAggPaused) && p.txAgg.pauses == 1 && p.txAggResumeUS == 12 * MIN + kSchedPauseUS[0]);
+        cases += 2;
     }
     {
         // Another queue (the management queue) timing out: a fault, send aggregation left alone.
@@ -203,6 +226,6 @@ int main() {
     }
 
     std::printf("fw_degrade: %u cases passed (one count per fault, send-queue stage after agreement starts only, "
-                "halt after 10 faults in 10 min, a stalled send-aggregation queue turns it off)\n", cases);
+                "halt after 10 faults in 10 min, a stalled send-aggregation queue pauses it a step at once)\n", cases);
     return 0;
 }

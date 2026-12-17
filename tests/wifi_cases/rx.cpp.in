@@ -1,0 +1,42 @@
+// Compare the implicit PTK confirmation path with the normal M4 ACK path.
+// The event sink only counts authorizations. It must not synthesize AWDL work.
+static unsigned authorizationEvents;
+int main() {
+    ItlIwx drv;
+    auto *sc = &drv.com;
+    auto *ic = &sc->sc_ic;
+    iwx_node bss;
+    for (int hw = 0; hw < 2; ++hw) for (int multicast = 0; multicast < 2; ++multicast) {
+        reset_env(drv, bss, true);
+        authorizationEvents = awdlCoexStartCalls = 0;
+        ic->ic_event_handler = [](ieee80211com *, int code, void *) {
+            if (code == IEEE80211_EVT_PORT_AUTHORIZED) ++authorizationEvents;
+        };
+        auto m3 = build_m3(false, 11, true, 1, 0xc6);
+        sc->sc_in_rx_intr = 1;
+        ieee80211_recv_4way_msg3(ic, m3.key(), &bss.in_ni);
+        sc->sc_in_rx_intr = 0;
+        ItlIwx::iwx_setkey_task(sc);
+        bool ok = bss.in_ni.ni_m4_gen && !bss.in_ni.ni_port_valid && !awdlCoexStartCalls;
+        mbuf_t frame = mbuf_alloc_test(64);
+        frame->len = frame->pkthdr_len = 40;
+        auto *wh = mtod(frame, struct ieee80211_frame *);
+        memset(wh, 0, sizeof(*wh));
+        wh->i_fc[0] = IEEE80211_FC0_TYPE_DATA;
+        wh->i_fc[1] = hw ? 0 : IEEE80211_FC1_PROTECTED;
+        wh->i_addr1[0] = multicast ? 1 : 0x10;
+        ieee80211_rxinfo info{};
+        if (hw) info.rxi_flags = IEEE80211_RXI_HWDEC;
+        ok &= run_data_rx_decrypt_and_confirm(ic, frame, &bss.in_ni, &info) == 0;
+        ok &= bss.in_ni.ni_m4_acked == !multicast && bss.in_ni.ni_port_valid == 0 &&
+              authorizationEvents == 0 && g_port_auth_scheduled == bool(!multicast) &&
+              awdlCoexStartCalls == 0;
+        drain_port_auth(drv);
+        ok &= bss.in_ni.ni_port_valid == !multicast &&
+              authorizationEvents == unsigned(!multicast);
+        printf("CASE confirm/hw%d/multicast%d %d\n", hw, multicast, ok);
+        printf("CASE schedule/hw%d/multicast%d %d\n", hw, multicast, awdlCoexStartCalls == !multicast);
+        deliver_tx_cmd(drv, 1, 1, IWX_TX_STATUS_FAIL_SHORT_LIMIT);
+        assert(g_live_mbufs == 0 && g_live_mbuf_tags == 0);
+    }
+}

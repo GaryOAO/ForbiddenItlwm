@@ -2120,6 +2120,8 @@ struct iwx_scd_queue_cfg_cmd {
 #define IWX_STATISTICS_OPER_NOTIF        0x0
 #define IWX_STATISTICS_OPER_PART1_NOTIF  0x1
 
+#define IWX_DP_MON_NOTIF_TYPE_EXT_CCA 0
+
 struct iwx_datapath_monitor_notif {
     uint32_t type;
     uint8_t link_id;
@@ -2489,6 +2491,7 @@ struct iwx_alive_resp_v5 {
 #define IWX_SOC_CONFIG_CMD_FLAGS_DISCRETE    (1 << 0)
 #define IWX_SOC_CONFIG_CMD_FLAGS_LOW_LATENCY    (1 << 1)
 
+#define IWX_SOC_FLAGS_LTR_APPLY_DELAY_POS         2
 #define IWX_SOC_FLAGS_LTR_APPLY_DELAY_MASK        0xc
 #define IWX_SOC_FLAGS_LTR_APPLY_DELAY_NONE        0
 #define IWX_SOC_FLAGS_LTR_APPLY_DELAY_200        1
@@ -8203,6 +8206,24 @@ struct iwx_bt_coex_cmd {
     uint32_t mode;
     uint32_t enabled_modules;
 } __packed; /* BT_COEX_CMD_API_S_VER_6 */
+
+struct iwx_bt_coex_prof_old_notif {
+    uint32_t mbox_msg[4];
+    uint32_t msg_idx;
+    uint32_t bt_ci_compliance;
+    uint32_t primary_ch_lut;
+    uint32_t secondary_ch_lut;
+    uint32_t bt_activity_grading;
+    uint8_t ttc_status;
+    uint8_t rrc_status;
+    uint8_t wifi_loss_low_rssi;
+    uint8_t wifi_loss_mid_high_rssi;
+} __packed; /* BT_COEX_PROFILE_NTFY_API_S_VER_4 / VER_5 */
+
+struct iwx_bt_coex_profile_notif {
+    uint8_t wifi_loss_low_rssi[3][2];
+    uint8_t wifi_loss_mid_high_rssi[3][2];
+} __packed; /* BT_COEX_BT_PROFILE_NTF_API_S_VER_1 */
 
 
 /*

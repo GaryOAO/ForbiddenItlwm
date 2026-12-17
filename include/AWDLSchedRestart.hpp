@@ -14,11 +14,13 @@
 namespace ItlAWDL {
 
 // Restart sites in ItlIwx.cpp (itlFwNoteRestart). Not faults: 2, a planned listener channel move; 6 and 10, the radio
-// switch toggled; 12, the interface coming up again (every join, Wi-Fi toggle and wake). Everything else follows a
+// switch toggled; 12, the interface coming up again (every join, Wi-Fi toggle and wake); 16, joining the BSS again at
+// another channel width (ItlCcaWidth.hpp: the extension channel kept the firmware from sending, or the cap was set
+// by hand). Everything else follows a
 // fault: 1 a TX stall, 3 a failed state change, 4 a command timeout, 5 critical temperature, 7 and 9 a fatal firmware
 // error, 8 and 11 a hardware error.
 constexpr bool isFaultRestartSite(unsigned site) {
-    return site != 2 && site != 6 && site != 10 && site != 12;
+    return site != 2 && site != 6 && site != 10 && site != 12 && site != 16;
 }
 
 constexpr unsigned kSchedFaultsInWindow = 3;
@@ -60,6 +62,33 @@ struct SchedFaultPolicy {
             *resumeAtUS = now + kSchedPauseUS[pauses];
         ++pauses;
         return SchedGenAction::Pause;
+    }
+};
+
+// A scheduler command the firmware refused: the handle's add or removal, a session's add or cancel. What the firmware
+// then holds is unknown, so the scheduler is off for the rest of that generation. The next generation holds nothing of
+// it; there the refusal is one fault for SchedFaultPolicy (ItlIwx.cpp, awdlSchedResumeCheck). Without this a single
+// refusal, e.g. the handle's removal while the firmware was already going down at a leave, kept the scheduler off
+// until the next boot.
+struct SchedCmdOff {
+    int gen = -1;          // the generation of the last refusal still waiting for its end (-1 = none)
+    uint32_t count = 0;    // generations with a refusal this boot
+    uint32_t resumes = 0;  // of those, followed by an immediate resume (the caller counts)
+
+    void refused(int g) {
+        if (g < 0)
+            return;
+        if (gen != g)
+            ++count;
+        gen = g;
+    }
+    bool pending() const { return gen >= 0; }
+    // In generation g: true once, when the refusal's generation is over.
+    bool over(int g) {
+        if (gen < 0 || g == gen)
+            return false;
+        gen = -1;
+        return true;
     }
 };
 

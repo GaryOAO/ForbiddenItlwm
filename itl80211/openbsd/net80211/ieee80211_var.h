@@ -483,6 +483,16 @@ struct ieee80211com {
 	u_int32_t		ic_xflags;	/* more flags */
     
 	u_int32_t		ic_userflags;	/* yet more flags */
+	/*
+	 * Channel width cap for one BSS (0 = none, else 20 or 40 MHz): set by
+	 * the driver when the wide channel's extension part stays busy while
+	 * the primary channel is clear, as Linux does for 40 MHz on 2.4 GHz
+	 * (iwlwifi cca_40mhz_workaround). The broadcast address caps every BSS.
+	 * Capped, we associate as an HT station (no VHT/HE capabilities), so
+	 * the AP never sends us anything wider than the cap.
+	 */
+	u_int8_t		ic_bwcap_width;
+	u_int8_t		ic_bwcap_bssid[IEEE80211_ADDR_LEN];
 	u_int32_t		ic_caps;	/* capabilities */
 	u_int16_t		ic_modecaps;	/* set of mode capabilities */
 	u_int16_t		ic_curmode;	/* current mode */

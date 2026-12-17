@@ -3,20 +3,23 @@ from pathlib import Path
 import subprocess, tempfile
 root = Path(__file__).resolve().parents[1]
 source = (root / 'ForbiddenItlwm/AirportItlwmV2.cpp').read_text()
-a = source.index('bool ItlAWDLInterface::popTransmit(')
+a = source.index('void ItlAWDLInterface::retireLlwCopies(')
 b = source.index('\nbool ItlAWDLInterface::serviceTransmit()', a)
 program = r'''
 #include <AWDLDataFrame.hpp>
 #include <AWDLPeerProbe.hpp>
 #include <AWDLObservation.hpp>
 #include <AWDLTxPass.hpp>
+#include <AWDLLlwRetire.hpp>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 static unsigned max(unsigned x, unsigned y) { return x > y ? x : y; }
+static uint64_t testClockUS;
+static uint64_t itlAWDLUptimeUS() { return testClockUS; }
 struct ItlAWDLInterface {
-    struct TransmitFrame { uint16_t length; uint16_t next; uint32_t order; uint8_t lowLatency; uint8_t bytes[1514]; };
+    struct TransmitFrame { uint64_t enqueueUS; uint16_t length, next; uint32_t order, llwEpoch; uint8_t lowLatency, bytes[1514]; };
     unsigned transmitFrameCount = 8, parkedFrameCount = 4;
     TransmitFrame transmitStore[8], parkedStore[8];   // the pass-list cases use 8 (parkedFrameCount)
     TransmitFrame *transmitFrames = transmitStore, *parkedFrames = parkedStore;
@@ -30,6 +33,15 @@ struct ItlAWDLInterface {
     unsigned parkedPeerCount = 0, parkedUsed = 0, parkedTableFull = 0;
     uint32_t parkedSerial = 0;
     uint32_t transmitDepthBins[9] = {};
+    uint32_t llwWaitBins[10] = {}, llwWaitSamples = 0, llwWaitPeakUS = 0;
+    uint64_t llwPumpWaitInstance = 0;
+    uint32_t llwTxEpoch=1,llwRetiredTx=0,llwRetiredPublished=0,llwRetireParkedInvalid=0;
+    bool isRetiredLlw(const TransmitFrame &f) const {return f.lowLatency && f.llwEpoch!=llwTxEpoch;}
+    void retireLlwCopies();
+    void discardRetiredLlwHead();
+    void publishLlwRetired();
+    void setProperty(const char *,uint32_t,unsigned){}
+    void noteLlwWait(const TransmitFrame &);
     uint16_t transmitSequence = 0;
     uint8_t localFrameAddress[6] = {2, 0, 0, 0, 0, 1};
     bool popTransmit(uint8_t *, size_t, size_t *, const uint8_t *holdPayloadFor, bool holdEverySize = false,
@@ -39,6 +51,8 @@ struct ItlAWDLInterface {
     void push(const uint8_t *to, uint8_t id, size_t size) {
         assert(transmitQueued < transmitFrameCount);
         auto &f = transmitFrames[(transmitHead + transmitQueued++) % transmitFrameCount];
+        f.enqueueUS = 0;
+        f.llwEpoch = 0;
         f.lowLatency = 0;
         memset(f.bytes, 0, sizeof(f.bytes));
         memcpy(f.bytes, to, 6); memcpy(f.bytes + 6, localFrameAddress, 6);
@@ -48,6 +62,11 @@ struct ItlAWDLInterface {
         ip[8] = 0xfe; ip[9] = 0x80; ip[24] = 0xfe; ip[25] = 0x80;
         memcpy(ip + 40, "PARK", 4); ip[44] = id;
         f.length = uint16_t(14 + 40 + size);
+    }
+    void pushLlw(const uint8_t *to,uint8_t id,unsigned len=100) {
+        push(to,id,len);
+        auto &f=transmitFrames[(transmitHead+transmitQueued-1)%transmitFrameCount];
+        f.lowLatency=1; f.llwEpoch=llwTxEpoch;
     }
 };
 '''
@@ -67,6 +86,71 @@ static int pop(ItlAWDLInterface &t, const uint8_t *hold, bool every = false, uns
     return -2;
 }
 int main() {
+    {   // Real retirement on both wrapped rings; leave regular data and release old held capacity.
+        ItlAWDLInterface t;
+        t.transmitHead = 7; t.parkedHead = 3; t.parkedSerial = UINT32_MAX - 1; t.llwTxEpoch = UINT32_MAX;
+        ItlAWDL::TxPassList hold;
+        assert(hold.add(P) && hold.add(Q));
+        t.pushLlw(P, 1); t.push(Q, 2, 100); t.push(P, 3, 100); t.pushLlw(Q, 4);
+        assert(pop(t, nullptr, false, nullptr, nullptr, &hold) == -1 && t.parkedUsed == 4);
+        // An arbitrary old tag may numerically match the wrapped new tag; teardown still removes it.
+        t.parkedFrames[t.parkedHead].llwEpoch = 1;
+        t.pushLlw(P, 5); t.push(P, 6, 100); t.pushLlw(Q, 7); t.push(Q, 8, 100);
+        t.transmitHeldMark = t.transmitPopped + 1;
+        t.llwPumpWaitInstance = 42;
+        t.retireLlwCopies();
+        assert(t.llwTxEpoch == 1 && !t.llwPumpWaitInstance);
+        assert(t.llwRetiredTx==4 && t.transmitDropped==4 && t.transmitQueued==2 && t.transmitHeldMark==0);
+        assert(t.parkedUsed==2 && t.parkedQueued==2 && t.parkedPeerCount==2 && !memcmp(t.parkedPeer,Q,6));
+        assert(t.transmitPopped==0 && t.transmitSequence==0 && t.llwWaitSamples==0);
+        t.pushLlw(Q, 9);
+        assert(pop(t, nullptr)==2 && pop(t, nullptr)==3 && pop(t, nullptr)==6 && pop(t, nullptr)==8);
+        assert(pop(t, nullptr)==9 && pop(t, nullptr)==-1);
+        assert(t.transmitPopped==5 && t.transmitSequence==5 && t.llwRetiredTx==4);
+        t.retireLlwCopies();
+        assert(t.llwRetiredTx==4 && t.transmitDropped==4);
+    }
+    {   // Defensive guard: remove old parked LLW even while that peer remains held.
+        ItlAWDLInterface t;
+        t.pushLlw(P, 1); t.push(Q, 2, 100);
+        assert(pop(t, P, true)==2 && t.parkedQueued==1);
+        ++t.llwTxEpoch;
+        assert(pop(t, P, true)==-1 && !t.parkedQueued && t.llwRetiredTx==1);
+    }
+    {   // Defensive guard in both FIFO exits: no copied frame or sequence leaks across epochs.
+        ItlAWDLInterface t;
+        t.pushLlw(P, 1); t.push(P, 2, 100);
+        ++t.llwTxEpoch;
+        size_t written=0;
+        assert(t.popTransmitFor(out,sizeof(out),&written,P,1500) && t.transmitSequence==1);
+        assert(t.llwRetiredTx==1 && t.transmitPopped==2 && !t.transmitQueued);
+        t.pushLlw(Q, 3); t.push(Q, 4, 100);
+        ++t.llwTxEpoch;
+        assert(pop(t,nullptr)==4 && pop(t,nullptr)==-1 && t.transmitSequence==2 && t.llwRetiredTx==2);
+    }
+    {   // Do not mutably repair an inconsistent parked list under teardown.
+        ItlAWDLInterface t;
+        t.pushLlw(P, 1); t.push(P, 2, 100);
+        assert(pop(t, P, true)==-1 && t.parkedQueued==2);
+        const auto index=t.parkedPeerTable[0].first;
+        t.parkedFrames[index].next=index;  // invalid cycle, preflight should leave both copies intact
+        t.retireLlwCopies();
+        assert(t.llwRetireParkedInvalid==1 && t.parkedQueued==2 && t.parkedUsed==2);
+        assert(t.parkedFrames[index].next==index && !t.llwRetiredTx);
+    }
+    {   // A parked LLW packet retains its original clock; ordinary traffic adds no LLW samples.
+        ItlAWDLInterface t;
+        t.push(P, 1, 1300); t.push(Q, 2, 100);
+        t.transmitStore[0].lowLatency = 1; t.transmitStore[0].llwEpoch = t.llwTxEpoch; t.transmitStore[0].enqueueUS = 400;
+        testClockUS = 420;
+        assert(pop(t, P, true) == 2 && t.parkedQueued == 1 && !t.llwWaitSamples);
+        testClockUS = 21400;
+        assert(pop(t, nullptr) == 1 && !t.parkedQueued);
+        assert(t.llwWaitSamples == 1 && t.llwWaitBins[7] == 1 && t.llwWaitPeakUS == 21000);
+        t.push(P, 3, 100); auto &f = t.transmitStore[t.transmitHead];
+        f.lowLatency = 1; f.llwEpoch=t.llwTxEpoch; f.enqueueUS = 22000; testClockUS = 22249;
+        assert(pop(t, nullptr) == 3 && t.llwWaitBins[0] == 1 && t.llwWaitSamples == 2);
+    }
     {   // No hold: the FIFO as it was.
         ItlAWDLInterface t;
         t.push(P, 1, 1300); t.push(Q, 2, 100); t.push(G, 3, 100);
@@ -238,7 +322,64 @@ int main() {
         assert(pop(t, nullptr, false, nullptr, nullptr, &full) == -1 && t.parkedQueued == 3);   // 1, 3 (short), 5
         assert(pop(t, nullptr) == 1 && pop(t, nullptr) == 3 && pop(t, nullptr) == 5 && pop(t, nullptr) == -1);
     }
-    puts("held peer's frames parked in order, others pass; A-MSDU next-frame take: passed (host mocks only)");
+    {   // Differential validation of the eager compactor over varied legal mixed-peer ring shapes.
+        uint32_t rng=0x41ca3321;
+        auto rnd=[&](){ rng^=rng<<13; rng^=rng>>17; rng^=rng<<5; return rng; };
+        for (unsigned round=0;round<2200;++round) {
+            using Frame=ItlAWDLInterface::TransmitFrame;
+            using Peer=ItlAWDLInterface::ParkedPeer;
+            Frame ring[8]={}; Peer peers[3]={};
+            const unsigned head=rnd()%8;
+            unsigned used=1+rnd()%8, queued=0, peerCount=3, retired=0;
+            uint8_t oldest[6]={};
+            std::vector<unsigned> ordinary;
+            std::vector<unsigned> want[3];
+            for (unsigned p=0;p<peerCount;++p) {
+                peers[p].first=peers[p].last=0xffff;
+                peers[p].addr[0]=uint8_t(p+1);
+            }
+            for (unsigned i=0;i<used;++i) {
+                if ((rnd()%5)==0) continue;
+                const unsigned p=rnd()%3, ix=(head+i)%8;
+                auto &f=ring[ix]; auto &peer=peers[p];
+                f.length=56; f.next=0xffff; f.order=UINT32_MAX-3+i;
+                f.bytes[0]=uint8_t(i+1); f.lowLatency=rnd()%2;
+                if (peer.count)
+                    ring[peer.last].next=uint16_t(ix);
+                else
+                    peer.first=uint16_t(ix);
+                peer.last=uint16_t(ix); ++peer.count; ++queued;
+                if (f.lowLatency)
+                    ++retired;
+                else {
+                    ordinary.push_back(i+1);
+                    want[p].push_back(i+1);
+                }
+            }
+            unsigned pn=0;
+            for (unsigned p=0;p<3;++p) if(peers[p].count) peers[pn++]=peers[p];
+            peerCount=pn;
+            assert(ItlAWDL::retireParkedLlw<3>(ring,8,head,used,queued,peers,peerCount,oldest)==int(retired));
+            assert(queued==ordinary.size());
+            if (!retired) continue;
+            assert(used==ordinary.size());
+            for (unsigned i=0;i<used;++i) assert(ring[(head+i)%8].bytes[0]==ordinary[i]);
+            unsigned expectedPeers=0;
+            for (auto &p:want) if(!p.empty()) ++expectedPeers;
+            assert(peerCount==expectedPeers);
+            for (unsigned p=0;p<peerCount;++p) {
+                const auto &s=want[peers[p].addr[0]-1];
+                unsigned ix=peers[p].first;
+                assert(s.size()==peers[p].count);
+                for(unsigned j=0;j<s.size();++j) {
+                    assert(ix<8 && ring[ix].bytes[0]==s[j] && (j+1==s.size()?peers[p].last==ix:true));
+                    ix=ring[ix].next;
+                }
+                assert(ix==0xffff);
+            }
+        }
+    }
+    puts("LLW epoch retirement, 2200 mixed-peer rings, normal FIFO, held peers, A-MSDU and inconsistent queue: passed (host mocks only)");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='awdl-tx-park-') as directory:

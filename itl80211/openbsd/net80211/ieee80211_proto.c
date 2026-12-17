@@ -327,12 +327,24 @@ ieee80211_fix_rate(struct ieee80211com *ic, struct ieee80211_node *ni,
 void
 ieee80211_reset_erp(struct ieee80211com *ic)
 {
+	/*
+	 * Outside 2.4 GHz the slot is always 9 us, in 11n/11ac/11ax mode as
+	 * in 11a. A station asks its BSS's channel; ic_ibss_chan is only the
+	 * channel an IBSS or AP would start on.
+	 */
+	struct ieee80211_channel *slotchan = ic->ic_ibss_chan;
+	if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss != NULL &&
+	    ic->ic_bss->ni_chan != NULL &&
+	    ic->ic_bss->ni_chan != IEEE80211_CHAN_ANYC)
+		slotchan = ic->ic_bss->ni_chan;
+
 	ic->ic_flags &= ~IEEE80211_F_USEPROT;
 
 	ieee80211_set_shortslottime(ic,
 	    ic->ic_curmode == IEEE80211_MODE_11A ||
-	    (ic->ic_curmode == IEEE80211_MODE_11N &&
-	    IEEE80211_IS_CHAN_5GHZ(ic->ic_ibss_chan))
+	    (slotchan != NULL &&
+	    slotchan != IEEE80211_CHAN_ANYC &&
+	    !IEEE80211_IS_CHAN_2GHZ(slotchan))
 #ifndef IEEE80211_STA_ONLY
 	    ||
 	    ((ic->ic_curmode == IEEE80211_MODE_11G ||
@@ -571,6 +583,26 @@ ieee80211_sa_query_request(struct ieee80211com *ic, struct ieee80211_node *ni)
 }
 #endif	/* IEEE80211_STA_ONLY */
 
+
+/*
+ * The channel width cap that applies to this BSS: 0 (none), 20 or 40 MHz.
+ * See ic_bwcap_width.
+ */
+int
+ieee80211_bwcap(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+    static const u_int8_t any[IEEE80211_ADDR_LEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+    if (ic->ic_bwcap_width != 20 && ic->ic_bwcap_width != 40)
+        return 0;
+    if (ni == NULL)
+        return 0;
+    if (memcmp(ic->ic_bwcap_bssid, any, IEEE80211_ADDR_LEN) != 0 &&
+        memcmp(ic->ic_bwcap_bssid, ni->ni_bssid, IEEE80211_ADDR_LEN) != 0)
+        return 0;
+    return ic->ic_bwcap_width;
+}
+
 void
 ieee80211_ht_negotiate_chw(struct ieee80211com *ic, struct ieee80211_node *ni)
 {
@@ -581,6 +613,10 @@ ieee80211_ht_negotiate_chw(struct ieee80211com *ic, struct ieee80211_node *ni)
     
     ni->ni_chw = IEEE80211_CHAN_WIDTH_20;
     ni->ni_chan->ic_center_freq1 = ni->ni_chan->ic_freq;
+
+    /* Capped to 20 MHz for this BSS (ic_bwcap_width): the primary channel only. */
+    if (ieee80211_bwcap(ic, ni) == 20)
+        return;
 
     if (((ic->ic_htcaps & IEEE80211_HTCAP_40INTOLERANT) || (ni->ni_htcaps & IEEE80211_HTCAP_40INTOLERANT) || (ic->ic_userflags & IEEE80211_F_NOHT40))
         && IEEE80211_IS_CHAN_2GHZ(ni->ni_chan)) {
@@ -769,6 +805,10 @@ ieee80211_vht_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
     if (ic->ic_userflags & IEEE80211_F_NOVHT)
         return;
 
+    /* Capped to 20 or 40 MHz for this BSS: an HT association (ic_bwcap_width). */
+    if (ieee80211_bwcap(ic, ni))
+        return;
+
     /* Check if VHT support has been explicitly disabled. */
     if ((ic->ic_flags & IEEE80211_F_VHTON) == 0)
         return;
@@ -938,6 +978,7 @@ ieee80211_he_supported(struct ieee80211com *ic, struct ieee80211_node *ni)
     if (!(ic->ic_modecaps & (1 << IEEE80211_MODE_11AX)) ||
         !(ic->ic_flags & IEEE80211_F_HEON) ||
         (ic->ic_userflags & IEEE80211_F_NOVHT) ||
+        ieee80211_bwcap(ic, ni) ||
         (ni->ni_flags & (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP)) !=
             (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP))
         return 0;

@@ -324,6 +324,7 @@ struct ieee80211_node {
     uint8_t ni_bssid[6] = {};
     ieee80211_channel *ni_chan = nullptr;
     uint8_t ni_chw = IEEE80211_CHAN_WIDTH_20_NOHT;
+    uint8_t ni_primary_chan = 0;
     uint32_t ni_flags = 0;
     u_int ni_rsnprotos = 0;
     enum ieee80211_cipher ni_rsngroupcipher = IEEE80211_CIPHER_CCMP;
@@ -477,6 +478,8 @@ static bool awdlSchedSp = false, awdlSchedSpOff = false, awdlSchedSpActive = fal
 static bool awdlSchedHandle = false, awdlSchedHandleOff = false, awdlSchedHandleAdded = false;
 static int awdlSchedHandleGen = -1;
 static uint32_t awdlSchedHandleAdds = 0, awdlSchedHandleRemoves = 0, awdlSchedHandleErr = 0;
+#include <AWDLSchedRestart.hpp>
+static ItlAWDL::SchedCmdOff awdlSchedCmdOff;   // the generation a scheduler command was refused in
 static bool awdlSchedCh6 = false, awdlSchedCh6Off = false, awdlSchedCh6Added = false, awdlSchedCh6Tx = false, awdlCh6TxOff = false, awdlCh6TxStaAdded = false;
 static int awdlSchedCh6Gen = -1, awdlCh6TxGen = -1;
 static uint32_t awdlSchedCh6Err = 0, awdlSchedCh6Adds = 0;
@@ -526,6 +529,11 @@ static uint32_t awdlCoexAddrFailures = 0, awdlCoexAddrChanges = 0, awdlCoexTxSub
 static uint32_t awdlMiFirst149 = 0, awdlMiBlocked149 = 0, awdlMiOut149 = 0, awdlMiNowSent149 = 0;
 static uint32_t awdlDiagWifiChannel = 0, awdlDiagWifiWidth = 0;
 static int awdlCoexLastSlot = -1;
+#include <AWDLLlwRecovery.hpp>
+#include <AWDLLLWPumpMeter.hpp>
+static ItlAWDL::LlwPauseWitness awdlLlwPauseWitness;
+static ItlAWDL::LLWPumpMeter awdlLlwPumpMeter;
+static bool itlAWDLCopyLlwWaitCounts(void *, ItlAWDL::PumpWaitCounts &) { return false; }
 static uint64_t awdlCoexInFlightUS = 0, awdlCoexLastCompletionUS = 0, awdlCoexTxPauseUntilUS = 0, awdlCoexLastDataUS = 0, awdlCoexLastSyncUS = 0;
 static uint64_t awdlCoexMovePendingUS = 0, awdlCoexLastWidenUS = 0, awdlSyncFirstHoldSinceUS = 0, awdlSyncFirstHoldMaxUS = 0;
 static uint64_t awdlCoexGateSinceUS = 0, awdlCoexBaTimelineLastUS = 0, awdlCoexBaTimelinePublishedUS = 0, awdlCoexLastRoutinePublishUS = 0;
@@ -772,7 +780,13 @@ public:
     uint8_t iwx_lookup_cmd_ver(iwx_softc *, int, int) { return 1; }
     int awdlCoexBaRemoveAllPeers(iwx_softc *) { return 0; }
     int awdlCoexTxSetup(iwx_softc *) { return 0; }
-    int awdlCoexTxTeardown(iwx_softc *) { return 0; }
+    int awdlCoexTxTeardown(iwx_softc *) {
+        g_call_order.push_back("tx-teardown");
+        awdlCoexTxStaAdded = false;
+        awdlCoexTxHalted = false;
+        awdlCoexQueue = -1;
+        return 0;
+    }
     int awdlCh6TxSetup(iwx_softc *) { return 0; }
     void awdlCoexBaHandle(iwx_softc *) {}
     void awdlCoexBaPauseStep(iwx_softc *) {}
@@ -1132,10 +1146,27 @@ int main() {
     bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_80;
     bss.in_ni.ni_chan->ic_center_freq1 = 5775;
     assert(!awdlCoexCanSharePhy(&sc, &bss, &sc.sc_ic.ic_channels[149], IWX_PHY_VHT_CHANNEL_MODE160));
-    // 2b: 149@40 vs 149@20
+    // 2b: 149@80 STA vs 149@20 AWDL refuses, while 149@40 STA (HT40+/HT40-) vs 149@20 AWDL shares primary 20 MHz
+    assert(!awdlCoexCanSharePhy(&sc, &bss, &sc.sc_ic.ic_channels[149], IWX_PHY_VHT_CHANNEL_MODE20));
+    bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_40;
+    bss.in_ni.ni_chan->ic_center_freq1 = 5755; // HT40+ (5745 - 5755 = -10)
+    assert(awdlCoexCanSharePhy(&sc, &bss, &sc.sc_ic.ic_channels[149], IWX_PHY_VHT_CHANNEL_MODE20));
+    bss.in_ni.ni_chan->ic_center_freq1 = 5735; // HT40- (5745 - 5735 = +10)
+    assert(awdlCoexCanSharePhy(&sc, &bss, &sc.sc_ic.ic_channels[149], IWX_PHY_VHT_CHANNEL_MODE20));
+    // Malformed 40 MHz center (0 or 80 MHz center 5775) or mismatched ni_primary_chan must refuse
+    bss.in_ni.ni_chan->ic_center_freq1 = 0;
+    assert(!awdlCoexCanSharePhy(&sc, &bss, &sc.sc_ic.ic_channels[149], IWX_PHY_VHT_CHANNEL_MODE20));
+    bss.in_ni.ni_chan->ic_center_freq1 = 5775;
+    assert(!awdlCoexCanSharePhy(&sc, &bss, &sc.sc_ic.ic_channels[149], IWX_PHY_VHT_CHANNEL_MODE20));
+    bss.in_ni.ni_chan->ic_center_freq1 = 5755;
+    bss.in_ni.ni_primary_chan = 153;
+    assert(!awdlCoexCanSharePhy(&sc, &bss, &sc.sc_ic.ic_channels[149], IWX_PHY_VHT_CHANNEL_MODE20));
+    bss.in_ni.ni_primary_chan = 0;
+    // Reverse: 149@20 STA vs 149@40 AWDL refuses
+    bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_20;
+    assert(!awdlCoexCanSharePhy(&sc, &bss, &sc.sc_ic.ic_channels[149], IWX_PHY_VHT_CHANNEL_MODE40));
     bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_40;
     bss.in_ni.ni_chan->ic_center_freq1 = 5755;
-    assert(!awdlCoexCanSharePhy(&sc, &bss, &sc.sc_ic.ic_channels[149], IWX_PHY_VHT_CHANNEL_MODE20));
     // 2c: HT40+ vs HT40-
     ieee80211_channel awdl40minus = sc.sc_ic.ic_channels[149];
     awdl40minus.ic_center_freq1 = 5735; // 5745 - 5735 = +10 (HT40-) vs STA 5745 - 5755 = -10 (HT40+)
@@ -1178,6 +1209,48 @@ int main() {
     assert(!drv.awdlSchedCh6Ensure(&sc));
     assert(g_cmds.empty());
 
+    // 2h: 5 GHz 149@40 STA + 149@20 AWDL -> Shared PHY 0 (ExactMatch, width 20), avoiding same-primary dual-binding TX starvation
+    reset_env(drv, bss);
+    bss.in_ni.ni_chan = &sc.sc_ic.ic_channels[149];
+    bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_40;
+    bss.in_ni.ni_chan->ic_center_freq1 = 5755;
+    sc.sc_phyctxt[0].channel = bss.in_ni.ni_chan;
+    g_test_pick_own = 149;
+    g_test_pick_width = IWX_PHY_VHT_CHANNEL_MODE20;
+    assert(drv.awdlCoexListener(&sc, true) == 0);
+    assert(awdlCoexAdded && awdlCoexMultiActive && awdlCoexPhyShared);
+    assert(awdlCoexPhyShareMode == PhyShareMode::ExactMatch);
+    assert(awdlCoexChannel == 149 && awdlCoexOwnWidth == 20);
+    assert(awdlCoexListenerPhy(&sc, &bss) == &sc.sc_phyctxt[0]);
+    assert(strcmp(awdlCoexMultiState, "shared-station") == 0);
+
+    // -------------------------------------------------------------------------
+    // Case 2b: the handle's binding refused: off for this firmware generation, and marked for the next (SchedCmdOff).
+    // 2026-12-15: it was off for the boot, and with it the scheduler and (then) all of AWDL's sending.
+    // -------------------------------------------------------------------------
+    reset_env(drv, bss);
+    bss.in_ni.ni_chan = &sc.sc_ic.ic_channels[149];
+    bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_80;
+    sc.sc_phyctxt[0].channel = bss.in_ni.ni_chan;
+    g_test_pick_own = 6;
+    g_test_pick_width = IWX_PHY_VHT_CHANNEL_MODE20;
+    assert(drv.awdlCoexListener(&sc, true) == 0);
+    awdlSchedHandle = true;
+    awdlSchedHandleOff = false;
+    awdlSchedCmdOff = ItlAWDL::SchedCmdOff();
+    g_fail_bind_at_call = g_bind_calls + 1;
+    g_fail_bind_status = 1;
+    assert(!drv.awdlSchedHandleEnsure(&sc));
+    assert(awdlSchedHandleOff && !awdlSchedHandleAdded && awdlSchedHandleErr == (0x40000000U | 1));
+    assert(awdlSchedCmdOff.pending() && awdlSchedCmdOff.gen == sc.sc_generation && awdlSchedCmdOff.count == 1);
+    g_fail_bind_at_call = -1;
+    g_fail_bind_status = 0;
+    g_cmds.clear();
+    assert(!drv.awdlSchedHandleEnsure(&sc) && g_cmds.empty());         // nothing more in this generation
+    assert(!awdlSchedCmdOff.over(sc.sc_generation) && awdlSchedCmdOff.over(sc.sc_generation + 1));
+    awdlSchedHandleOff = false;
+    awdlSchedHandle = false;
+
     // -------------------------------------------------------------------------
     // Case 3: Dynamic Separate <-> Shared transitions in awdlCoexRetarget
     // -------------------------------------------------------------------------
@@ -1207,25 +1280,48 @@ int main() {
     assert(awdlCoexChannel == 149 && awdlCoexOwnWidth == 80);
     assert(awdlCoexListenerPhy(&sc, &bss) == &sc.sc_phyctxt[0]);
     assert(strcmp(awdlCoexMultiState, "shared-station") == 0);
-    // Verify order: sp-cancel -> sf-3-sync -> bind-1-3 (remove PHY 1 binding) -> bind-0-2 (modify PHY 0 binding) -> mac-coex
-    size_t p_sp = 999, p_sf = 999, p_rm1 = 999, p_mod0 = 999, p_mac = 999;
+    // Verify order: sp-cancel -> sf-3-sync -> tx-teardown -> bind-1-2 (unbind MAC 2) -> bind-1-3 (remove PHY 1) ->
+    // mac-coex (REMOVE) -> mac-coex (ADD) -> bind-0-2 (add MAC 1) -> bind-0-2 (add MAC 2)
+    size_t p_sp = 999, p_sf = 999, p_txtd = 999, p_mod1 = 999, p_rm1 = 999, p_mac_rm = 999, p_mac_add = 999,
+           p_mod0_first = 999, p_mod0_last = 999;
     for (size_t i = 0; i < g_call_order.size(); ++i) {
         if (g_call_order[i] == "sp-cancel") p_sp = i;
         if (g_call_order[i] == "sf-3-sync") p_sf = i;
+        if (g_call_order[i] == "tx-teardown") p_txtd = i;
+        if (g_call_order[i] == "bind-1-2") p_mod1 = i;
         if (g_call_order[i] == "bind-1-3") p_rm1 = i;
-        if (g_call_order[i] == "bind-0-2") p_mod0 = i;
-        if (g_call_order[i] == "mac-coex") p_mac = i;
-    }
-    assert(p_sp < p_sf && p_sf < p_rm1 && p_rm1 < p_mod0 && p_mod0 < p_mac);
-    // Check handle is preserved on Binding 0
-    for (const auto &c : g_cmds) {
-        if (c.kind == "bind" && (c.bind.id_and_color & 0xff) == 0) {
-            assert((c.bind.macs[1] & 0xff) == kAwdlCoexMacId);
-            assert((c.bind.macs[2] & 0xff) == kAwdlSchedHandleMacId);
+        if (g_call_order[i] == "mac-coex") {
+            if (p_mac_rm == 999) p_mac_rm = i;
+            else p_mac_add = i;
+        }
+        if (g_call_order[i] == "bind-0-2") {
+            if (p_mod0_first == 999) p_mod0_first = i;
+            p_mod0_last = i;
         }
     }
+    assert(p_sp < p_sf && p_sf < p_txtd && p_txtd < p_mod1 && p_mod1 < p_rm1 &&
+           p_rm1 < p_mac_rm && p_mac_rm < p_mac_add && p_mac_add < p_mod0_first && p_mod0_first < p_mod0_last);
+    assert(!awdlCoexTxStaAdded && !awdlCoexTxHalted && awdlCoexTxSetupTried == 0);
+    std::vector<uint32_t> share_mac_actions;
+    for (const auto &c : g_cmds)
+        if (c.kind == "mac-coex") share_mac_actions.push_back(c.mac.action);
+    assert(share_mac_actions.size() == 2 &&
+           share_mac_actions[0] == IWX_FW_CTXT_ACTION_REMOVE &&
+           share_mac_actions[1] == IWX_FW_CTXT_ACTION_ADD);
+    // Check Binding 0 receives MAC 1 first, then MAC 2 in a second MODIFY (never 2 MACs at once)
+    std::vector<iwx_binding_cmd> b0_adds;
+    for (const auto &c : g_cmds) {
+        if (c.kind == "bind" && (c.bind.id_and_color & 0xff) == 0)
+            b0_adds.push_back(c.bind);
+    }
+    assert(b0_adds.size() == 2);
+    assert((b0_adds[0].macs[1] & 0xff) == kAwdlCoexMacId && b0_adds[0].macs[2] == IWX_FW_CTXT_INVALID);
+    assert((b0_adds[1].macs[1] & 0xff) == kAwdlCoexMacId && (b0_adds[1].macs[2] & 0xff) == kAwdlSchedHandleMacId);
 
     // Shared (149@80) -> Separate (STA switches to 149@160 while AWDL stays 149@80 -> safety unshare!)
+    // Simulate awdlCoexTxTask having rebuilt STA 4 + queue after the prior transition.
+    awdlCoexTxStaAdded = true;
+    awdlCoexQueue = 1;
     bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_160;
     bss.in_ni.ni_chan->ic_center_freq1 = 5775 + 40;
     g_cmds.clear();
@@ -1235,18 +1331,49 @@ int main() {
     assert(!awdlCoexPhyShared && awdlCoexMultiActive);
     assert(awdlCoexListenerPhy(&sc, &bss) == &sc.sc_phyctxt[1]);
     assert(strcmp(awdlCoexMultiState, "own-channel") == 0);
-    size_t u_sp = 999, u_mod0 = 999, u_phy1 = 999, u_add1 = 999, u_mac = 999;
+    size_t u_sp = 999, u_txtd = 999, u_mod0_first = 999, u_mod0_last = 999,
+           u_mac_rm = 999, u_phy1 = 999, u_mac_add = 999, u_add1 = 999, u_mod1 = 999;
     for (size_t i = 0; i < g_call_order.size(); ++i) {
         if (g_call_order[i] == "sp-cancel") u_sp = i;
-        if (g_call_order[i] == "bind-0-2") u_mod0 = i;
+        if (g_call_order[i] == "tx-teardown") u_txtd = i;
+        if (g_call_order[i] == "bind-0-2") {
+            if (u_mod0_first == 999) u_mod0_first = i;
+            u_mod0_last = i;
+        }
+        if (g_call_order[i] == "mac-coex") {
+            if (u_mac_rm == 999) u_mac_rm = i;
+            else u_mac_add = i;
+        }
         if (g_call_order[i] == "phy-1") u_phy1 = i;
         if (g_call_order[i] == "bind-1-1") u_add1 = i;
-        if (g_call_order[i] == "mac-coex") u_mac = i;
+        if (g_call_order[i] == "bind-1-2") u_mod1 = i;
     }
-    assert(u_sp < u_mod0 && u_mod0 < u_phy1 && u_phy1 < u_add1 && u_add1 < u_mac);
+    assert(u_sp < u_txtd && u_txtd < u_mod0_first && u_mod0_first < u_mod0_last &&
+           u_mod0_last < u_mac_rm && u_mac_rm < u_phy1 && u_phy1 < u_mac_add &&
+           u_mac_add < u_add1 && u_add1 < u_mod1);
+    assert(!awdlCoexTxStaAdded && !awdlCoexTxHalted && awdlCoexTxSetupTried == 0);
+    std::vector<uint32_t> unshare_mac_actions;
+    for (const auto &c : g_cmds)
+        if (c.kind == "mac-coex") unshare_mac_actions.push_back(c.mac.action);
+    assert(unshare_mac_actions.size() == 2 &&
+           unshare_mac_actions[0] == IWX_FW_CTXT_ACTION_REMOVE &&
+           unshare_mac_actions[1] == IWX_FW_CTXT_ACTION_ADD);
+    // Check Binding 0 removes MAC 2 first, then MAC 1 (never 0x6 mask!)
+    std::vector<iwx_binding_cmd> b0_rms;
+    for (const auto &c : g_cmds) {
+        if (c.kind == "bind" && (c.bind.id_and_color & 0xff) == 0)
+            b0_rms.push_back(c.bind);
+    }
+    assert(b0_rms.size() == 2);
+    assert((b0_rms[0].macs[1] & 0xff) == kAwdlCoexMacId && b0_rms[0].macs[2] == IWX_FW_CTXT_INVALID);
+    assert(b0_rms[1].macs[1] == IWX_FW_CTXT_INVALID && b0_rms[1].macs[2] == IWX_FW_CTXT_INVALID);
 
     // Refusal rollback on Separate -> Shared: Binding 0 refused restores Binding 1,
-    // sets awdlCoexLastMoveUS cooldown, and restores SF_FULL_ON!
+    // sets awdlCoexLastMoveUS cooldown, restores SF_FULL_ON, and lifts temporary TX halt!
+    // With handle bound: call 1 = bind-1-2 (unbind MAC 2), call 2 = bind-1-3 (remove PHY 1),
+    // call 3 = bind-0-2 (add MAC 1) -> refuse call 3, then also test refusing call 4 (add MAC 2).
+    awdlCoexTxStaAdded = true;
+    awdlCoexQueue = 1;
     bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_80;
     bss.in_ni.ni_chan->ic_center_freq1 = 5775;
     g_now_us += kAwdlCoexMoveSettleUS + 1000000ULL;
@@ -1255,14 +1382,35 @@ int main() {
     g_cmds.clear();
     g_call_order.clear();
     g_bind_calls = 0;
-    g_fail_bind_at_call = 2; // 1st is bind-1-3 (remove), 2nd is bind-0-2 (modify) -> fail
+    g_fail_bind_at_call = 3; // 1: bind-1-2, 2: bind-1-3, 3: bind-0-2 (MAC 1) -> fail
     g_fail_bind_status = 1;
     drv.awdlCoexRetarget(&sc);
     assert(!awdlCoexPhyShared && awdlCoexBrokenGeneration != sc.sc_generation);
     assert(awdlCoexLastMoveUS == g_now_us);
     assert(strcmp(awdlCoexMultiState, "share-bind-refused") == 0);
     assert(sc.sc_sf_state == IWX_SF_FULL_ON);
+    assert(!awdlCoexTxHalted && awdlCoexTxSetupTried == 0);
     assert(std::find(g_call_order.begin(), g_call_order.end(), "bind-1-1") != g_call_order.end()); // restored Binding 1!
+    g_fail_bind_at_call = -1;
+    g_fail_bind_status = 0;
+
+    // Also test refusal at call 4 (MAC 2 refused on Binding 0 -> unbinds MAC 1 and restores Binding 1)
+    awdlCoexTxStaAdded = true;
+    awdlCoexQueue = 1;
+    g_now_us += 11000000ULL;
+    drv.awdlCoexRetarget(&sc); // arms settle timer
+    g_now_us += kAwdlCoexMoveSettleUS + 1000000ULL;
+    g_cmds.clear();
+    g_call_order.clear();
+    g_bind_calls = 0;
+    g_fail_bind_at_call = 4; // 4: bind-0-2 (MAC 2) -> fail
+    g_fail_bind_status = 1;
+    drv.awdlCoexRetarget(&sc);
+    assert(!awdlCoexPhyShared && awdlCoexBrokenGeneration != sc.sc_generation);
+    assert(strcmp(awdlCoexMultiState, "share-bind-refused") == 0);
+    assert(sc.sc_sf_state == IWX_SF_FULL_ON);
+    assert(!awdlCoexTxHalted && awdlCoexTxSetupTried == 0);
+    assert(std::find(g_call_order.begin(), g_call_order.end(), "bind-1-1") != g_call_order.end());
     g_fail_bind_at_call = -1;
     g_fail_bind_status = 0;
 
@@ -1384,13 +1532,32 @@ int main() {
     awdlCoexQueue = 1;
     sc.txq[1].ring_count = 16;
 
-    // 5a: awdlSchedSp && awdlSchedSpOff -> quiesces (0 idle sync frames)
+    // 5a: awdlSchedSp && awdlSchedSpOff after a command refused in this generation -> quiesces (0 idle sync frames)
     awdlSchedSp = true;
     awdlSchedSpOff = true;
+    awdlSchedCmdOff = ItlAWDL::SchedCmdOff();
+    awdlSchedCmdOff.refused(sc.sc_generation);
     awdlCoexIdleSyncFrames = 0;
     awdlCoexLastSyncUS = 0;
     ItlIwx::awdlCoexTxTask(&sc);
     assert(awdlCoexIdleSyncFrames == 0);
+
+    // 5a': the same scheduler off in a clean generation (paused or stopped after faults, or the refusal was in an
+    // earlier generation): AirDrop sends on the firmware's own timing, as the fallback says. 2026-12-15: it didn't,
+    // and one refused command meant no AirDrop until the next boot.
+    awdlSchedCmdOff = ItlAWDL::SchedCmdOff();
+    awdlCoexIdleSyncFrames = 0;
+    awdlCoexLastSyncUS = 0;
+    ItlIwx::awdlCoexTxTask(&sc);
+    assert(awdlCoexIdleSyncFrames == 1);
+    awdlSchedCmdOff.refused(sc.sc_generation - 1);
+    awdlCoexIdleSyncFrames = 0;
+    awdlCoexLastSyncUS = 0;
+    awdlCoexInFlight = false;
+    ItlIwx::awdlCoexTxTask(&sc);
+    assert(awdlCoexIdleSyncFrames == 1);
+    awdlSchedCmdOff = ItlAWDL::SchedCmdOff();
+    awdlCoexInFlight = false;
 
     // 5b: !awdlSchedSp (even with awdlSchedSpOff == true) -> does NOT falsely trigger fault quiescence
     awdlSchedSp = false;
@@ -1447,19 +1614,34 @@ int main() {
     sc.txq[1].ring_count = 16;
     awdlCoexQueue = 1;
 
-    // Force safety unshare (STA switches to 160 MHz), Binding 1 ADD (call 2) refused cleanly
+    // Force safety unshare (STA switches to 160 MHz), Binding 1 ADD (call 3, after 2-step Binding 0 unbind) refused cleanly
     bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_160;
     bss.in_ni.ni_chan->ic_center_freq1 = 5775 + 40;
     g_now_us += 5000000ULL;
     g_cmds.clear();
     g_call_order.clear();
     g_bind_calls = 0;
-    g_fail_bind_at_call = 2; // 1st is bind-0-2 (unshare), 2nd is bind-1-1 (add) -> refused
+    g_fail_bind_at_call = 3; // 1: bind-0-2 (rm MAC 2), 2: bind-0-2 (rm MAC 1), 3: bind-1-1 (add MAC 1) -> refused
     g_fail_bind_status = 1;
     drv.awdlCoexRetarget(&sc);
     assert(awdlCoexPhyShared == true);
     assert(awdlCoexBrokenGeneration != sc.sc_generation);
     assert(awdlCoexLastMoveUS == g_now_us);
+    assert(strcmp(awdlCoexMultiState, "unshare-bind-refused") == 0);
+    assert(!g_call_order.empty() && g_call_order.back() == "bind-0-2");
+    assert((g_cmds.back().bind.macs[1] & 0xff) == kAwdlCoexMacId);
+    assert((g_cmds.back().bind.macs[2] & 0xff) == kAwdlSchedHandleMacId);
+
+    // Also test Binding 1 MODIFY (call 4, add MAC 2) refused -> removes Binding 1 and restores Binding 0 step-by-step
+    g_now_us += 5000000ULL;
+    g_cmds.clear();
+    g_call_order.clear();
+    g_bind_calls = 0;
+    g_fail_bind_at_call = 4; // 4: bind-1-2 (add MAC 2) -> refused
+    g_fail_bind_status = 1;
+    drv.awdlCoexRetarget(&sc);
+    assert(awdlCoexPhyShared == true);
+    assert(awdlCoexBrokenGeneration != sc.sc_generation);
     assert(strcmp(awdlCoexMultiState, "unshare-bind-refused") == 0);
     assert(!g_call_order.empty() && g_call_order.back() == "bind-0-2");
     assert((g_cmds.back().bind.macs[1] & 0xff) == kAwdlCoexMacId);
@@ -1542,6 +1724,47 @@ int main() {
     assert(awdlCoexAdded && sc.sc_sf_state == IWX_SF_INIT_OFF);
     assert(drv.awdlCoexListener(&sc, false) == 0);
     assert(!awdlCoexAdded && sc.sc_sf_state == IWX_SF_FULL_ON);
+
+    // 6f: awdlCoexListener(false) with awdlSchedHandleAdded (MAC 2) unbinds MAC 2 then MAC 1
+    // (one MAC per BINDING_CONTEXT_CMD MODIFY) on both shared Binding 0 and separate Binding 1,
+    // and new firmware generation clears awdlCoexTxHalted so awdlCoexTxTask can rebuild TX.
+    for (bool sharedCase : {true, false}) {
+        reset_env(drv, bss);
+        bss.in_ni.ni_chan = &sc.sc_ic.ic_channels[149];
+        bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_80;
+        sc.sc_phyctxt[0].channel = bss.in_ni.ni_chan;
+        g_test_pick_own = sharedCase ? 149 : 6;
+        g_test_pick_width = sharedCase ? IWX_PHY_VHT_CHANNEL_MODE80 : IWX_PHY_VHT_CHANNEL_MODE20;
+        assert(drv.awdlCoexListener(&sc, true) == 0);
+        assert(awdlCoexPhyShared == sharedCase);
+        awdlSchedHandle = true;
+        assert(drv.awdlSchedHandleEnsure(&sc));
+        g_cmds.clear();
+        assert(drv.awdlCoexListener(&sc, false) == 0);
+        std::vector<iwx_binding_cmd> bs;
+        for (const auto &c : g_cmds)
+            if (c.kind == "bind") bs.push_back(c.bind);
+        assert(bs.size() == 2);
+        if (sharedCase) {
+            assert((bs[0].id_and_color & 0xff) == 0 && bs[0].action == IWX_FW_CTXT_ACTION_MODIFY &&
+                   (bs[0].macs[1] & 0xff) == kAwdlCoexMacId && bs[0].macs[2] == IWX_FW_CTXT_INVALID);
+            assert((bs[1].id_and_color & 0xff) == 0 && bs[1].action == IWX_FW_CTXT_ACTION_MODIFY &&
+                   bs[1].macs[1] == IWX_FW_CTXT_INVALID && bs[1].macs[2] == IWX_FW_CTXT_INVALID);
+        } else {
+            assert((bs[0].id_and_color & 0xff) == 1 && bs[0].action == IWX_FW_CTXT_ACTION_MODIFY &&
+                   (bs[0].macs[0] & 0xff) == kAwdlCoexMacId && bs[0].macs[1] == IWX_FW_CTXT_INVALID);
+            assert((bs[1].id_and_color & 0xff) == 1 && bs[1].action == IWX_FW_CTXT_ACTION_REMOVE);
+        }
+    }
+    // Generation reset clears stale awdlCoexTxHalted from a prior generation
+    reset_env(drv, bss);
+    bss.in_ni.ni_chan = &sc.sc_ic.ic_channels[149];
+    bss.in_ni.ni_chw = IEEE80211_CHAN_WIDTH_80;
+    sc.sc_phyctxt[0].channel = bss.in_ni.ni_chan;
+    awdlCoexTxHalted = true;
+    awdlCoexGeneration = sc.sc_generation - 1;
+    assert(drv.awdlCoexListener(&sc, true) == 0);
+    assert(awdlCoexAdded && !awdlCoexTxHalted);
 
     printf("PASS awdl_shared_phy: RF matching, shared PHY0/Binding0, TSF A..D, Separate<->Shared transitions, async ni_port_valid, fault quiescence, N4 fixes, and mutant kills\n");
     return 0;
